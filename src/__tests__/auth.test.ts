@@ -9,9 +9,11 @@ import { followAgentStderr } from "../log.js";
 import {
   AUTH_REQUIRED_CODE,
   authMethodType,
+  authMethodVars,
   describeAuthMethods,
   findLoopbackRedirect,
   isAuthRequiredError,
+  listAuthMethods,
   login,
   logout,
   pickAuthMethod,
@@ -41,6 +43,14 @@ const terminalMethod: any = {
   name: "CLI login",
   args: ["auth", "login"],
   env: { AUTH_MODE: "interactive" },
+};
+
+const envVarMethod: any = {
+  type: "env_var",
+  id: "api-key",
+  name: "API key",
+  link: "https://example.test/keys",
+  vars: [{ name: "MY_API_KEY", label: "Your key" }, { name: "MY_REGION", secret: false, optional: true }],
 };
 
 const launch = { command: "gemini", args: ["--acp"], env: { FROM_CONFIG: "1" } };
@@ -76,6 +86,59 @@ describe("auth", () => {
     it("recognises terminal methods", () => {
       expect(authMethodType(terminalMethod)).toBe("terminal");
     });
+
+    it("recognises API key methods", () => {
+      expect(authMethodType(envVarMethod)).toBe("env_var");
+    });
+
+    it("treats a type it does not know as the agent-driven default", () => {
+      expect(authMethodType({ ...agentMethod, type: "something-new" })).toBe("agent");
+    });
+  });
+
+  describe("authMethodVars", () => {
+    it("reads the variables with the schema's defaults: secret, and required", () => {
+      expect(authMethodVars(envVarMethod)).toEqual([
+        { name: "MY_API_KEY", label: "Your key", secret: true, optional: false },
+        { name: "MY_REGION", secret: false, optional: true },
+      ]);
+    });
+
+    it("skips an entry with no name, and a method with no list", () => {
+      expect(authMethodVars({ ...envVarMethod, vars: [null, {}, { name: "" }, "X", { name: "OK" }] })).toEqual([
+        { name: "OK", secret: true, optional: false },
+      ]);
+      expect(authMethodVars(agentMethod)).toEqual([]);
+    });
+  });
+
+  describe("listAuthMethods", () => {
+    it("lists every method with its type, and an API key's variables and link", () => {
+      expect(listAuthMethods([agentMethod, terminalMethod, envVarMethod])).toEqual([
+        { id: "agent-login", name: "Agent login", description: "Sign in through the agent", type: "agent" },
+        { id: "cli-login", name: "CLI login", description: "", type: "terminal" },
+        {
+          id: "api-key",
+          name: "API key",
+          description: "",
+          type: "env_var",
+          vars: [
+            { name: "MY_API_KEY", label: "Your key", secret: true, optional: false },
+            { name: "MY_REGION", secret: false, optional: true },
+          ],
+          link: "https://example.test/keys",
+        },
+      ]);
+    });
+
+    it("is empty when the agent advertises nothing", () => {
+      expect(listAuthMethods(undefined)).toEqual([]);
+      expect(listAuthMethods(null)).toEqual([]);
+    });
+
+    it("leaves out a link that is not a string", () => {
+      expect(listAuthMethods([{ ...envVarMethod, link: 42 }])[0]).not.toHaveProperty("link");
+    });
   });
 
   describe("describeAuthMethods", () => {
@@ -89,6 +152,10 @@ describe("auth", () => {
       const text = describeAuthMethods([agentMethod, terminalMethod]);
       expect(text).toContain("1. Agent login (agent-login) — Sign in through the agent");
       expect(text).toContain("2. CLI login (cli-login) [terminal login]");
+    });
+
+    it("names the variables an API key method reads", () => {
+      expect(describeAuthMethods([envVarMethod])).toContain("1. API key (api-key) [API key: MY_API_KEY, MY_REGION]");
     });
   });
 
@@ -157,6 +224,11 @@ describe("auth", () => {
     it("falls back to a terminal method only when a terminal is available", () => {
       expect(pickAuthMethod([terminalMethod])).toBeUndefined();
       expect(pickAuthMethod([terminalMethod], { allowTerminal: true })).toBe(terminalMethod);
+    });
+
+    it("never picks an API key method by itself: there is nothing to run", () => {
+      expect(pickAuthMethod([envVarMethod], { allowTerminal: true })).toBeUndefined();
+      expect(pickAuthMethod([envVarMethod, agentMethod])).toBe(agentMethod);
     });
   });
 
@@ -330,6 +402,18 @@ describe("auth", () => {
       const connection = { authenticate: vi.fn().mockResolvedValue({}), logout: vi.fn() };
       await runAuthMethod(connection, agentMethod, launch);
       expect(connection.authenticate).toHaveBeenCalledWith({ methodId: "agent-login" });
+    });
+
+    it("says which variables to set for an API key method, and never authenticates", async () => {
+      const connection = { authenticate: vi.fn(), logout: vi.fn() };
+      await expect(runAuthMethod(connection, envVarMethod, launch)).rejects.toThrow(
+        /"API key" \(api-key\) is an API key: set MY_API_KEY, MY_REGION in the agent's environment/,
+      );
+      await expect(runAuthMethod(connection, { ...envVarMethod, vars: [] }, launch)).rejects.toThrow(
+        /set its variables in/,
+      );
+      expect(connection.authenticate).not.toHaveBeenCalled();
+      expect(spawnMock).not.toHaveBeenCalled();
     });
 
     it("shows what the agent prints while it waits for the login", async () => {

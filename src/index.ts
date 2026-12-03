@@ -24,6 +24,7 @@ import { LocalACPClient } from "./localClient.js";
 import {
   describeAuthMethods,
   isAuthRequiredError,
+  listAuthMethods,
   login,
   logout,
   promptUrlElicitationOnTerminal,
@@ -141,6 +142,11 @@ export interface OpenAgentConnectionOptions {
   label: string;
   /** Where the agent process runs. Defaults to the gateway's own directory. */
   cwd?: string;
+  /**
+   * Whether to claim terminal logins. Defaults to whether there is a terminal
+   * here to run one in.
+   */
+  terminalAuth?: boolean;
 }
 
 /**
@@ -369,6 +375,7 @@ export async function openAgentConnection({
   env,
   label,
   cwd,
+  terminalAuth = isInteractiveTerminal(),
 }: OpenAgentConnectionOptions): Promise<AgentConnection> {
   const [cmd, ...cmdArgs] = acpCmdArgs;
   debug(`[acp] Spawning agent for ${label}: ${cmd} ${cmdArgs.join(" ")}`);
@@ -438,7 +445,7 @@ export async function openAgentConnection({
       // Only claim terminal logins when we can actually hand the agent a
       // terminal; otherwise the agent may offer a method we cannot run.
       auth: {
-        terminal: isInteractiveTerminal(),
+        terminal: terminalAuth,
       },
     },
   }).catch((err) => {
@@ -904,6 +911,9 @@ export async function runAgentCommand(
       env,
       label: command,
       cwd: isolated?.dir,
+      // A program reading the list runs a terminal login in a terminal of its
+      // own, with --login <id>, so it is offered every method there is.
+      ...(command === "list-auth-methods" && json ? { terminalAuth: true } : {}),
     });
   } catch (err) {
     isolated?.remove();
@@ -920,6 +930,16 @@ export async function runAgentCommand(
     }
 
     if (command === "list-auth-methods") {
+      if (json) {
+        console.log(
+          JSON.stringify({
+            agent: acpCmdArgs.join(" "),
+            authMethods: listAuthMethods(authMethods),
+            logout: supportsLogout(agentCapabilities),
+          }),
+        );
+        return;
+      }
       console.log(
         `Authentication methods for "${acpCmdArgs.join(" ")}":\n${describeAuthMethods(authMethods)}`,
       );
@@ -1139,8 +1159,9 @@ AGENT
   --list-agents               List every agent in the registry, and how each one
                               can run on this machine. Exits.
   --list-models               List models supported by the agent. Exits.
-  --json                      With --list-agents or --list-models, print
-                              machine-readable JSON instead of a table.
+  --json                      With --list-agents, --list-models or
+                              --list-auth-methods, print machine-readable JSON
+                              instead of a table.
   --model <model-id>          Select a specific model for the session.
   --effort <level>            Select a reasoning effort level (e.g. low, medium, high).
   --agent-info                What the agent says it supports — session

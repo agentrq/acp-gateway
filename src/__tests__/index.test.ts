@@ -1411,6 +1411,51 @@ describe("index", () => {
       expect(spawnedAgents[0].kill).toHaveBeenCalled();
     });
 
+    it("should print the login methods as JSON with --json, offering terminal logins too", async () => {
+      const connection = mockConnection({}, {
+        authMethods: [
+          { id: "agent-login", name: "Agent login" },
+          { id: "cli", name: "CLI", type: "terminal", args: ["login"] },
+          { id: "key", name: "Key", type: "env_var", vars: [{ name: "MY_KEY" }] },
+        ],
+        agentCapabilities: { auth: { logout: {} } },
+      });
+
+      await runAgentCommand("list-auth-methods", ["gemini", "--acp"], agentrqConfig.env, undefined, true);
+
+      expect(JSON.parse(String(logSpy.mock.calls.at(-1)[0]))).toEqual({
+        agent: "gemini --acp",
+        authMethods: [
+          { id: "agent-login", name: "Agent login", description: "", type: "agent" },
+          { id: "cli", name: "CLI", description: "", type: "terminal" },
+          {
+            id: "key",
+            name: "Key",
+            description: "",
+            type: "env_var",
+            vars: [{ name: "MY_KEY", secret: true, optional: false }],
+          },
+        ],
+        logout: true,
+      });
+      // Its reader runs a terminal login in a terminal of its own, so the
+      // agent is told one can be run even though this process has none.
+      expect(connection.initialize.mock.calls[0][0].clientCapabilities.auth).toEqual({ terminal: true });
+      expect(spawnedAgents[0].kill).toHaveBeenCalled();
+    });
+
+    it("should print an empty JSON list for an agent that needs no login", async () => {
+      mockConnection({});
+
+      await runAgentCommand("list-auth-methods", ["gemini", "--acp"], agentrqConfig.env, undefined, true);
+
+      expect(JSON.parse(String(logSpy.mock.calls.at(-1)[0]))).toEqual({
+        agent: "gemini --acp",
+        authMethods: [],
+        logout: false,
+      });
+    });
+
     it("should report agents that advertise no login", async () => {
       mockConnection({});
 

@@ -30,14 +30,75 @@ export interface AgentLaunch {
   env?: Record<string, string | undefined>;
 }
 
-export type AuthMethodType = "agent" | "terminal";
+export type AuthMethodType = "agent" | "terminal" | "env_var";
 
 /**
- * `type` discriminates the two kinds of auth method on the wire, and the
- * protocol treats a missing `type` as `agent`.
+ * `type` discriminates the kinds of auth method on the wire, and the protocol
+ * treats a missing `type` as `agent`. `env_var` is an API key: the client sets
+ * the variables it names when it starts the agent, and never sends the method
+ * to `authenticate`.
  */
 export function authMethodType(method: acp.AuthMethod): AuthMethodType {
-  return (method as { type?: string }).type === "terminal" ? "terminal" : "agent";
+  const type = (method as { type?: string }).type;
+  return type === "terminal" || type === "env_var" ? type : "agent";
+}
+
+/** One variable an `env_var` method asks for. */
+export interface AuthMethodVar {
+  name: string;
+  label?: string;
+  secret: boolean;
+  optional: boolean;
+}
+
+/** The variables an `env_var` method names, ignoring any entry with no name. */
+export function authMethodVars(method: acp.AuthMethod): AuthMethodVar[] {
+  const vars = (method as { vars?: unknown }).vars;
+  if (!Array.isArray(vars)) return [];
+  return vars.flatMap((v) => {
+    if (!v || typeof v !== "object" || typeof v.name !== "string" || !v.name) return [];
+    return [
+      {
+        name: v.name,
+        ...(typeof v.label === "string" && v.label ? { label: v.label } : {}),
+        // The schema's defaults: a variable is a secret, and required.
+        secret: v.secret !== false,
+        optional: v.optional === true,
+      },
+    ];
+  });
+}
+
+/** A login method as `--list-auth-methods --json` prints it. */
+export interface AuthMethodListing {
+  id: string;
+  name: string;
+  description: string;
+  type: AuthMethodType;
+  vars?: AuthMethodVar[];
+  link?: string;
+}
+
+/**
+ * The agent's login methods for a program to read: AgentRQ lists them, runs
+ * a terminal or agent login with `--login <id>`, and asks for an API key by the
+ * variables an `env_var` method names.
+ */
+export function listAuthMethods(
+  methods: readonly acp.AuthMethod[] | null | undefined,
+): AuthMethodListing[] {
+  return (methods ?? []).map((m) => {
+    const type = authMethodType(m);
+    const link = (m as { link?: unknown }).link;
+    return {
+      id: m.id,
+      name: m.name,
+      description: m.description ?? "",
+      type,
+      ...(type === "env_var" ? { vars: authMethodVars(m) } : {}),
+      ...(typeof link === "string" && link ? { link } : {}),
+    };
+  });
 }
 
 /** Renders the agent's login options as a numbered list for the terminal. */
@@ -49,7 +110,13 @@ export function describeAuthMethods(
   }
   return methods
     .map((m, i) => {
-      const kind = authMethodType(m) === "terminal" ? " [terminal login]" : "";
+      const type = authMethodType(m);
+      const kind =
+        type === "terminal"
+          ? " [terminal login]"
+          : type === "env_var"
+            ? ` [API key: ${authMethodVars(m).map((v) => v.name).join(", ")}]`
+            : "";
       const description = m.description ? ` — ${m.description}` : "";
       return `  ${i + 1}. ${m.name} (${m.id})${kind}${description}`;
     })
@@ -377,11 +444,20 @@ export async function runAuthMethod(
   launch: AgentLaunch,
   { interactive = false, askUntil }: RunAuthOptions = {},
 ): Promise<void> {
-  if (authMethodType(method) === "terminal") {
+  const type = authMethodType(method);
+  if (type === "env_var") {
+    // Nothing to run: the key is read from the environment the agent starts in.
+    const names = authMethodVars(method).map((v) => v.name).join(", ");
+    throw new Error(
+      `"${method.name}" (${method.id}) is an API key: set ${names || "its variables"} ` +
+        `in the agent's environment, then start it again.`,
+    );
+  }
+  if (type === "terminal") {
     await runTerminalAuth(method, launch);
   } else {
-    // A `terminal` method must never reach `authenticate` — the agent does not
-    // implement one for it.
+    // A `terminal` or `env_var` method must never reach `authenticate` — the
+    // agent does not implement one for it.
     await authenticateAgent(connection, method, interactive, askUntil);
   }
   console.error(`[auth] Logged in with "${method.name}" (${method.id}).`);
