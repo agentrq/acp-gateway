@@ -76,7 +76,7 @@ You can specify gateway options before the `--` separator:
 - `--auth-method <id>`: The authentication method to use when the agent asks for a login. Defaults to picking one automatically.
 - `--verbose`: Prints everything — the connection to AgentRQ, the agent's own logs, and what the one-shot commands exchange with the agent. Without it the gateway only prints warnings and errors; the agent's logs are kept back and shown only if it fails. Commands that print something and exit, like `--list-models`, print just that.
 - `--help` / `-h`: Explains every option, with examples. Also shown when `acp-gateway` is run with nothing to do.
-- `--list-auth-methods`: Prints the login methods the agent advertises, then exits.
+- `--list-auth-methods`: Prints the login methods the agent advertises, then exits. With `--json`, prints them for a program to read.
 - `--login [method-id]`: Logs in to the agent, then exits.
 - `--logout`: Ends the agent's authenticated state, then exits (only for agents that support logout).
 - `--mcp-login <name>`: Signs the gateway in to the `.mcp.json` server `<name>` when that server wants an OAuth login, then exits. See [MCP Servers That Need a Login](#mcp-servers-that-need-a-login).
@@ -168,12 +168,30 @@ acp-gateway --logout -- gemini --acp
 Nothing has to be done up front, though: if an agent refuses the first session because it needs a login,
 `acp-gateway` logs in and retries by itself.
 
-There are two kinds of method:
+There are three kinds of method:
 
 - **Agent** methods — the agent runs the login itself (a browser flow, an API key it already holds). These
   need nobody present, so they are chosen first and work in an unattended gateway.
 - **Terminal** methods — the agent's own binary is re-run interactively so you can log in at a TUI.
   `acp-gateway` only offers to run these when it has a real terminal to hand over.
+- **API key** methods (`env_var`) — the agent reads a key from the environment variables the method names.
+  There is nothing to run: set them where the gateway starts, and the agent gets them. `--login` with one
+  of these says which variables to set.
+
+`--list-auth-methods --json` prints the methods as JSON, for a program that runs the login itself, such as
+AgentRQ's own sign-in:
+
+```bash
+acp-gateway --list-auth-methods --json -- my-agent --acp
+```
+
+```json
+{"agent":"my-agent --acp","authMethods":[{"id":"login","name":"Log in","description":"","type":"terminal"},{"id":"api-key","name":"API key","description":"","type":"env_var","vars":[{"name":"MY_AGENT_API_KEY","secret":true,"optional":false}]}],"logout":false}
+```
+
+`type` is `agent`, `terminal` or `env_var`; `vars` comes with `env_var` methods only, and `link`, where to get
+a key, when the agent gives one. A listing asked for with `--json` offers terminal methods too, since its
+reader runs them in a terminal of its own.
 
 Some agent methods sign in through a browser and send it back to a server the agent runs on `127.0.0.1`
 (antigravity's Google login does). If you open the link on another computer, its last page will not load,
