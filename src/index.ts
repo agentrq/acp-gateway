@@ -32,7 +32,7 @@ import {
   type AuthConnection,
   type LoginOptions,
 } from "./auth.js";
-import { resolveAgentLaunch } from "./agentInstall.js";
+import { AgentNotInstalled, resolveAgentLaunch } from "./agentInstall.js";
 import { describeAgentInfo } from "./agentInfo.js";
 import {
   availableKinds,
@@ -773,6 +773,7 @@ export async function resolveAgentCommand(
   options: GatewayOptions,
   explicitCommand: string[],
   fetchImpl: typeof fetch = fetch,
+  npxCached: (pkg: string) => Promise<boolean> = npxHolds,
 ): Promise<{ command: string[]; env?: Record<string, string> }> {
   if (!options.agentId) return { command: explicitCommand };
 
@@ -783,12 +784,32 @@ export async function resolveAgentCommand(
     platformTarget: hostPlatformTarget(),
     allowUnverified: options.allowUnverifiedAgent,
     fetchImpl,
+    // A program asking for the models is checking the agent: picking a name
+    // must not download an agent that can run to hundreds of megabytes.
+    install: !(options.command === "list-models" && options.json),
+    npxCached,
   });
   debug(
     `[registry] Running "${options.agentId}" via ${spec.kind}: ${spec.command} ${spec.args.join(" ")}`,
   );
 
   return { command: [spec.command, ...spec.args], env: spec.env };
+}
+
+/**
+ * Whether npx already holds a package, asked of npm itself: `npx --no`
+ * refuses, rather than installs, a package it does not have.
+ */
+export function npxHolds(pkg: string, run: typeof spawn = spawn): Promise<boolean> {
+  const target = spawnTarget("npx");
+  return new Promise((resolve) => {
+    const child = run(...spawnArgsFor(target, ["--no", "-p", pkg, "--", "node", "-e", ""]), {
+      stdio: "ignore",
+      shell: needsShell(target),
+    });
+    child.on("error", () => resolve(false));
+    child.on("exit", (code) => resolve(code === 0));
+  });
 }
 
 /**
@@ -954,16 +975,25 @@ export async function runAgentCommand(
         cwd: isolated!.dir,
         mcpServers: [],
       };
-      const sessionResult = await createSessionWithAuth(
-        agent.connection,
-        newSessionParams,
-        {
-          methods: authMethods,
-          launch: { command: cmd, args: cmdArgs, env },
-          preferredId: authMethodId,
-          interactive: isInteractiveTerminal(),
-        },
-      );
+      // A program asking for the list is checking the agent, not signing it
+      // in: a refusal for want of a sign-in is its answer, and no login starts.
+      let sessionResult: acp.NewSessionResponse;
+      try {
+        sessionResult = json
+          ? await agent.connection.newSession(newSessionParams)
+          : await createSessionWithAuth(agent.connection, newSessionParams, {
+              methods: authMethods,
+              launch: { command: cmd, args: cmdArgs, env },
+              preferredId: authMethodId,
+              interactive: isInteractiveTerminal(),
+            });
+      } catch (err) {
+        if (!json || !isAuthRequiredError(err)) throw err;
+        console.log(
+          JSON.stringify({ agent: acpCmdArgs.join(" "), models: [], signInRequired: true }),
+        );
+        return;
+      }
 
       try {
         const modelsResult = extractModels(sessionResult.configOptions);
@@ -1161,7 +1191,11 @@ AGENT
   --list-models               List models supported by the agent. Exits.
   --json                      With --list-agents, --list-models or
                               --list-auth-methods, print machine-readable JSON
-                              instead of a table.
+                              instead of a table. --list-models --json is a
+                              check: it installs nothing ("installed": false
+                              for an agent not here yet) and starts no login
+                              ("signInRequired": true for an agent that wants
+                              one).
   --model <model-id>          Select a specific model for the session.
   --effort <level>            Select a reasoning effort level (e.g. low, medium, high).
   --agent-info                What the agent says it supports — session
@@ -1339,6 +1373,10 @@ export async function runGateway(
     resolved = await resolve(options, explicitCommand);
     assertAgentRunnable(resolved.command[0], Boolean(options.agentId));
   } catch (err) {
+    if (err instanceof AgentNotInstalled) {
+      console.log(JSON.stringify({ agent: options.agentId, models: [], installed: false }));
+      return exit(0);
+    }
     return fail(err);
   }
   const acpCmdArgs = resolved.command;

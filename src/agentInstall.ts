@@ -277,6 +277,14 @@ export async function extractArchive(
   }
 }
 
+/** A registry agent not on this machine yet, met where nothing may be installed. */
+export class AgentNotInstalled extends Error {
+  constructor(readonly agentId: string) {
+    super(`"${agentId}" is not installed on this machine yet.`);
+    this.name = "AgentNotInstalled";
+  }
+}
+
 export interface InstallOptions {
   agent: RegistryAgent;
   target: BinaryTarget;
@@ -288,6 +296,8 @@ export interface InstallOptions {
   platform?: string;
   /** Where download progress is drawn; defaults to a bar on the terminal. */
   progress?: DownloadProgress;
+  /** False to use only a cached install, and throw AgentNotInstalled without one. */
+  install?: boolean;
 }
 
 /**
@@ -305,6 +315,7 @@ export async function installBinaryAgent({
   fetchImpl = fetch,
   platform = process.platform,
   progress,
+  install = true,
 }: InstallOptions): Promise<LaunchSpec> {
   cacheDir ??= defaultCacheDir(platform);
   const dir = installDir(cacheDir, agent.id, platformTarget, agent.version);
@@ -320,6 +331,7 @@ export async function installBinaryAgent({
     debug(`[registry] Using cached ${agent.id} ${agent.version} from ${dir}`);
     return spec;
   }
+  if (!install) throw new AgentNotInstalled(agent.id);
 
   assertVerifiable(agent, target, allowUnverified);
 
@@ -379,6 +391,14 @@ export interface ResolveAgentOptions {
   allowUnverified?: boolean;
   fetchImpl?: typeof fetch;
   platform?: string;
+  /**
+   * False to run only what is already on this machine — a cached binary, a
+   * package npx already holds — and throw AgentNotInstalled for anything else,
+   * downloading nothing.
+   */
+  install?: boolean;
+  /** Whether npx already holds a package, asked without installing it. */
+  npxCached?: (pkg: string) => Promise<boolean>;
 }
 
 /**
@@ -396,6 +416,8 @@ export async function resolveAgentLaunch({
   allowUnverified = false,
   fetchImpl = fetch,
   platform = process.platform,
+  install = true,
+  npxCached = async () => false,
 }: ResolveAgentOptions): Promise<LaunchSpec> {
   const agent = findAgent(registry, id);
   if (!agent) {
@@ -411,8 +433,12 @@ export async function resolveAgentLaunch({
     );
   }
 
-  if (kinds.includes("npx")) return packageLaunchSpec("npx", agent.distribution.npx!);
-  if (kinds.includes("uvx")) return packageLaunchSpec("uvx", agent.distribution.uvx!);
+  if (kinds.includes("npx")) {
+    const npx = agent.distribution.npx!;
+    if (!install && !(await npxCached(npx.package))) throw new AgentNotInstalled(id);
+    return packageLaunchSpec("npx", npx, { install });
+  }
+  if (kinds.includes("uvx")) return packageLaunchSpec("uvx", agent.distribution.uvx!, { install });
 
   return installBinaryAgent({
     agent,
@@ -422,5 +448,6 @@ export async function resolveAgentLaunch({
     allowUnverified,
     fetchImpl,
     platform,
+    install,
   });
 }
