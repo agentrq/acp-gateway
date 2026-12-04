@@ -16,6 +16,7 @@ import {
   extractArchive,
   installBinaryAgent,
   installDir,
+  AgentNotInstalled,
   moveInto,
   resolveAgentLaunch,
   runExtractionTool,
@@ -668,6 +669,82 @@ describe("agentInstall", () => {
 
       expect(spec.kind).toBe("binary");
       expect(existsSync(spec.command)).toBe(true);
+    });
+
+    describe("where nothing may be installed", () => {
+      it("runs an npm agent npx already holds, with --no so npx installs nothing", async () => {
+        const npxCached = vi.fn().mockResolvedValue(true);
+        const spec = await resolveAgentLaunch({
+          id: "gemini",
+          registry,
+          platformTarget: "darwin-aarch64",
+          install: false,
+          npxCached,
+        });
+
+        expect(npxCached).toHaveBeenCalledWith("@google/gemini-cli@0.58.0");
+        expect(spec.args).toEqual(["--no", "@google/gemini-cli@0.58.0", "--acp"]);
+      });
+
+      it("refuses an npm agent npx does not hold", async () => {
+        await expect(
+          resolveAgentLaunch({
+            id: "gemini",
+            registry,
+            platformTarget: "darwin-aarch64",
+            install: false,
+            npxCached: vi.fn().mockResolvedValue(false),
+          }),
+        ).rejects.toBeInstanceOf(AgentNotInstalled);
+      });
+
+      it("counts nothing as installed when it cannot ask npx", async () => {
+        await expect(
+          resolveAgentLaunch({ id: "gemini", registry, platformTarget: "darwin-aarch64", install: false }),
+        ).rejects.toThrow(/"gemini" is not installed on this machine yet/);
+      });
+
+      it("runs a PyPI agent offline, so uvx fetches nothing", async () => {
+        const spec = await resolveAgentLaunch({
+          id: "fast-agent",
+          registry,
+          platformTarget: "linux-x86_64",
+          install: false,
+        });
+
+        expect(spec.args).toEqual(["--offline", "fast-agent-mcp"]);
+      });
+
+      it("refuses a binary agent that is not in the cache, downloading nothing", async () => {
+        const fetchImpl = vi.fn();
+        await expect(
+          resolveAgentLaunch({
+            id: "demo-acp",
+            registry,
+            platformTarget: "linux-x86_64",
+            cacheDir,
+            fetchImpl: fetchImpl as any,
+            install: false,
+          }),
+        ).rejects.toBeInstanceOf(AgentNotInstalled);
+        expect(fetchImpl).not.toHaveBeenCalled();
+      });
+
+      it("runs a binary agent from the cache", async () => {
+        const dir = installDir(cacheDir, "demo-acp", "linux-x86_64", agent.version);
+        await mkdir(dir, { recursive: true });
+        await writeFile(path.join(dir, "demo"), "#!/bin/sh\nexit 0\n");
+
+        const spec = await resolveAgentLaunch({
+          id: "demo-acp",
+          registry,
+          platformTarget: "linux-x86_64",
+          cacheDir,
+          install: false,
+        });
+
+        expect(spec.command).toBe(path.join(dir, "demo"));
+      });
     });
 
     it("reports an id the registry does not list", async () => {

@@ -38,8 +38,10 @@ import {
   nativeOptionsFor,
   startNativeMode,
   runGateway,
+  npxHolds,
 } from "../index.js";
 import { AUTH_REQUIRED_CODE } from "../auth.js";
+import { AgentNotInstalled } from "../agentInstall.js";
 import type { McpServerConfig } from "../config.js";
 
 // Real emitters so the agent-process lifecycle handlers can be exercised.
@@ -1044,6 +1046,42 @@ describe("index", () => {
       expect(resolved.env).toEqual({ K: "v" });
     });
 
+    it("should install nothing for a JSON model list, which is a check", async () => {
+      const fetchImpl = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          version: "1.0.0",
+          agents: [
+            {
+              id: "gemini",
+              name: "Gemini CLI",
+              version: "0.58.0",
+              description: "Google's CLI",
+              distribution: { npx: { package: "@google/gemini-cli@0.58.0" } },
+            },
+          ],
+        }),
+      });
+      const npxCached = vi.fn().mockResolvedValue(true);
+
+      const check = await resolveAgentCommand(
+        options({ agentId: "gemini", command: "list-models", json: true }),
+        [],
+        fetchImpl as any,
+        npxCached,
+      );
+      const listing = await resolveAgentCommand(
+        options({ agentId: "gemini", command: "list-models" }),
+        [],
+        fetchImpl as any,
+        npxCached,
+      );
+
+      expect(check.command.slice(1)).toEqual(["--no", "@google/gemini-cli@0.58.0"]);
+      expect(listing.command.slice(1)).toEqual(["-y", "@google/gemini-cli@0.58.0"]);
+      expect(npxCached).toHaveBeenCalledTimes(1);
+    });
+
     it("should surface a registry id that does not exist", async () => {
       const fetchImpl = vi.fn().mockResolvedValue({
         ok: true,
@@ -1353,6 +1391,36 @@ describe("index", () => {
 
       const lastLog = logSpy.mock.calls.at(-1)?.[0];
       expect(JSON.parse(lastLog)).toEqual({ agent: "gemini --acp", models: [] });
+    });
+
+    it("should report an agent that wants a sign-in, without starting a login, when asked for JSON", async () => {
+      const connection = mockConnection(
+        {
+          newSession: vi.fn().mockRejectedValue(
+            Object.assign(new Error("Authentication required"), { code: AUTH_REQUIRED_CODE }),
+          ),
+          authenticate: vi.fn(),
+        },
+        { authMethods: [{ id: "agent-login", name: "Agent login" }] },
+      );
+
+      await runAgentCommand("list-models", ["gemini", "--acp"], agentrqConfig.env, undefined, true);
+
+      expect(JSON.parse(logSpy.mock.calls.at(-1)?.[0])).toEqual({
+        agent: "gemini --acp",
+        models: [],
+        signInRequired: true,
+      });
+      expect(connection.authenticate).not.toHaveBeenCalled();
+      expect(spawnedAgents[0].kill).toHaveBeenCalled();
+    });
+
+    it("should fail a JSON model list for any other refusal", async () => {
+      mockConnection({ newSession: vi.fn().mockRejectedValue(new Error("boom")) });
+
+      await expect(
+        runAgentCommand("list-models", ["gemini", "--acp"], agentrqConfig.env, undefined, true),
+      ).rejects.toThrow("boom");
     });
 
     it("should list models from unstable_listProviders fallback", async () => {
@@ -1740,6 +1808,25 @@ describe("index", () => {
       expect(d.exit).toHaveBeenCalledWith(1);
     });
 
+    it("answers an agent not installed here as JSON, and exits 0", async () => {
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      const d = deps({
+        startDir: tmpdir(),
+        resolve: vi.fn(async () => Promise.reject(new AgentNotInstalled("antigravity-acp"))),
+      });
+
+      await runGateway(parseGatewayArgs(["--list-models", "--agent", "antigravity-acp", "--json"]), [], d);
+
+      expect(JSON.parse(logSpy.mock.calls.at(-1)?.[0])).toEqual({
+        agent: "antigravity-acp",
+        models: [],
+        installed: false,
+      });
+      expect(d.exit).toHaveBeenCalledWith(0);
+      expect(d.agentCommand).not.toHaveBeenCalled();
+      logSpy.mockRestore();
+    });
+
     it("reports a failure that is not an Error as it is", async () => {
       const d = deps({ resolve: vi.fn(async () => Promise.reject("registry down")) });
 
@@ -1747,6 +1834,29 @@ describe("index", () => {
 
       expect(errorSpy).toHaveBeenCalledWith("[acp-gateway] registry down");
       expect(d.exit).toHaveBeenCalledWith(1);
+    });
+  });
+
+  describe("npxHolds", () => {
+    function fakeSpawn(event: "exit" | "error", value?: number) {
+      return vi.fn(() => {
+        const child = new EventEmitter();
+        queueMicrotask(() => child.emit(event, value));
+        return child;
+      }) as any;
+    }
+
+    it("asks npx to run nothing from the package, refusing to install it", async () => {
+      const run = fakeSpawn("exit", 0);
+
+      await expect(npxHolds("@google/gemini-cli@0.58.0", run)).resolves.toBe(true);
+      expect(run.mock.calls[0][1]).toEqual(["--no", "-p", "@google/gemini-cli@0.58.0", "--", "node", "-e", ""]);
+      expect(run.mock.calls[0][2]).toMatchObject({ stdio: "ignore" });
+    });
+
+    it("takes a refusal, or no npx at all, as not held", async () => {
+      await expect(npxHolds("x@1", fakeSpawn("exit", 1))).resolves.toBe(false);
+      await expect(npxHolds("x@1", fakeSpawn("error"))).resolves.toBe(false);
     });
   });
 

@@ -67,7 +67,7 @@ You can specify gateway options before the `--` separator:
 
 - `--agent <registry-id>`: Runs an agent from the ACP registry instead of a command you supply yourself.
 - `--list-agents`: Prints every agent in the registry and how each one can run on this machine, then exits.
-- `--list-models`: Prints the models supported by the agent, then exits.
+- `--list-models`: Prints the models supported by the agent, then exits. With `--json` it is a check that changes nothing on the machine: an agent not installed here yet is answered with `"installed": false` rather than downloaded, and one that wants a sign-in with `"signInRequired": true` rather than a login. That is how a program tells whether an agent is ready.
 - `--model <model-id>`: Selects the model a session starts on. It can be changed while running from the agentrq interface.
 - `--effort <level>`: Selects the agent's initial reasoning effort level (e.g. `low`, `medium`, `high`).
 - `--allow-unverified-agent`: Installs a registry binary that publishes no checksum. Off by default.

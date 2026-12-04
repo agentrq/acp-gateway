@@ -238,6 +238,11 @@ describe("registry", () => {
   });
 
   describe("packageLaunchSpec", () => {
+    it("runs only what is already there when nothing may be installed", () => {
+      expect(packageLaunchSpec("npx", { package: "a@1" }, { install: false }).args).toEqual(["--no", "a@1"]);
+      expect(packageLaunchSpec("uvx", { package: "b" }, { install: false }).args).toEqual(["--offline", "b"]);
+    });
+
     it("runs npm packages through npx without prompting", () => {
       expect(packageLaunchSpec("npx", gemini.distribution.npx!)).toEqual({
         command: "npx",

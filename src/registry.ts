@@ -212,10 +212,13 @@ export function selectBinaryTarget(
 export function packageLaunchSpec(
   kind: "npx" | "uvx",
   distribution: PackageDistribution,
+  { install = true }: { install?: boolean } = {},
 ): LaunchSpec {
   // `npx -y` skips the install prompt, which would otherwise block a gateway
-  // that nobody is watching.
-  const args = kind === "npx" ? ["-y", distribution.package] : [distribution.package];
+  // that nobody is watching. Where nothing may be installed, `npx --no` and
+  // `uvx --offline` run only what is already on the machine.
+  const runner = kind === "npx" ? (install ? ["-y"] : ["--no"]) : install ? [] : ["--offline"];
+  const args = [...runner, distribution.package];
   return {
     command: kind,
     args: [...args, ...(distribution.args ?? [])],
