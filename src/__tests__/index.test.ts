@@ -1509,6 +1509,63 @@ describe("index", () => {
       expect(JSON.parse(lastLog)).toEqual({ agent: "gemini --acp", models: [] });
     });
 
+    // Cursor's three modes, as its session/new reports them.
+    const cursorModes = {
+      currentModeId: "agent",
+      availableModes: [
+        { id: "agent", name: "Agent", description: "Full tool access" },
+        { id: "plan", name: "Plan" },
+        { id: "ask", name: "Ask", description: "Read-only Q&A" },
+      ],
+    };
+
+    it("should list every session mode the agent reports, and the current one, in the JSON", async () => {
+      mockConnection({
+        newSession: vi.fn().mockResolvedValue({ sessionId: "m-sess", configOptions: [], modes: cursorModes }),
+      });
+
+      await runAgentCommand("list-models", ["cursor", "acp"], agentrqConfig.env, undefined, true);
+
+      expect(JSON.parse(logSpy.mock.calls.at(-1)?.[0])).toEqual({
+        agent: "cursor acp",
+        models: [],
+        modes: [
+          { id: "agent", name: "Agent", description: "Full tool access" },
+          { id: "plan", name: "Plan" },
+          { id: "ask", name: "Ask", description: "Read-only Q&A" },
+        ],
+        currentMode: "agent",
+      });
+    });
+
+    it("should keep the modes in the JSON when the models cannot be read", async () => {
+      const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      mockConnection({
+        newSession: vi.fn().mockResolvedValue({ sessionId: "m-sess", configOptions: [null], modes: cursorModes }),
+      });
+
+      await runAgentCommand("list-models", ["cursor", "acp"], agentrqConfig.env, undefined, true);
+
+      expect(JSON.parse(logSpy.mock.calls.at(-1)?.[0])).toMatchObject({
+        models: [],
+        currentMode: "agent",
+        modes: [{ id: "agent" }, { id: "plan" }, { id: "ask" }],
+      });
+      errSpy.mockRestore();
+    });
+
+    it("should print the modes after the models for a person", async () => {
+      mockConnection({
+        newSession: vi.fn().mockResolvedValue({ sessionId: "m-sess", configOptions: [], modes: cursorModes }),
+      });
+
+      await runAgentCommand("list-models", ["cursor", "acp"], agentrqConfig.env);
+
+      expect(logSpy.mock.calls.at(-1)?.[0]).toBe(
+        "\nModes:\n\n  * agent (current) — Full tool access\n    plan\n    ask — Read-only Q&A",
+      );
+    });
+
     it("should report an agent that wants a sign-in, without starting a login, when asked for JSON", async () => {
       const connection = mockConnection(
         {
@@ -1706,7 +1763,7 @@ describe("index", () => {
 
     it("derives the endpoint and passes every option through as a header value", () => {
       const options = parseGatewayArgs([
-        "--acp-version", "1", "--agent", "codex-acp", "--model", "m", "--effort", "high",
+        "--acp-version", "1", "--agent", "codex-acp", "--model", "m", "--effort", "high", "--mode", "plan",
         "--permission-timeout", "5", "--auth-method", "chatgpt",
       ]);
       expect(nativeOptionsFor(options, ["npx", "codex-acp"], ws(agentrq), "/work")).toEqual({
@@ -1717,6 +1774,7 @@ describe("index", () => {
         agentId: "codex-acp",
         modelId: "m",
         effort: "high",
+        modeId: "plan",
         permissionTimeoutMinutes: 5,
         authMethodId: "chatgpt",
         cwd: "/work",
@@ -1733,6 +1791,17 @@ describe("index", () => {
       expect(optsNoVal.effort).toBeUndefined();
       expect(consoleSpy).toHaveBeenCalledWith(
         "[acp] Warning: --effort provided without a level; ignoring.",
+      );
+      consoleSpy.mockRestore();
+    });
+
+    it("parses --mode and warns when missing a value", () => {
+      const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      expect(parseGatewayArgs(["--mode", "plan"]).modeId).toBe("plan");
+
+      expect(parseGatewayArgs(["--mode", "--verbose"]).modeId).toBeUndefined();
+      expect(consoleSpy).toHaveBeenCalledWith(
+        "[acp] Warning: --mode provided without a mode id; ignoring.",
       );
       consoleSpy.mockRestore();
     });
@@ -2107,6 +2176,7 @@ describe("index", () => {
           "--json",
           "--model",
           "--effort",
+          "--mode",
           "--list-auth-methods",
           "--login",
           "--logout",

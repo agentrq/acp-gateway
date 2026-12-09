@@ -4,6 +4,8 @@ import {
   isModelConfigOption,
   extractModels,
   formatModelsText,
+  extractModes,
+  formatModesText,
   type AgentModelsResult,
 } from "../models.js";
 
@@ -459,4 +461,44 @@ describe("models", () => {
     });
   });
 
+});
+
+describe("extractModes", () => {
+  it("is empty when the agent reports no modes", () => {
+    expect(extractModes(undefined)).toEqual({});
+    expect(extractModes(null)).toEqual({});
+    expect(extractModes({ currentModeId: "x", availableModes: [] })).toEqual({});
+  });
+
+  it("lists every mode as the agent gives it, auto-approving ones included", () => {
+    expect(
+      extractModes({
+        currentModeId: "default",
+        availableModes: [
+          { id: "default", name: "Manual", description: "Always ask before making changes" },
+          { id: "bypassPermissions", name: "Bypass permissions", description: null },
+        ],
+      }),
+    ).toEqual({
+      modes: [
+        { id: "default", name: "Manual", description: "Always ask before making changes" },
+        { id: "bypassPermissions", name: "Bypass permissions" },
+      ],
+      currentMode: "default",
+    });
+  });
+});
+
+describe("formatModesText", () => {
+  it("marks the current mode and shows descriptions", () => {
+    expect(
+      formatModesText(
+        [
+          { id: "agent", name: "Agent" },
+          { id: "ask", name: "Ask", description: "Read-only" },
+        ],
+        "ask",
+      ),
+    ).toBe("Modes:\n\n    agent\n  * ask (current) — Read-only");
+  });
 });

@@ -67,9 +67,10 @@ You can specify gateway options before the `--` separator:
 
 - `--agent <registry-id>`: Runs an agent from the ACP registry instead of a command you supply yourself.
 - `--list-agents`: Prints every agent in the registry and how each one can run on this machine, then exits.
-- `--list-models`: Prints the models supported by the agent, then exits. With `--json` it is a check that changes nothing on the machine: an agent not installed here yet is answered with `"installed": false` rather than downloaded, and one that wants a sign-in with `"signInRequired": true` rather than a login. That is how a program tells whether an agent is ready.
+- `--list-models`: Prints the models supported by the agent, then exits. With `--json` it is a check that changes nothing on the machine: an agent not installed here yet is answered with `"installed": false` rather than downloaded, and one that wants a sign-in with `"signInRequired": true` rather than a login. That is how a program tells whether an agent is ready. It also lists the agent's session modes, as `"modes"` and `"currentMode"`, when the agent has any.
 - `--model <model-id>`: Selects the model a session starts on. It can be changed while running from the agentrq interface.
 - `--effort <level>`: Selects the agent's initial reasoning effort level (e.g. `low`, `medium`, `high`).
+- `--mode <mode-id>`: Selects the session mode each new session starts in, one of those `--list-models` prints. AgentRQ applies it.
 - `--allow-unverified-agent`: Installs a registry binary that publishes no checksum. Off by default.
 - `--registry-url <url>`: Reads a different registry index (for pinning, or for testing).
 - `--mcp-json <path>`: Reads an MCP config in addition to the one found near the working directory, so the gateway can run from outside its workspace. The path is to the file itself and the filename need not be `.mcp.json`; a directory is taken to mean the `.mcp.json` inside it. Where both files define a server under the same name, the one named here wins. A path that cannot be read is an error rather than a quiet fall back to the directory.
@@ -321,7 +322,7 @@ directory and to keep the agent across a new connection (below).
 - **Before connecting** it sends a plain `GET` with the token, so a problem is named rather than retried for ever:
   an old server without the endpoint (404), a bad token (401/403, with the server's reason), or a proxy that does
   not pass `Upgrade` for `/api/acp/`. Each of these exits 1.
-- **Options travel as headers.** `--agent`, `--model`, `--effort`, `--permission-timeout` and `--auth-method` reach
+- **Options travel as headers.** `--agent`, `--model`, `--effort`, `--mode`, `--permission-timeout` and `--auth-method` reach
   AgentRQ in the WebSocket handshake, along with the working directory every session runs in. AgentRQ applies them,
   and can change the model while running.
 - **Dropped connections resume.** The gateway reconnects with backoff (1 s doubling to 60 s), for as long as it
