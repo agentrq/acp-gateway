@@ -9,10 +9,12 @@
  */
 
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import * as path from "node:path";
 import { createInterface } from "node:readline/promises";
 import type * as acp from "@agentclientprotocol/sdk";
 import { needsShell, spawnArgsFor, spawnTarget } from "./index.js";
-import { AGENT_STDERR_TAIL_LENGTH, showingAgentStderr } from "./log.js";
+import { AGENT_STDERR_TAIL_LENGTH, debug, showingAgentStderr } from "./log.js";
 
 /** JSON-RPC code ACP reserves for "the user must authenticate first". */
 export const AUTH_REQUIRED_CODE = -32000;
@@ -135,6 +137,26 @@ function errorParts(err: unknown): { code?: number; message: string } {
     code: typeof source.code === "number" ? source.code : undefined,
     message: typeof source.message === "string" ? source.message : "",
   };
+}
+
+/**
+ * Everything a failure says, for a person and for finding a sign-in command
+ * in: its message, and the `data` agents put their explanation in.
+ */
+export function errorText(err: unknown): string {
+  const { message } = errorParts(err);
+  const holder = err && typeof err === "object" ? (err as { data?: unknown; error?: { data?: unknown } }) : {};
+  const data = holder.data ?? holder.error?.data;
+  const detail =
+    data === undefined || data === null
+      ? ""
+      : typeof data === "string"
+        ? data
+        : typeof (data as { details?: unknown }).details === "string"
+          ? (data as { details: string }).details
+          : JSON.stringify(data);
+  const text = detail && !message.includes(detail) ? [message, detail].filter(Boolean).join(": ") : message;
+  return text || (err instanceof Error ? err.message : String(err));
 }
 
 /**
@@ -390,6 +412,66 @@ async function authenticateAgent(
 }
 
 /**
+ * The sign-in command an agent tells its user to run, from a method's
+ * description or a refusal: "Run `kilo auth login` in the terminal", "Run
+ * 'agent login' first", "Please run `auggie login`". Only a command that signs
+ * in counts, so an unrelated instruction is never run.
+ */
+export function cliLoginCommand(text: string | null | undefined): string[] | undefined {
+  for (const [, command] of (text ?? "").matchAll(/\brun\s+[`'"]([^`'"]+)[`'"]/gi)) {
+    const words = command.trim().split(/\s+/);
+    if (words.length > 1 && words.slice(1).some((w) => /^(login|auth|signin|sign-in)$/i.test(w))) {
+      return words;
+    }
+  }
+  return undefined;
+}
+
+/** A program's name without its directory or a Windows extension. */
+function programName(command: string): string {
+  return path.basename(command).replace(/\.(exe|cmd|bat)$/i, "");
+}
+
+/**
+ * How to run an agent's own sign-in command, `words`, the way the agent itself
+ * is launched: a package runner runs the named program from the same package
+ * (`npx -y -p <package> kilo auth login`), and an installed binary runs itself,
+ * or the program beside it, with the command's arguments. Undefined when the
+ * command names a program that is not this agent's.
+ */
+export function cliLoginLaunch(words: string[], launch: AgentLaunch): AgentLaunch | undefined {
+  const [program, ...rest] = words;
+  const runner = programName(launch.command);
+  if (runner === "npx" || runner === "uvx") {
+    const pkg = launch.args.find((a) => !a.startsWith("-"));
+    if (!pkg) return undefined;
+    const args = runner === "npx" ? ["-y", "-p", pkg, program, ...rest] : ["--from", pkg, program, ...rest];
+    return { command: launch.command, args, env: launch.env };
+  }
+  const name = programName(launch.command);
+  if (name === program || name.endsWith(`-${program}`)) {
+    return { command: launch.command, args: rest, env: launch.env };
+  }
+  const beside = path.join(path.dirname(launch.command), program);
+  if (path.isAbsolute(launch.command) && existsSync(beside)) {
+    return { command: beside, args: rest, env: launch.env };
+  }
+  return undefined;
+}
+
+/**
+ * Runs the sign-in command an agent names, at this terminal. The command
+ * replaces the agent's own arguments: it is the agent's program, run to sign
+ * in rather than to speak ACP.
+ */
+export async function runCliLogin(words: string[], launch: AgentLaunch): Promise<boolean> {
+  const cli = cliLoginLaunch(words, launch);
+  if (!cli) return false;
+  await runTerminalAuth({ id: words.join(" "), name: words.join(" ") } as acp.AuthMethod, cli);
+  return true;
+}
+
+/**
  * Runs a `terminal` login by re-launching the configured agent interactively.
  *
  * The protocol has the client reproduce its own agent invocation with the
@@ -424,7 +506,9 @@ export async function runTerminalAuth(
       if (code === 0) return resolve();
       reject(
         new Error(
-          `Terminal login "${method.id}" failed (code=${code}, signal=${signal}).`,
+          `Terminal login "${method.id}" failed (code=${code}, signal=${signal}). ` +
+            `If it showed a code or a link, it may have expired before it was approved: ` +
+            `run the same --login again and approve it within a few minutes.`,
         ),
       );
     });
@@ -456,11 +540,17 @@ export async function runAuthMethod(
   if (type === "terminal") {
     await runTerminalAuth(method, launch);
   } else {
+    // An agent method whose description says to run a sign-in command first —
+    // Cursor's, Copilot's and Kilo's do — signs nobody in by itself: run the
+    // command here, then let the agent pick up what it saved.
+    const command = cliLoginCommand(method.description);
+    if (interactive && command) await runCliLogin(command, launch);
     // A `terminal` or `env_var` method must never reach `authenticate` — the
     // agent does not implement one for it.
     await authenticateAgent(connection, method, interactive, askUntil);
   }
-  console.error(`[auth] Logged in with "${method.name}" (${method.id}).`);
+  // Not "logged in" yet: only a session the agent then accepts says that.
+  debug(`[auth] Sign-in with "${method.name}" (${method.id}) finished.`);
 }
 
 export interface LoginOptions {
@@ -488,7 +578,7 @@ export async function login({
   ask,
 }: LoginOptions): Promise<acp.AuthMethod | undefined> {
   if (!methods?.length) {
-    console.error("[auth] The agent advertises no authentication methods; nothing to log in to.");
+    console.error("[auth] The agent advertises no login methods.");
     return undefined;
   }
 

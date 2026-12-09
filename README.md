@@ -77,7 +77,7 @@ You can specify gateway options before the `--` separator:
 - `--verbose`: Prints everything — the connection to AgentRQ, the agent's own logs, and what the one-shot commands exchange with the agent. Without it the gateway only prints warnings and errors; the agent's logs are kept back and shown only if it fails. Commands that print something and exit, like `--list-models`, print just that.
 - `--help` / `-h`: Explains every option, with examples. Also shown when `acp-gateway` is run with nothing to do.
 - `--list-auth-methods`: Prints the login methods the agent advertises, then exits. With `--json`, prints them for a program to read.
-- `--login [method-id]`: Logs in to the agent, then exits.
+- `--login [method-id]`: Logs in to the agent, then exits. A login counts only once a freshly started agent accepts a session: one that reports success without signing anyone in fails with what the agent says instead. When a login method's description, or the agent's refusal, names the agent's own sign-in command ("Run `kilo auth login` in the terminal", "Please run `auggie login`"), that command is run at the terminal first, from the same package or install as the agent.
 - `--logout`: Ends the agent's authenticated state, then exits (only for agents that support logout).
 - `--mcp-login <name>`: Signs the gateway in to the `.mcp.json` server `<name>` when that server wants an OAuth login, then exits. See [MCP Servers That Need a Login](#mcp-servers-that-need-a-login).
 - `--mcp-logout <name>`: Forgets the saved login for that server, then exits.

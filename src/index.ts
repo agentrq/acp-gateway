@@ -12,7 +12,7 @@
 
 import { spawn } from "node:child_process";
 import { Writable, Readable } from "node:stream";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import * as acp from "@agentclientprotocol/sdk";
@@ -22,12 +22,15 @@ import { runNative, type NativeOptions } from "./native.js";
 import { nativeEndpoint, tokenFrom } from "./nativeFrames.js";
 import { LocalACPClient } from "./localClient.js";
 import {
+  cliLoginCommand,
   describeAuthMethods,
+  errorText,
   isAuthRequiredError,
   listAuthMethods,
   login,
   logout,
   promptUrlElicitationOnTerminal,
+  runCliLogin,
   supportsLogout,
   type AuthConnection,
   type LoginOptions,
@@ -494,11 +497,75 @@ export async function createSessionWithAuth(
     // afterwards. Typing it here beats reading messages downstream and missing
     // whichever one nobody thought of.
     try {
-      await login({ ...auth, connection: connection as unknown as AuthConnection });
-      return await connection.newSession(params);
+      const used = await login({ ...auth, connection: connection as unknown as AuthConnection });
+      let session: acp.NewSessionResponse;
+      try {
+        session = await connection.newSession(params);
+      } catch (again) {
+        // An agent with no login over ACP may name the command that signs it
+        // in ("Please run `auggie login`"); with someone here, run it.
+        const command = cliLoginCommand(errorText(again));
+        if (!auth.interactive || !command || !(await runCliLogin(command, auth.launch))) throw again;
+        session = await connection.newSession(params);
+      }
+      announceLogin(used);
+      return session;
     } catch (authErr) {
       throw new AuthenticationFailed(authErr, Boolean(auth.methods?.length));
     }
+  }
+}
+
+/** Says the agent is signed in — only once it has accepted a session. */
+function announceLogin(method: { name: string; id: string } | undefined): void {
+  console.error(
+    method
+      ? `[auth] Logged in with "${method.name}" (${method.id}): the agent accepts a session.`
+      : "[auth] Logged in: the agent accepts a session.",
+  );
+}
+
+/**
+ * Proves a login worked: a fresh agent, started as tasks will start it, must
+ * accept a session. Sign-ins that report success without signing anyone in —
+ * a login method that does nothing by itself, credentials the agent cannot
+ * read back — are caught here rather than on the first task. When the agent's
+ * refusal names its own sign-in command, that is run once, at this terminal.
+ */
+export async function verifyLogin(
+  acpCmdArgs: string[],
+  env: Record<string, string> | undefined,
+  method: { name: string; id: string } | undefined,
+  interactive: boolean,
+  open: typeof openAgentConnection = openAgentConnection,
+): Promise<void> {
+  const [cmd, ...cmdArgs] = acpCmdArgs;
+  console.error("[auth] Checking that the agent accepts the login (starting a session)...");
+  for (let attempt = 0; ; attempt++) {
+    const isolated = makeIsolatedDir();
+    let refusal: unknown;
+    let agent: AgentConnection | undefined;
+    try {
+      agent = await open({ acpCmdArgs, env, label: "login check", cwd: isolated.dir });
+      await agent.connection.newSession({ cwd: isolated.dir, mcpServers: [] });
+    } catch (err) {
+      if (!isAuthRequiredError(err)) throw err;
+      refusal = err;
+    } finally {
+      agent?.acpClient?.dispose?.();
+      if (agent) terminateAgentProcess(agent.process);
+      isolated.remove();
+    }
+    if (refusal === undefined) return announceLogin(method);
+
+    const command = cliLoginCommand(errorText(refusal));
+    if (attempt === 0 && interactive && command && (await runCliLogin(command, { command: cmd, args: cmdArgs, env }))) {
+      continue;
+    }
+    throw new Error(
+      `The agent still refuses to start a session after the login: ${errorText(refusal)}` +
+        (command && !interactive ? `. Run "${command.join(" ")}" for this agent in a terminal, or this --login from one.` : ""),
+    );
   }
 }
 
@@ -774,6 +841,7 @@ export async function resolveAgentCommand(
   explicitCommand: string[],
   fetchImpl: typeof fetch = fetch,
   npxCached: (pkg: string) => Promise<boolean> = npxHolds,
+  npxBin: (pkg: string) => Promise<string | undefined> = npxUnlinkedBin,
 ): Promise<{ command: string[]; env?: Record<string, string> }> {
   if (!options.agentId) return { command: explicitCommand };
 
@@ -793,7 +861,79 @@ export async function resolveAgentCommand(
     `[registry] Running "${options.agentId}" via ${spec.kind}: ${spec.command} ${spec.args.join(" ")}`,
   );
 
+  if (spec.kind === "npx" && spec.args[0] === "-y") {
+    // A package npm installs without its command — cline@3.0.76 is one — has
+    // npx fail with "not found" however often it is started. Its own program
+    // is still in the package, so run that.
+    const [, pkgSpec, ...agentArgs] = spec.args;
+    const bin = await npxBin(pkgSpec);
+    if (bin) {
+      console.error(
+        `[registry] npm installed "${pkgSpec}" without its command; running its program directly: ${bin}`,
+      );
+      return { command: [...launchFor(bin), ...agentArgs], env: spec.env };
+    }
+  }
+
   return { command: [spec.command, ...spec.args], env: spec.env };
+}
+
+/** A package's program as a command: a Node script runs under this Node, anything else as itself. */
+export function launchFor(bin: string, read: (p: string) => string = (p) => readFileSync(p, "utf8").slice(0, 200)): string[] {
+  let head = "";
+  try {
+    head = read(bin);
+  } catch {}
+  return /\.[cm]?js$/.test(bin) || /^#!.*\bnode\b/.test(head) ? [process.execPath, bin] : [bin];
+}
+
+/** The package name in an npm spec, without its version. */
+export function packageName(pkgSpec: string): string {
+  const at = pkgSpec.indexOf("@", pkgSpec.startsWith("@") ? 1 : 0);
+  return at === -1 ? pkgSpec : pkgSpec.slice(0, at);
+}
+
+/**
+ * The program of an npx package whose command npm did not link, or undefined
+ * when the command is there (or the package cannot be read). Installs the
+ * package as npx would on the agent's first start, and asks npx where.
+ */
+export async function npxUnlinkedBin(
+  pkgSpec: string,
+  run: typeof spawn = spawn,
+  exists: (p: string) => boolean = existsSync,
+  read: (p: string) => string = (p) => readFileSync(p, "utf8"),
+): Promise<string | undefined> {
+  const target = spawnTarget("npx");
+  const pathVar = await new Promise<string>((resolve) => {
+    let out = "";
+    const child = run(
+      ...spawnArgsFor(target, ["-y", "-p", pkgSpec, "--", "node", "-e", "process.stdout.write(process.env.PATH || '')"]),
+      { stdio: ["ignore", "pipe", "ignore"], shell: needsShell(target) },
+    );
+    child.stdout?.on("data", (chunk: Buffer) => (out += chunk.toString()));
+    child.on("error", () => resolve(""));
+    child.on("exit", () => resolve(out));
+  });
+  const binDir = pathVar
+    .split(path.delimiter)
+    .find((dir) => dir.includes("_npx") && path.basename(dir) === ".bin");
+  if (!binDir) return undefined;
+  const name = packageName(pkgSpec);
+  let bins: Record<string, string>;
+  try {
+    const declared = JSON.parse(read(path.join(path.dirname(binDir), name, "package.json"))).bin;
+    bins = typeof declared === "string" ? { [name.split("/").pop()!]: declared } : declared ?? {};
+  } catch {
+    return undefined;
+  }
+  const unscoped = name.split("/").pop()!;
+  const binName = unscoped in bins ? unscoped : Object.keys(bins).length === 1 ? Object.keys(bins)[0] : undefined;
+  if (!binName) return undefined;
+  const linked = ["", ".cmd", ".ps1"].some((ext) => exists(path.join(binDir, binName + ext)));
+  if (linked) return undefined;
+  const program = path.join(path.dirname(binDir), name, bins[binName]);
+  return exists(program) ? program : undefined;
 }
 
 /**
@@ -922,6 +1062,7 @@ export async function runAgentCommand(
   env: Record<string, string> | undefined,
   authMethodId?: string,
   json = false,
+  verify: typeof verifyLogin = verifyLogin,
 ): Promise<void> {
   const [cmd, ...cmdArgs] = acpCmdArgs;
   const isolated = command === "list-models" ? makeIsolatedDir() : undefined;
@@ -1060,13 +1201,18 @@ export async function runAgentCommand(
       return;
     }
 
-    await login({
+    const interactive = isInteractiveTerminal();
+    const used = await login({
       connection,
       methods: authMethods,
       launch: { command: cmd, args: cmdArgs, env },
       preferredId: authMethodId,
-      interactive: isInteractiveTerminal(),
+      interactive,
     });
+    // The agent that ran the login goes first, so the check starts afresh.
+    agent.acpClient?.dispose?.();
+    terminateAgentProcess(agent.process);
+    await verify(acpCmdArgs, env, used, interactive);
   } finally {
     agent.acpClient?.dispose?.();
     terminateAgentProcess(agent.process);
