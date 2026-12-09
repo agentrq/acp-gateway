@@ -9,6 +9,10 @@ import { followAgentStderr } from "../log.js";
 import {
   AUTH_REQUIRED_CODE,
   authMethodType,
+  cliLoginCommand,
+  cliLoginLaunch,
+  errorText,
+  runCliLogin,
   authMethodVars,
   describeAuthMethods,
   findLoopbackRedirect,
@@ -448,6 +452,106 @@ describe("auth", () => {
 
       expect(connection.authenticate).not.toHaveBeenCalled();
       expect(spawnMock).toHaveBeenCalled();
+    });
+  });
+
+  describe("sign-in commands an agent names", () => {
+    it("reads the command from a method's description or a refusal", () => {
+      expect(cliLoginCommand("Run `kilo auth login` in the terminal")).toEqual(["kilo", "auth", "login"]);
+      expect(cliLoginCommand("Authenticate using existing Cursor login credentials. Run 'agent login' first if not logged in.")).toEqual(["agent", "login"]);
+      expect(cliLoginCommand('Auggie does not support ACP auth. Please run "auggie login" then try again.')).toEqual(["auggie", "login"]);
+      expect(cliLoginCommand("Run `copilot login` in the terminal")).toEqual(["copilot", "login"]);
+    });
+
+    it("never takes an instruction that does not sign in", () => {
+      expect(cliLoginCommand("Run `npm install` first, then run `login`")).toBeUndefined();
+      expect(cliLoginCommand("Sign in through the agent")).toBeUndefined();
+      expect(cliLoginCommand(undefined)).toBeUndefined();
+    });
+
+    it("runs a package's named program from the same package", () => {
+      const npx = { command: "npx", args: ["-y", "@kilocode/cli@7.8.32", "acp"], env: { A: "1" } };
+      expect(cliLoginLaunch(["kilo", "auth", "login"], npx)).toEqual({
+        command: "npx",
+        args: ["-y", "-p", "@kilocode/cli@7.8.32", "kilo", "auth", "login"],
+        env: { A: "1" },
+      });
+      expect(cliLoginLaunch(["tool", "login"], { command: "uvx", args: ["tool-acp==1"] })).toEqual({
+        command: "uvx",
+        args: ["--from", "tool-acp==1", "tool", "login"],
+        env: undefined,
+      });
+      expect(cliLoginLaunch(["x", "login"], { command: "npx", args: ["-y"] })).toBeUndefined();
+    });
+
+    it("runs an installed agent itself, or the program beside it", () => {
+      expect(cliLoginLaunch(["agent", "login"], { command: "/opt/cursor/cursor-agent", args: ["acp"] })).toEqual({
+        command: "/opt/cursor/cursor-agent",
+        args: ["login"],
+        env: undefined,
+      });
+      expect(cliLoginLaunch(["node", "login"], { command: process.execPath, args: [] })).toMatchObject({ args: ["login"] });
+      const dir = require("node:path").dirname(process.execPath);
+      const node = require("node:path").basename(process.execPath);
+      expect(cliLoginLaunch([node, "login"], { command: require("node:path").join(dir, "some-acp-agent"), args: ["acp"] })).toEqual({
+        command: require("node:path").join(dir, node),
+        args: ["login"],
+        env: undefined,
+      });
+      // A program that is neither the agent nor beside it is not this agent's to run.
+      expect(cliLoginLaunch(["gcloud", "auth", "login"], { command: "/opt/x/agent-bin", args: [] })).toBeUndefined();
+      expect(cliLoginLaunch(["gcloud", "auth", "login"], { command: "agent-bin", args: [] })).toBeUndefined();
+    });
+
+    it("runs the command at the terminal, or says it cannot", async () => {
+      const child = new EventEmitter();
+      spawnMock.mockReturnValue(child as any);
+      const pending = runCliLogin(["copilot", "login"], { command: "npx", args: ["-y", "@github/copilot@1", "--acp"] });
+      child.emit("exit", 0, null);
+      await expect(pending).resolves.toBe(true);
+      expect(spawnMock.mock.calls[0][1]).toEqual(["-y", "-p", "@github/copilot@1", "copilot", "login"]);
+      await expect(runCliLogin(["gcloud", "login"], { command: "bin", args: [] })).resolves.toBe(false);
+    });
+
+    it("runs the command a method's description names before asking the agent to authenticate", async () => {
+      const child = new EventEmitter();
+      spawnMock.mockReturnValue(child as any);
+      const order: string[] = [];
+      spawnMock.mockImplementation((() => {
+        order.push("cli");
+        queueMicrotask(() => child.emit("exit", 0, null));
+        return child;
+      }) as any);
+      const connection = { authenticate: vi.fn(async () => order.push("authenticate")), logout: vi.fn() };
+      const kilo = { id: "kilo-login", name: "Login with Kilo", description: "Run `kilo auth login` in the terminal" };
+      await runAuthMethod(connection, kilo as any, { command: "npx", args: ["-y", "@kilocode/cli@7", "acp"] }, { interactive: true });
+      expect(order).toEqual(["cli", "authenticate"]);
+      // Without a terminal only the agent is asked.
+      order.length = 0;
+      await runAuthMethod(connection, kilo as any, { command: "npx", args: ["-y", "@kilocode/cli@7", "acp"] });
+      expect(order).toEqual(["authenticate"]);
+    });
+
+    it("says what a failed terminal login may mean", async () => {
+      const child = new EventEmitter();
+      spawnMock.mockReturnValue(child as any);
+      const pending = runTerminalAuth(terminalMethod, launch);
+      child.emit("exit", 1, null);
+      await expect(pending).rejects.toThrow(/may have expired before it was approved/);
+    });
+  });
+
+  describe("errorText", () => {
+    it("joins the message and the explanation agents put in data", () => {
+      expect(errorText({ code: -32000, message: "Authentication required", data: { details: "Please run `auggie login`" } })).toBe(
+        "Authentication required: Please run `auggie login`",
+      );
+      expect(errorText({ error: { code: -32000, message: "No", data: "because" } })).toBe("No: because");
+      expect(errorText({ message: "Auth", data: { reason: 1 } })).toBe('Auth: {"reason":1}');
+      expect(errorText({ message: "Same: x", data: "x" })).toBe("Same: x");
+      expect(errorText({ message: "Only" })).toBe("Only");
+      expect(errorText("plain")).toBe("plain");
+      expect(errorText(new Error(""))).toBe("");
     });
   });
 

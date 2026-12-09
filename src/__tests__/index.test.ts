@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
+import * as path from "node:path";
 import * as acp from "@agentclientprotocol/sdk";
 import {
   AuthenticationFailed,
@@ -39,6 +40,10 @@ import {
   startNativeMode,
   runGateway,
   npxHolds,
+  npxUnlinkedBin,
+  launchFor,
+  packageName,
+  verifyLogin,
 } from "../index.js";
 import { AUTH_REQUIRED_CODE } from "../auth.js";
 import { AgentNotInstalled } from "../agentInstall.js";
@@ -408,6 +413,112 @@ describe("index", () => {
 
     it("should describe a failure that is not an Error", () => {
       expect(new AuthenticationFailed("no").message).toBe("no");
+    });
+
+    const namesItsLogin = () =>
+      Object.assign(new Error("Authentication required"), {
+        code: AUTH_REQUIRED_CODE,
+        data: { details: "This agent cannot sign in over ACP. Please run `node login` then try again." },
+      });
+
+    it("should run the sign-in command an agent with no login methods names, at a terminal", async () => {
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      spawnedAgents.length = 0;
+      const connection: any = {
+        newSession: vi.fn().mockRejectedValueOnce(namesItsLogin()).mockRejectedValueOnce(namesItsLogin()).mockResolvedValue({ sessionId: "s3" }),
+        authenticate: vi.fn(),
+      };
+
+      const pending = createSessionWithAuth(connection, {} as any, { ...auth, methods: [], interactive: true });
+      await vi.waitFor(() => expect(spawnedAgents.length).toBe(1));
+      spawnedAgents[0].emit("exit", 0, null);
+
+      await expect(pending).resolves.toMatchObject({ sessionId: "s3" });
+      expect(errorSpy).toHaveBeenCalledWith("[auth] Logged in: the agent accepts a session.");
+      errorSpy.mockRestore();
+    });
+
+    it("should not run a named sign-in command without a terminal", async () => {
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      spawnedAgents.length = 0;
+      const connection: any = { newSession: vi.fn().mockRejectedValue(namesItsLogin()), authenticate: vi.fn() };
+
+      const failure = await createSessionWithAuth(connection, {} as any, { ...auth, methods: [] }).catch((e) => e);
+
+      expect(failure).toBeInstanceOf(AuthenticationFailed);
+      expect(spawnedAgents).toHaveLength(0);
+      errorSpy.mockRestore();
+    });
+  });
+
+  describe("verifyLogin", () => {
+    let errorSpy: any;
+    beforeEach(() => {
+      spawnedAgents.length = 0;
+      errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    });
+    afterEach(() => errorSpy.mockRestore());
+
+    const refusal = (details?: string) =>
+      Object.assign(new Error("Authentication required"), { code: AUTH_REQUIRED_CODE, ...(details ? { data: { details } } : {}) });
+    const agentThat = (...answers: unknown[]) => {
+      const opened: any[] = [];
+      const open = vi.fn(async () => {
+        const answer = answers[opened.length];
+        const agent = {
+          connection: { newSession: vi.fn(async () => { if (answer instanceof Error) throw answer; return { sessionId: "ok" }; }) },
+          process: { kill: vi.fn() },
+          acpClient: { dispose: vi.fn() },
+        };
+        opened.push(agent);
+        return agent as any;
+      });
+      return { open, opened };
+    };
+    const printed = () => errorSpy.mock.calls.flat().join("\n");
+
+    it("says the agent is logged in only once a fresh agent accepts a session", async () => {
+      const { open, opened } = agentThat("ok");
+      await verifyLogin(["node", "agent.js"], undefined, { name: "Login", id: "l" }, false, open);
+      expect(printed()).toContain('[auth] Logged in with "Login" (l): the agent accepts a session.');
+      expect(opened[0].process.kill).toHaveBeenCalled();
+      expect(opened[0].acpClient.dispose).toHaveBeenCalled();
+    });
+
+    it("runs the sign-in command the refusal names, once, and checks again", async () => {
+      const { open } = agentThat(refusal("Please run `node login`"), "ok");
+      const pending = verifyLogin(["node", "agent.js"], { A: "1" }, undefined, true, open);
+      await vi.waitFor(() => expect(spawnedAgents.length).toBe(1));
+      spawnedAgents[0].emit("exit", 0, null);
+      await pending;
+      expect(open).toHaveBeenCalledTimes(2);
+      expect(printed()).toContain("[auth] Logged in: the agent accepts a session.");
+    });
+
+    it("reports a sign-in the agent still refuses, naming the command to run where nobody can run it here", async () => {
+      await expect(
+        verifyLogin(["node", "agent.js"], undefined, undefined, false, agentThat(refusal("Please run `node login`")).open),
+      ).rejects.toThrow(/still refuses to start a session after the login: Authentication required: Please run `node login`\. Run "node login"/);
+      await expect(verifyLogin(["node", "agent.js"], undefined, undefined, true, agentThat(refusal()).open)).rejects.toThrow(
+        /still refuses to start a session after the login: Authentication required$/,
+      );
+    });
+
+    it("stops after one named sign-in that did not help", async () => {
+      const { open } = agentThat(refusal("Please run `node login`"), refusal("Please run `node login`"));
+      const pending = verifyLogin(["node", "agent.js"], undefined, undefined, true, open);
+      await vi.waitFor(() => expect(spawnedAgents.length).toBe(1));
+      spawnedAgents[0].emit("exit", 0, null);
+      await expect(pending).rejects.toThrow(/still refuses/);
+      expect(open).toHaveBeenCalledTimes(2);
+    });
+
+    it("passes on a failure that is not about signing in", async () => {
+      await expect(
+        verifyLogin(["node", "agent.js"], undefined, undefined, false, agentThat(new Error("cwd gone")).open),
+      ).rejects.toThrow("cwd gone");
+      const failingOpen = vi.fn().mockRejectedValue(new Error("spawn failed"));
+      await expect(verifyLogin(["node"], undefined, undefined, false, failingOpen)).rejects.toThrow("spawn failed");
     });
   });
 
@@ -1034,13 +1145,17 @@ describe("index", () => {
         }),
       });
 
+      const npxBin = vi.fn().mockResolvedValue(undefined);
       const resolved = await resolveAgentCommand(
         options({ agentId: "gemini" }),
         [],
         fetchImpl as any,
+        undefined,
+        npxBin,
       );
       errorSpy.mockRestore();
 
+      expect(npxBin).toHaveBeenCalledWith("@google/gemini-cli@0.58.0");
       expect(resolved.command[0]).toMatch(/^npx/);
       expect(resolved.command.slice(1)).toEqual(["-y", "@google/gemini-cli@0.58.0", "--acp"]);
       expect(resolved.env).toEqual({ K: "v" });
@@ -1075,6 +1190,7 @@ describe("index", () => {
         [],
         fetchImpl as any,
         npxCached,
+        async () => undefined,
       );
 
       expect(check.command.slice(1)).toEqual(["--no", "@google/gemini-cli@0.58.0"]);
@@ -1555,6 +1671,18 @@ describe("index", () => {
       expect(connection.authenticate).toHaveBeenCalledWith({ methodId: "oauth" });
     });
 
+    it("should check the login with a fresh agent, handing it the method used", async () => {
+      mockConnection({ authenticate: vi.fn().mockResolvedValue({}) }, {
+        authMethods: [{ id: "agent-login", name: "Agent login" }],
+      });
+      const verify = vi.fn().mockResolvedValue(undefined);
+
+      await runAgentCommand("login", ["gemini", "--acp"], agentrqConfig.env, undefined, false, verify);
+
+      expect(verify).toHaveBeenCalledWith(["gemini", "--acp"], agentrqConfig.env, expect.objectContaining({ id: "agent-login" }), expect.any(Boolean));
+      expect(spawnedAgents[0].kill).toHaveBeenCalled();
+    });
+
     it("should still shut the agent down when the login fails", async () => {
       mockConnection({ authenticate: vi.fn() }, {
         authMethods: [{ id: "agent-login", name: "Agent login" }],
@@ -1673,9 +1801,10 @@ describe("index", () => {
       expect((nativeOptionsFor(options, ["gemini"], ws(agentrq), "/w", false) as any).login).toBeUndefined();
 
       const native = nativeOptionsFor(options, [process.execPath, "agent.js"], ws(agentrq), "/w", true) as any;
-      // The mocked agent offers no login methods, so the login has nothing to do.
+      // The mocked agent offers no login methods and accepts a session as it is.
       await expect(native.login()).resolves.toBeUndefined();
-      expect(errorSpy.mock.calls.flat().join("\n")).toContain("advertises no authentication methods");
+      expect(errorSpy.mock.calls.flat().join("\n")).toContain("advertises no login methods");
+      expect(errorSpy.mock.calls.flat().join("\n")).toContain("the agent accepts a session");
       errorSpy.mockRestore();
     });
 
@@ -1857,6 +1986,106 @@ describe("index", () => {
     it("takes a refusal, or no npx at all, as not held", async () => {
       await expect(npxHolds("x@1", fakeSpawn("exit", 1))).resolves.toBe(false);
       await expect(npxHolds("x@1", fakeSpawn("error"))).resolves.toBe(false);
+    });
+  });
+
+  describe("npx packages whose command npm did not link", () => {
+    const registry = (pkg: string, args: string[] = ["--acp"]) =>
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          version: "1.0.0",
+          agents: [{ id: "cline", name: "Cline", version: "3.0.76", description: "", distribution: { npx: { package: pkg, args } } }],
+        }),
+      });
+    const options = { permissionTimeoutMs: 1, command: "run" as const, agentId: "cline", allowUnverifiedAgent: false, json: false, verbose: false, rest: [] };
+
+    it("runs the package's own program, with the agent's arguments, when npx would not find it", async () => {
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const resolved = await resolveAgentCommand(options as any, [], registry("cline@3.0.76") as any, undefined, async () => "/n/node_modules/cline/bin/cline.js");
+      expect(resolved.command).toEqual([process.execPath, "/n/node_modules/cline/bin/cline.js", "--acp"]);
+      expect(errorSpy.mock.calls.flat().join("\n")).toContain("without its command");
+      errorSpy.mockRestore();
+    });
+
+    function npxPrinting(pathVar: string | undefined, event: "exit" | "error" = "exit") {
+      return vi.fn(() => {
+        const child: any = new EventEmitter();
+        child.stdout = new EventEmitter();
+        queueMicrotask(() => {
+          if (pathVar !== undefined) child.stdout.emit("data", Buffer.from(pathVar));
+          child.emit(event, 0);
+        });
+        return child;
+      }) as any;
+    }
+    const nm = path.join("/c", "_npx", "abc", "node_modules");
+    const binDir = path.join(nm, ".bin");
+    const pathVar = [binDir, "/usr/bin"].join(path.delimiter);
+
+    it("finds the declared program when the link is missing", async () => {
+      const run = npxPrinting(pathVar);
+      const program = path.join(nm, "cline", "bin", "cline");
+      const exists = (p: string) => p === program;
+      const read = () => JSON.stringify({ bin: { cline: "bin/cline" } });
+      await expect(npxUnlinkedBin("cline@3.0.76", run, exists, read)).resolves.toBe(program);
+      expect(run.mock.calls[0][1]).toEqual(expect.arrayContaining(["-y", "-p", "cline@3.0.76", "--", "node"]));
+    });
+
+    it("reads the package from disk by default", async () => {
+      const fs = await import("node:fs");
+      const os = await import("node:os");
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "gw-npx-"));
+      const modules = path.join(root, "_npx", "h", "node_modules");
+      fs.mkdirSync(path.join(modules, ".bin"), { recursive: true });
+      fs.mkdirSync(path.join(modules, "cline", "bin"), { recursive: true });
+      fs.writeFileSync(path.join(modules, "cline", "package.json"), JSON.stringify({ bin: { cline: "bin/cline" } }));
+      fs.writeFileSync(path.join(modules, "cline", "bin", "cline"), "#!/usr/bin/env node\n");
+      try {
+        await expect(npxUnlinkedBin("cline@3.0.76", npxPrinting(path.join(modules, ".bin")))).resolves.toBe(
+          path.join(modules, "cline", "bin", "cline"),
+        );
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it("leaves a linked command alone", async () => {
+      const exists = () => true;
+      const read = () => JSON.stringify({ bin: "cli.js" });
+      await expect(npxUnlinkedBin("@scope/tool@1.0.0", npxPrinting(pathVar), exists, read)).resolves.toBeUndefined();
+    });
+
+    it("reads a scoped package's single command under its own name", async () => {
+      const program = path.join(nm, "@scope", "tool", "dist", "x.js");
+      const exists = (p: string) => p === program;
+      const read = (p: string) => {
+        expect(p).toBe(path.join(nm, "@scope", "tool", "package.json"));
+        return JSON.stringify({ bin: { other: "dist/x.js" } });
+      };
+      await expect(npxUnlinkedBin("@scope/tool@1.0.0", npxPrinting(pathVar), exists, read)).resolves.toBe(program);
+    });
+
+    it("gives up when it cannot tell: no npx, no package.json, several commands, or no program", async () => {
+      const none = () => false;
+      await expect(npxUnlinkedBin("x@1", npxPrinting(undefined, "error"), none, () => "{}")).resolves.toBeUndefined();
+      await expect(npxUnlinkedBin("x@1", npxPrinting(pathVar), none, () => { throw new Error("ENOENT"); })).resolves.toBeUndefined();
+      await expect(npxUnlinkedBin("x@1", npxPrinting(pathVar), none, () => JSON.stringify({ bin: { a: "a", b: "b" } }))).resolves.toBeUndefined();
+      await expect(npxUnlinkedBin("x@1", npxPrinting(pathVar), none, () => JSON.stringify({}))).resolves.toBeUndefined();
+      await expect(npxUnlinkedBin("x@1", npxPrinting(pathVar), none, () => JSON.stringify({ bin: "cli.js" }))).resolves.toBeUndefined();
+    });
+
+    it("runs a Node program under this Node, and anything else as itself", () => {
+      expect(launchFor("/p/cli.mjs", () => "")).toEqual([process.execPath, "/p/cli.mjs"]);
+      expect(launchFor("/p/cline", () => "#!/usr/bin/env node\n")).toEqual([process.execPath, "/p/cline"]);
+      expect(launchFor("/p/tool", () => "#!/bin/sh\n")).toEqual(["/p/tool"]);
+      expect(launchFor("/p/gone", () => { throw new Error("ENOENT"); })).toEqual(["/p/gone"]);
+    });
+
+    it("names a package without its version", () => {
+      expect(packageName("cline@3.0.76")).toBe("cline");
+      expect(packageName("@github/copilot@1.0.123")).toBe("@github/copilot");
+      expect(packageName("plain")).toBe("plain");
     });
   });
 
