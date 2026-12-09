@@ -142,6 +142,14 @@ describe("main", () => {
     expect(error).toHaveBeenCalledWith("[acp-gateway] plain");
   });
 
+  it("runs the stdio MCP bridge for --mcp-bridge, reading nothing else from the command line", async () => {
+    const d = { ...deps(), mcpBridge: vi.fn(async () => {}) };
+    await main(["--mcp-bridge"], d);
+    expect(d.mcpBridge).toHaveBeenCalledWith(process.env, undefined, d.exit);
+    expect(d.gateway).not.toHaveBeenCalled();
+    expect(d.mcpCommand).not.toHaveBeenCalled();
+  });
+
   it("shows help and exits 1 with nothing to run", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
     const d = deps();

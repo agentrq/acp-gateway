@@ -240,6 +240,27 @@ server itself and to its authorization server's token endpoint. They are never p
 AgentRQ. `acp-gateway --mcp-logout linear` forgets them. A server with an `Authorization` header in
 `.mcp.json` keeps that header, and the AgentRQ server is never touched.
 
+### HTTP MCP Servers for Agents That Only Speak stdio
+
+An ACP agent says at `initialize` which MCP transports it takes besides stdio, the one every agent must
+support (`mcpCapabilities.http`, `mcpCapabilities.sse`). An http or sse server — from `.mcp.json`, or one AgentRQ
+offers, such as the workspace's own — goes to the agent as it is only when the agent says it speaks that
+transport. Every other agent gets it as a **stdio** server: the command is this same gateway,
+`acp-gateway --mcp-bridge`, which relays each JSON-RPC line to the server over streamable HTTP (or the older sse
+transport) and each answer back. It keeps the server's `Mcp-Session-Id` and protocol version, reads answers sent as
+JSON or as an event stream, relays what the server sends on its own, and ends the session when the agent closes it.
+
+That includes an agent that says nothing either way. Such an agent may ignore an http server outright — cline does,
+and then goes looking for the workspace's tools by hand — while stdio is the one transport it cannot refuse.
+
+What the bridge needs reaches it in environment variables, never in its arguments, so a token never shows in `ps`:
+`ACP_GATEWAY_BRIDGE_URL`, `ACP_GATEWAY_BRIDGE_TRANSPORT`, `ACP_GATEWAY_BRIDGE_HEADERS` (a JSON object, the
+`Authorization` header included) and, for a server signed in with `--mcp-login`, `ACP_GATEWAY_BRIDGE_TOKENS`, the
+token file, read again for every request so a token the gateway refreshes reaches a bridge already running.
+
+`ACP_GATEWAY_MCP_BRIDGE=0` turns the bridge off: http and sse servers are then passed as they are to an agent that
+says nothing about them, and left out for one that says it does not support them.
+
 ### Configuration
 
 `acp-gateway` searches for `.mcp.json` starting in the current working directory and up to 3 parent directories.
@@ -289,9 +310,10 @@ directory and to keep the agent across a new connection (below).
   entry's `Authorization: Bearer` header. `--acp-url` names the endpoint outright.
 - **The agent gets the workspace's MCP servers.** Every server in `.mcp.json` (and any config named with
   `--mcp-json`) is handed to each session the agent opens — `session/new`, `session/load` and `session/resume` —
-  ahead of what AgentRQ offers, so the agent can use them as tools exactly as it did under the MCP bridge. A
-  transport the agent says it cannot take is left out; one it says nothing about is passed. Where AgentRQ offers a
-  server with the same name as one in `.mcp.json`, the `.mcp.json` one is used.
+  ahead of what AgentRQ offers, so the agent can use them as tools exactly as it did under the MCP bridge. Where
+  AgentRQ offers a server with the same name as one in `.mcp.json`, the `.mcp.json` one is used. An http or sse
+  server reaches an agent that does not speak its transport through a stdio bridge: see
+  [HTTP MCP Servers for Agents That Only Speak stdio](#http-mcp-servers-for-agents-that-only-speak-stdio).
 - **The agent works in this directory.** Sessions always open in the gateway's own working directory: whatever
   directory AgentRQ names in `session/new`, `session/load` or `session/resume` is replaced with it. AgentRQ is told
   the directory in the `X-AgentRQ-Cwd` header, percent-encoded (UTF-8) wherever it is not plain ASCII, since a
@@ -332,6 +354,8 @@ directory and to keep the agent across a new connection (below).
 | `src/localClient.ts` | The ACP client the one-shot commands use; puts a login URL to the person at the terminal. |
 | `src/config.ts` | Parses `.mcp.json` from the current directory tree up to 3 levels deep, plus any config named with `--mcp-json`. |
 | `src/auth.ts` | ACP authentication — lists the agent's login methods, detects `auth_required`, and runs agent or terminal logins. |
+| `src/mcpServers.ts` | The MCP servers each session gets, as far as the agent's transports allow, bridging the rest through stdio. |
+| `src/mcpBridge.ts` | `--mcp-bridge`: an http or sse MCP server offered to the agent as a stdio one. |
 | `src/mcpOAuth.ts` | OAuth for `.mcp.json` servers — discovery, client registration, the PKCE login, the token store, and refreshed `Authorization` headers. |
 | `src/registry.ts` | Reads the ACP registry index — agent lookup, host platform matching, and package launch commands. |
 | `src/agentInstall.ts` | Downloads, verifies, unpacks and caches a registry agent's binary distribution. |

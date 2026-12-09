@@ -12,7 +12,8 @@ import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type * as acp from "@agentclientprotocol/sdk";
 import type { McpServerConfig } from "./config.js";
-import { mapMcpServers } from "./mcpServers.js";
+import { bridgeAcpServers, mapMcpServers } from "./mcpServers.js";
+import { tokenStorePath } from "./mcpOAuth.js";
 import {
   BRIDGE_SUBPROTOCOL,
   LineSplitter,
@@ -499,11 +500,12 @@ export async function runNative(o: NativeOptions): Promise<void> {
   };
 
   /** .mcp.json's servers, as far as the agent's own answer to `initialize` lets it take them. */
+  const agentCapabilities = () =>
+    (agent.initResult as { agentCapabilities?: acp.AgentCapabilities } | undefined)?.agentCapabilities;
   const sessionMcpServers = () =>
-    mapMcpServers(
-      o.mcpServers ?? [],
-      (agent.initResult as { agentCapabilities?: acp.AgentCapabilities } | undefined)?.agentCapabilities,
-    );
+    mapMcpServers(o.mcpServers ?? [], agentCapabilities(), { tokenStore: tokenStorePath() });
+  /** AgentRQ's own servers in a session request, under the same transport rule. */
+  const adaptTheirs = (theirs: unknown[]) => bridgeAcpServers(theirs, agentCapabilities());
 
   const toServer = (line: string) => {
     ring.push(line);
@@ -670,7 +672,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
     if (data.includes("\n")) return console.error("[acp-gateway] Dropped a frame from AgentRQ that contains a newline.");
     received++;
     if (++unacked >= ACK_EVERY) sendAck();
-    let frame = prepareSessionRequest(data, o.cwd, sessionMcpServers());
+    let frame = prepareSessionRequest(data, o.cwd, sessionMcpServers(), adaptTheirs);
     const shape = rpcShape(frame);
     if (shape?.isResponse) {
       const answeredMethod = agentRequests.get(shape.id!);

@@ -309,17 +309,21 @@ export const SESSION_OPEN_METHODS: ReadonlySet<string> = new Set([
  * offers; a server of AgentRQ's with the same name as one of them is left out,
  * so the agent is not handed one workspace twice.
  */
-export function prepareSessionRequest(frame: string, cwd: string, servers: readonly unknown[] = []): string {
+export function prepareSessionRequest(
+  frame: string,
+  cwd: string,
+  servers: readonly unknown[] = [],
+  adapt: (theirs: unknown[]) => unknown[] = (theirs) => theirs,
+): string {
   if (!frame.includes("session/")) return frame;
   const shape = rpcShape(frame);
   if (!shape?.method || !SESSION_OPEN_METHODS.has(shape.method) || !shape.params) return frame;
   const m = JSON.parse(frame);
   m.params.cwd = cwd;
-  if (servers.length > 0) {
-    const ours = new Set(servers.map((s) => (s as { name?: unknown }).name));
-    const theirs: unknown[] = Array.isArray(m.params.mcpServers) ? m.params.mcpServers : [];
-    m.params.mcpServers = [...servers, ...theirs.filter((s) => !ours.has((s as { name?: unknown })?.name))];
-  }
+  const ours = new Set(servers.map((s) => (s as { name?: unknown }).name));
+  const theirs: unknown[] = Array.isArray(m.params.mcpServers) ? m.params.mcpServers : [];
+  const kept = adapt(theirs.filter((s) => !ours.has((s as { name?: unknown })?.name)));
+  if (servers.length > 0 || kept.some((s, i) => s !== theirs[i])) m.params.mcpServers = [...servers, ...kept];
   return JSON.stringify(m);
 }
 

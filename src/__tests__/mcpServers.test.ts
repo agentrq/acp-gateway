@@ -1,12 +1,20 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { mapMcpServers } from "../mcpServers.js";
+import { fileURLToPath } from "node:url";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { bridgeAcpServers, defaultBridgeCommand, mapMcpServers } from "../mcpServers.js";
 import { setVerbose } from "../log.js";
 import type { McpServerConfig } from "../config.js";
+
+const HTTP = { mcpCapabilities: { http: true } } as any;
+const bridge = { command: "node", args: ["/gw/index.js", "--mcp-bridge"] };
+const on = { bridge, env: {} };
 
 describe("mapMcpServers", () => {
   afterEach(() => setVerbose(false));
 
-  it("should correctly map HTTP servers with headers", () => {
+  it("hands an http server over as it is to an agent that says it speaks http", () => {
     const configs: McpServerConfig[] = [{
       type: "http",
       name: "test-http",
@@ -14,7 +22,7 @@ describe("mapMcpServers", () => {
       env: { Authorization: "Bearer env-token" },
       headers: { Authorization: "Bearer header-token", Custom: "Header" },
     }];
-    expect(mapMcpServers(configs)).toEqual([{
+    expect(mapMcpServers(configs, HTTP, on)).toEqual([{
       type: "http",
       name: "test-http",
       url: "http://localhost:8000",
@@ -25,53 +33,131 @@ describe("mapMcpServers", () => {
     }]);
   });
 
-  it("should default headers to empty for HTTP servers", () => {
-    expect(mapMcpServers([{ type: "http", name: "h", url: "http://x" }])).toEqual([
+  it("defaults headers to empty for an http server", () => {
+    expect(mapMcpServers([{ type: "http", name: "h", url: "http://x" }], HTTP, on)).toEqual([
       { type: "http", name: "h", url: "http://x", headers: [] },
     ]);
   });
 
-  it("should map an sse server as its own transport", () => {
+  it("hands an sse server over as its own transport to an agent that speaks sse", () => {
     expect(
-      mapMcpServers([{ type: "sse", name: "events", url: "http://x/sse" }], { mcpCapabilities: { sse: true } } as any),
+      mapMcpServers([{ type: "sse", name: "events", url: "http://x/sse" }], { mcpCapabilities: { sse: true } } as any, on),
     ).toEqual([{ type: "sse", name: "events", url: "http://x/sse", headers: [] }]);
   });
 
-  it("should leave out a transport the agent says it does not support", () => {
+  it("bridges an http server through stdio for an agent that never mentions http, headers in env", () => {
+    const store = path.join(mkdtempSync(path.join(tmpdir(), "map-")), "mcp-oauth.json");
+    writeFileSync(store, JSON.stringify({ "http://w/mcp": { accessToken: "t" } }));
+    setVerbose(true);
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const configs: McpServerConfig[] = [
+      { type: "http", name: "agentrq-workspace", url: "http://w/mcp", headers: { Authorization: "Bearer t" } },
+    ];
+    for (const caps of [undefined, {}, { mcpCapabilities: { http: false } }]) {
+      expect(mapMcpServers(configs, caps as any, { ...on, tokenStore: store })).toEqual([{
+        name: "agentrq-workspace",
+        command: "node",
+        args: ["/gw/index.js", "--mcp-bridge"],
+        env: [
+          { name: "ACP_GATEWAY_BRIDGE_URL", value: "http://w/mcp" },
+          { name: "ACP_GATEWAY_BRIDGE_TRANSPORT", value: "http" },
+          { name: "ACP_GATEWAY_BRIDGE_HEADERS", value: '{"Authorization":"Bearer t"}' },
+          { name: "ACP_GATEWAY_BRIDGE_TOKENS", value: store },
+        ],
+      }]);
+    }
+    expect(errorSpy.mock.calls.flat().join("\n")).toContain("offering it as a stdio server");
+    errorSpy.mockRestore();
+  });
+
+  it("names the token file only for a server signed in with --mcp-login", () => {
+    const store = path.join(mkdtempSync(path.join(tmpdir(), "map-")), "mcp-oauth.json");
+    writeFileSync(store, JSON.stringify({ "http://a": { accessToken: "saved" } }));
+    const names = (cfg: McpServerConfig) =>
+      (mapMcpServers([cfg], {} as any, { ...on, tokenStore: store })[0] as any).env.map((e: any) => e.name);
+    // Its own header in .mcp.json, or no login at all: the bridge never reads the file.
+    expect(names({ type: "http", name: "a", url: "http://a", headers: { Authorization: "Bearer mine" } })).not.toContain("ACP_GATEWAY_BRIDGE_TOKENS");
+    expect(names({ type: "http", name: "b", url: "http://b" })).not.toContain("ACP_GATEWAY_BRIDGE_TOKENS");
+    expect(names({ type: "http", name: "a", url: "http://a", headers: { Authorization: "Bearer saved" } })).toContain("ACP_GATEWAY_BRIDGE_TOKENS");
+  });
+
+  it("bridges an sse server too, with no token file when there is none", () => {
+    const [s] = mapMcpServers([{ type: "sse", name: "e", url: "http://x/sse" }], HTTP, on) as any[];
+    expect(s.env).toEqual([
+      { name: "ACP_GATEWAY_BRIDGE_URL", value: "http://x/sse" },
+      { name: "ACP_GATEWAY_BRIDGE_TRANSPORT", value: "sse" },
+      { name: "ACP_GATEWAY_BRIDGE_HEADERS", value: "{}" },
+    ]);
+  });
+
+  it("with ACP_GATEWAY_MCP_BRIDGE=0 keeps the old rule: unstated passes, refused is left out", () => {
     setVerbose(true);
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     const configs: McpServerConfig[] = [
       { type: "http", name: "remote", url: "http://localhost:8000" },
       { type: "stdio", name: "local", command: "npx" },
     ];
-
+    const off = { bridge, env: { ACP_GATEWAY_MCP_BRIDGE: "0" } };
     // An agent may refuse the whole session/new rather than skip one entry.
-    const result = mapMcpServers(configs, { mcpCapabilities: { http: false, sse: false } } as any);
-
-    expect(result.map((s: any) => s.name)).toEqual(["local"]);
-    expect(errorSpy.mock.calls.flat().join("\n")).toContain('Not passing MCP server "remote"');
+    expect(mapMcpServers(configs, { mcpCapabilities: { http: false, sse: false } } as any, off).map((s: any) => s.name)).toEqual(["local"]);
+    expect(mapMcpServers(configs, {} as any, off)).toEqual([
+      { type: "http", name: "remote", url: "http://localhost:8000", headers: [] },
+      { name: "local", command: "npx", args: [], env: [] },
+    ]);
+    const logged = errorSpy.mock.calls.flat().join("\n");
+    expect(logged).toContain('Not passing MCP server "remote"');
+    expect(logged).toContain("letting the agent decide");
     errorSpy.mockRestore();
   });
 
-  it("should still hand over a transport the agent never mentions", () => {
-    const configs: McpServerConfig[] = [{ type: "http", name: "remote", url: "http://localhost:8000" }];
-
-    // A terse agent is likelier than one that genuinely cannot reach HTTP,
-    // and dropping this would take the workspace's own server away from it.
-    expect(mapMcpServers(configs, {} as any).map((s: any) => s.name)).toEqual(["remote"]);
-    expect(mapMcpServers(configs, { mcpCapabilities: { http: true } } as any).map((s: any) => s.name)).toEqual(["remote"]);
-    expect(mapMcpServers(configs).map((s: any) => s.name)).toEqual(["remote"]);
+  it("starts the bridge as this gateway's own script, in bridge mode, from process.env by default", () => {
+    const def = defaultBridgeCommand();
+    expect(def.command).toBe(process.execPath);
+    expect(def.args).toEqual([fileURLToPath(new URL("../index.js", import.meta.url)), "--mcp-bridge"]);
+    const [s] = mapMcpServers([{ type: "http", name: "h", url: "http://x" }]) as any[];
+    expect(s.args).toEqual(def.args);
   });
 
-  it("should correctly map stdio servers", () => {
+  it("maps stdio servers as they are", () => {
     expect(
-      mapMcpServers([{ type: "stdio", name: "s", command: "npx", args: ["-y", "pkg"], env: { API_KEY: "secret" } }]),
+      mapMcpServers([{ type: "stdio", name: "s", command: "npx", args: ["-y", "pkg"], env: { API_KEY: "secret" } }], {} as any, on),
     ).toEqual([{ name: "s", command: "npx", args: ["-y", "pkg"], env: [{ name: "API_KEY", value: "secret" }] }]);
-  });
-
-  it("should default args and env to empty for stdio servers", () => {
-    expect(mapMcpServers([{ type: "stdio", name: "m", command: "echo" }])).toEqual([
+    expect(mapMcpServers([{ type: "stdio", name: "m", command: "echo" }], {} as any, on)).toEqual([
       { name: "m", command: "echo", args: [], env: [] },
+    ]);
+  });
+});
+
+describe("bridgeAcpServers", () => {
+  it("bridges AgentRQ's own http and sse servers the agent does not speak, and leaves the rest", () => {
+    const stdio = { name: "files", command: "npx", args: [], env: [] };
+    const servers = [
+      { type: "http", name: "agentrq", url: "http://w/mcp", headers: [{ name: "Authorization", value: "Bearer t" }] },
+      { type: "sse", name: "e", url: "http://w/sse" },
+      stdio,
+      { type: "http", name: "nourl" },
+      null,
+    ];
+    const out = bridgeAcpServers(servers, {} as any, on) as any[];
+    expect(out[0]).toEqual({
+      name: "agentrq",
+      command: "node",
+      args: ["/gw/index.js", "--mcp-bridge"],
+      env: [
+        { name: "ACP_GATEWAY_BRIDGE_URL", value: "http://w/mcp" },
+        { name: "ACP_GATEWAY_BRIDGE_TRANSPORT", value: "http" },
+        { name: "ACP_GATEWAY_BRIDGE_HEADERS", value: '{"Authorization":"Bearer t"}' },
+      ],
+    });
+    expect(out[1].env[2]).toEqual({ name: "ACP_GATEWAY_BRIDGE_HEADERS", value: "{}" });
+    expect(out.slice(2)).toEqual([stdio, servers[3], null]);
+    // An agent that speaks http gets them untouched.
+    expect(bridgeAcpServers(servers, { mcpCapabilities: { http: true, sse: true } } as any, on)).toEqual([
+      { type: "http", name: "agentrq", url: "http://w/mcp", headers: [{ name: "Authorization", value: "Bearer t" }] },
+      { type: "sse", name: "e", url: "http://w/sse", headers: [] },
+      stdio,
+      servers[3],
+      null,
     ]);
   });
 });
