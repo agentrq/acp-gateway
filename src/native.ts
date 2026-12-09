@@ -97,6 +97,7 @@ export interface NativeOptions {
   agentId?: string;
   modelId?: string;
   effort?: string;
+  modeId?: string;
   permissionTimeoutMinutes?: number;
   authMethodId?: string;
   cwd: string;
@@ -861,6 +862,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
       agentId: o.agentId,
       modelId: o.modelId,
       effort: o.effort,
+      modeId: o.modeId,
       permissionTimeoutMinutes: o.permissionTimeoutMinutes,
       authMethodId: o.authMethodId,
       resume,

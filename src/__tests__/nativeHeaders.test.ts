@@ -60,6 +60,7 @@ describe.runIf(typeof WebSocket === "function")("the built-in WebSocket", () => 
             cwd: "/work",
             platform: "linux/arm64",
             effort: "high",
+            modeId: "agent",
             resume: { connectionId: "AB", received: 2 },
           }),
         } as unknown as string[]);
@@ -73,6 +74,7 @@ describe.runIf(typeof WebSocket === "function")("the built-in WebSocket", () => 
     expect(headers["x-agentrq-cwd"]).toBe("/work");
     expect(headers["x-agentrq-bridge-version"]).toBe("0.3.0");
     expect(headers["x-agentrq-agent-effort"]).toBe("high");
+    expect(headers["x-agentrq-agent-mode"]).toBe("agent");
     expect(headers["x-agentrq-resume"]).toBe("AB:2");
   });
 });

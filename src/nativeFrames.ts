@@ -199,6 +199,8 @@ export interface NativeHeaderOptions {
   agentId?: string;
   modelId?: string;
   effort?: string;
+  /** The session mode AgentRQ sets on each new session. */
+  modeId?: string;
   permissionTimeoutMinutes?: number;
   authMethodId?: string;
   resume?: { connectionId: string; received: number };
@@ -230,6 +232,7 @@ export function upgradeHeaders(o: NativeHeaderOptions): Record<string, string> {
   if (o.agentId) h["X-AgentRQ-Agent"] = o.agentId;
   if (o.modelId) h["X-AgentRQ-Agent-Model"] = o.modelId;
   if (o.effort) h["X-AgentRQ-Agent-Effort"] = o.effort;
+  if (o.modeId) h["X-AgentRQ-Agent-Mode"] = o.modeId;
   if (o.permissionTimeoutMinutes !== undefined) h["X-AgentRQ-Permission-Timeout"] = String(o.permissionTimeoutMinutes);
   if (o.authMethodId) h["X-AgentRQ-Auth-Method"] = o.authMethodId;
   if (o.agentInstance) h["X-AgentRQ-Agent-Instance"] = o.agentInstance;

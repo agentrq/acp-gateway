@@ -206,3 +206,41 @@ export function formatModelsText(
 
   return `${header}\n\n${body}`;
 }
+
+/** A session mode as `--list-models --json` reports it: what `--mode` takes back. */
+export interface AgentMode {
+  id: string;
+  name: string;
+  description?: string;
+}
+
+/**
+ * The session modes a new session reports, every one as the agent gives it,
+ * and the one it starts in. Empty when the agent reports none, so a caller
+ * can spread it into its output and leave both fields out.
+ */
+export function extractModes(
+  modes: acp.SessionModeState | null | undefined,
+): { modes?: AgentMode[]; currentMode?: string } {
+  const available = modes?.availableModes;
+  if (!available?.length) return {};
+  return {
+    modes: available.map((m) => ({
+      id: m.id,
+      name: m.name,
+      ...(m.description ? { description: m.description } : {}),
+    })),
+    currentMode: modes!.currentModeId,
+  };
+}
+
+/** The "Modes:" section `--list-models` prints after the models. */
+export function formatModesText(modes: AgentMode[], currentMode?: string): string {
+  const rows = modes.map((m) => {
+    const current = m.id === currentMode;
+    return `  ${current ? "* " : "  "}${m.id}${current ? " (current)" : ""}${
+      m.description ? ` — ${m.description}` : ""
+    }`;
+  });
+  return `Modes:\n\n${rows.join("\n")}`;
+}

@@ -45,7 +45,7 @@ import {
   isAgentUnverified,
   type PlatformTarget,
 } from "./registry.js";
-import { extractModels, formatModelsText } from "./models.js";
+import { extractModels, extractModes, formatModelsText, formatModesText } from "./models.js";
 import { debug, followAgentStderr, isVerbose, setVerbose } from "./log.js";
 import { pkg } from "./version.js";
 import { authorizeMcpServers, mcpLogin, mcpLogout } from "./mcpOAuth.js";
@@ -607,6 +607,8 @@ export interface GatewayOptions {
   authMethodId?: string;
   modelId?: string;
   effort?: string;
+  /** The session mode AgentRQ puts each new session in, from `--mode`. */
+  modeId?: string;
   command: GatewayCommand;
   /** Registry id of the agent to run, instead of a command given after `--`. */
   agentId?: string;
@@ -690,6 +692,14 @@ export function parseGatewayArgs(args: string[]): GatewayOptions {
           i++;
         } else {
           console.error("[acp] Warning: --effort provided without a level; ignoring.");
+        }
+        break;
+      case "--mode":
+        if (value) {
+          options.modeId = value;
+          i++;
+        } else {
+          console.error("[acp] Warning: --mode provided without a mode id; ignoring.");
         }
         break;
       case "--login":
@@ -1137,6 +1147,9 @@ export async function runAgentCommand(
         return;
       }
 
+      // Every mode the agent offers, for --mode: which of them to offer a
+      // person is AgentRQ's call, not the gateway's.
+      const modeFields = extractModes(sessionResult.modes);
       try {
         const modelsResult = extractModels(sessionResult.configOptions);
         if (json) {
@@ -1153,6 +1166,7 @@ export async function runAgentCommand(
                 description: m.description ?? "",
                 current: !!m.current,
               })),
+              ...modeFields,
             }),
           );
         } else if (modelsResult && modelsResult.models.length > 0) {
@@ -1178,10 +1192,13 @@ export async function runAgentCommand(
         } else {
           console.log(`No configurable models advertised by "${acpCmdArgs.join(" ")}".`);
         }
+        if (!json && modeFields.modes) {
+          console.log(`\n${formatModesText(modeFields.modes, modeFields.currentMode)}`);
+        }
       } catch (err) {
         console.error(`[acp] Failed to extract models:`, err);
         if (json) {
-          console.log(JSON.stringify({ agent: acpCmdArgs.join(" "), models: [] }));
+          console.log(JSON.stringify({ agent: acpCmdArgs.join(" "), models: [], ...modeFields }));
         } else {
           console.log(`No configurable models advertised by "${acpCmdArgs.join(" ")}".`);
         }
@@ -1251,6 +1268,7 @@ export function nativeOptionsFor(
     agentId: options.agentId ?? path.basename(acpCmdArgs[0] ?? ""),
     modelId: options.modelId,
     effort: options.effort,
+    modeId: options.modeId,
     permissionTimeoutMinutes: Math.round(options.permissionTimeoutMs / 60_000),
     authMethodId: options.authMethodId,
     cwd: path.resolve(cwd),
@@ -1345,6 +1363,8 @@ AGENT
                               one).
   --model <model-id>          Select a specific model for the session.
   --effort <level>            Select a reasoning effort level (e.g. low, medium, high).
+  --mode <mode-id>            Start each session in this mode; --list-models
+                              lists the ones the agent offers.
   --agent-info                What the agent says it supports — session
                               lifecycle, prompt content, MCP transports and
                               logins. Only a live handshake can tell you. Exits.
