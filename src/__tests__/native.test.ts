@@ -580,25 +580,51 @@ describe("runNative", () => {
       });
     const params = () => t.children[0].written.map((l) => JSON.parse(l).params);
 
-    // Before the agent has said anything about its transports, every server goes.
+    // Before the agent has said anything about its transports, an http server
+    // goes over as the stdio bridge, which every agent must be able to start.
     t.ws().receive(newSession(1));
     await flush();
-    expect(params()[0]).toEqual({
-      cwd: "/work",
-      mcpServers: [
-        { type: "http", name: "agentrq-workspace", url: "https://w/mcp?token=t", headers: [] },
-        { name: "files", command: "npx", args: ["-y", "fs-mcp"], env: [] },
-      ],
-    });
+    const first = params()[0];
+    expect(first.cwd).toBe("/work");
+    expect(first.mcpServers.map((s: any) => [s.name, s.type, s.args?.at(-1)])).toEqual([
+      ["agentrq-workspace", undefined, "--mcp-bridge"],
+      ["files", undefined, "fs-mcp"],
+    ]);
+    expect(first.mcpServers[0].env.slice(0, 2)).toEqual([
+      { name: "ACP_GATEWAY_BRIDGE_URL", value: "https://w/mcp?token=t" },
+      { name: "ACP_GATEWAY_BRIDGE_TRANSPORT", value: "http" },
+    ]);
 
-    // An agent that refuses http keeps only what it can take.
+    // An agent that says it speaks http gets the server as it is, and so do
+    // the servers AgentRQ names itself.
     t.ws().receive('{"jsonrpc":"2.0","id":2,"method":"initialize","params":{}}');
-    t.children[0].stdout.write('{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":1,"agentCapabilities":{"mcpCapabilities":{"http":false}}}}\n');
+    t.children[0].stdout.write('{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":1,"agentCapabilities":{"mcpCapabilities":{"http":true}}}}\n');
     await flush();
-    // (AgentRQ itself sends no http server to such an agent.)
-    t.ws().receive('{"jsonrpc":"2.0","id":3,"method":"session/new","params":{"mcpServers":[]}}');
+    t.ws().receive(
+      '{"jsonrpc":"2.0","id":3,"method":"session/new","params":{"mcpServers":[{"type":"http","name":"agentrq","url":"https://w/mcp","headers":[]}]}}',
+    );
     await flush();
-    expect(params()[2].mcpServers.map((s: any) => s.name)).toEqual(["files"]);
+    expect(params()[2].mcpServers).toEqual([
+      { type: "http", name: "agentrq-workspace", url: "https://w/mcp?token=t", headers: [] },
+      { name: "files", command: "npx", args: ["-y", "fs-mcp"], env: [] },
+      { type: "http", name: "agentrq", url: "https://w/mcp", headers: [] },
+    ]);
+  });
+
+  it("bridges the servers AgentRQ names itself for an agent that does not speak http, with no .mcp.json", async () => {
+    const t = await connected({ cwd: "/work" });
+    const params = () => t.children[0].written.map((l) => JSON.parse(l).params);
+    t.ws().receive(
+      '{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"mcpServers":[{"type":"http","name":"agentrq-workspace","url":"https://w/mcp","headers":[{"name":"Authorization","value":"Bearer t"}]}]}}',
+    );
+    await flush();
+    const [s] = params()[0].mcpServers;
+    expect([s.name, s.type, s.args.at(-1)]).toEqual(["agentrq-workspace", undefined, "--mcp-bridge"]);
+    expect(s.env[2]).toEqual({ name: "ACP_GATEWAY_BRIDGE_HEADERS", value: '{"Authorization":"Bearer t"}' });
+    // A session request with nothing to change goes through as it came.
+    t.ws().receive('{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"mcpServers":[]}}');
+    await flush();
+    expect(params()[1].mcpServers).toEqual([]);
   });
 
   it("close 4001 reconnects fresh, and the fresh welcome keeps the agent", async () => {

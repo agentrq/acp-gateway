@@ -1,0 +1,289 @@
+/**
+ * mcpBridge.ts
+ *
+ * `acp-gateway --mcp-bridge`: one of .mcp.json's http or sse servers, offered
+ * to the agent as a stdio server.
+ *
+ * stdio is the one MCP transport every ACP agent must support. An agent that
+ * does not say it speaks http or sse may well ignore such a server outright
+ * (cline does, and falls back to reading .mcp.json by hand), so the gateway
+ * hands it this bridge instead: the agent starts it like any local server, and
+ * it relays each JSON-RPC line to the remote server and each answer back.
+ *
+ * What the bridge needs comes in environment variables, never in its argv, so
+ * a bearer token never shows up in `ps`:
+ * - ACP_GATEWAY_BRIDGE_URL: the server's URL.
+ * - ACP_GATEWAY_BRIDGE_TRANSPORT: `http` (streamable HTTP, the default) or `sse`.
+ * - ACP_GATEWAY_BRIDGE_HEADERS: its headers, as a JSON object.
+ * - ACP_GATEWAY_BRIDGE_TOKENS: the --mcp-login token file. A login saved there
+ *   for this URL is read again for every request, so a token the gateway
+ *   refreshes reaches a bridge that is already running.
+ */
+
+import { createInterface } from "node:readline";
+import type { Readable, Writable } from "node:stream";
+import { readTokenStore } from "./mcpOAuth.js";
+
+export const BRIDGE_FLAG = "--mcp-bridge";
+export const BRIDGE_ENV = {
+  url: "ACP_GATEWAY_BRIDGE_URL",
+  transport: "ACP_GATEWAY_BRIDGE_TRANSPORT",
+  headers: "ACP_GATEWAY_BRIDGE_HEADERS",
+  tokens: "ACP_GATEWAY_BRIDGE_TOKENS",
+} as const;
+
+export interface BridgeConfig {
+  url: string;
+  transport: "http" | "sse";
+  headers: Record<string, string>;
+  tokenStore?: string;
+}
+
+export interface BridgeDeps {
+  fetch?: typeof fetch;
+  input?: Readable;
+  output?: Writable;
+  log?: (line: string) => void;
+}
+
+type Json = Record<string, unknown>;
+
+/** The bridge's settings from its environment; a reason when they are unusable. */
+export function bridgeConfigFromEnv(env: Record<string, string | undefined> = process.env): BridgeConfig | string {
+  const url = env[BRIDGE_ENV.url];
+  if (!url) return `${BRIDGE_ENV.url} is not set: the MCP bridge is started by acp-gateway, not by hand.`;
+  const transport = env[BRIDGE_ENV.transport] === "sse" ? "sse" : "http";
+  let headers: Record<string, string> = {};
+  const raw = env[BRIDGE_ENV.headers];
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
+      headers = Object.fromEntries(Object.entries(parsed).map(([k, v]) => [k, String(v)]));
+    } catch (err) {
+      return `${BRIDGE_ENV.headers} is not a JSON object of headers (${(err as Error).message}).`;
+    }
+  }
+  return { url, transport, headers, tokenStore: env[BRIDGE_ENV.tokens] || undefined };
+}
+
+/** Every JSON-RPC message in an SSE body, in order; `endpoint` events are handed to onEndpoint. */
+export async function readSse(
+  body: ReadableStream<Uint8Array>,
+  onMessage: (msg: string) => void,
+  onEndpoint: (path: string) => void = () => {},
+): Promise<void> {
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let event = "message";
+  let data: string[] = [];
+  const dispatch = () => {
+    if (data.length) {
+      const text = data.join("\n");
+      if (event === "endpoint") onEndpoint(text);
+      else onMessage(text);
+    }
+    event = "message";
+    data = [];
+  };
+  const feed = (line: string) => {
+    if (line === "") return dispatch();
+    if (line.startsWith(":")) return;
+    const colon = line.indexOf(":");
+    const field = colon === -1 ? line : line.slice(0, colon);
+    const value = colon === -1 ? "" : line.slice(colon + 1).replace(/^ /, "");
+    if (field === "event") event = value;
+    else if (field === "data") data.push(value);
+  };
+  for await (const chunk of body as unknown as AsyncIterable<Uint8Array>) {
+    buffer += decoder.decode(chunk, { stream: true });
+    let nl: number;
+    while ((nl = buffer.search(/\r?\n/)) !== -1) {
+      const line = buffer.slice(0, nl);
+      buffer = buffer.slice(buffer[nl] === "\r" ? nl + 2 : nl + 1);
+      feed(line);
+    }
+  }
+  if (buffer) feed(buffer);
+  dispatch();
+}
+
+/** One message per line, as stdio carries them: a JSON array is split up. */
+function linesOf(text: string): string[] {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (Array.isArray(parsed)) return parsed.map((m) => JSON.stringify(m));
+    return [JSON.stringify(parsed)];
+  } catch {
+    return [];
+  }
+}
+
+/** Relays stdin to the remote server and its answers to stdout until stdin ends. */
+export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promise<void> {
+  const {
+    fetch: fetchImpl = fetch,
+    input = process.stdin,
+    output = process.stdout,
+    log = (line: string) => console.error(line),
+  } = deps;
+  const write = (line: string) => {
+    output.write(line + "\n");
+  };
+  const headers = (extra: Record<string, string>): Record<string, string> => {
+    const out = { ...cfg.headers, ...extra };
+    if (cfg.tokenStore) {
+      const stored = readTokenStore(cfg.tokenStore)[cfg.url] as { accessToken?: string } | undefined;
+      if (stored?.accessToken) out.Authorization = `Bearer ${stored.accessToken}`;
+    }
+    return out;
+  };
+  const failed = (msg: Json, reason: string) => {
+    log(`[mcp-bridge] ${reason}`);
+    if (msg.id !== undefined && msg.method !== undefined) {
+      write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: reason } }));
+    }
+  };
+
+  let sessionId: string | undefined;
+  let protocolVersion: string | undefined;
+  const pending: Promise<void>[] = [];
+  const streams = new AbortController();
+  // sse requests whose answer has not come down the event stream yet.
+  const awaiting = new Map<unknown, Promise<void>>();
+  const answered = new Map<unknown, () => void>();
+  const fromStream = (text: string) => {
+    for (const line of linesOf(text)) {
+      write(line);
+      answered.get((JSON.parse(line) as Json).id)?.();
+    }
+  };
+  const streamEnded = () => answered.forEach((done) => done());
+
+  // The legacy sse transport: a GET stream that names where to POST, and
+  // carries every answer.
+  let postUrl: string | undefined = cfg.transport === "http" ? cfg.url : undefined;
+  let endpointReady: Promise<void> = Promise.resolve();
+  if (cfg.transport === "sse") {
+    endpointReady = new Promise<void>((resolve, reject) => {
+      fetchImpl(cfg.url, { headers: headers({ Accept: "text/event-stream" }), signal: streams.signal })
+        .then((res) => {
+          if (!res.ok || !res.body) throw new Error(`the server answered ${res.status}`);
+          return readSse(res.body, fromStream, (path) => {
+            postUrl = new URL(path, cfg.url).toString();
+            resolve();
+          });
+        })
+        .then(() => reject(new Error("the server closed its event stream before naming an endpoint")))
+        .catch((err) => reject(err))
+        .finally(streamEnded);
+    });
+    endpointReady.catch(() => {});
+  }
+
+  // Server-initiated messages on streamable HTTP: one GET stream, opened once
+  // the session exists. A server that offers none answers 405, which is fine.
+  const openListener = () => {
+    fetchImpl(cfg.url, {
+      headers: headers(sessionHeaders({ Accept: "text/event-stream" })),
+      signal: streams.signal,
+    })
+      .then((res) => (res.ok && res.body ? readSse(res.body, fromStream) : undefined))
+      .catch(() => {});
+  };
+  const sessionHeaders = (base: Record<string, string>) => {
+    const out = { ...base };
+    if (sessionId) out["Mcp-Session-Id"] = sessionId;
+    if (protocolVersion) out["MCP-Protocol-Version"] = protocolVersion;
+    return out;
+  };
+
+  const relay = async (line: string) => {
+    let msg: Json;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      return log("[mcp-bridge] Dropped a line that is not JSON.");
+    }
+    try {
+      if (cfg.transport === "sse") await endpointReady;
+    } catch (err) {
+      return failed(msg, `Could not reach ${cfg.url}: ${(err as Error).message}`);
+    }
+    if (cfg.transport === "sse" && msg.id !== undefined && msg.method !== undefined) {
+      awaiting.set(msg.id, new Promise<void>((done) => answered.set(msg.id, done)));
+    }
+    let res: Response;
+    try {
+      res = await fetchImpl(postUrl!, {
+        method: "POST",
+        headers: headers(
+          sessionHeaders({ "Content-Type": "application/json", Accept: "application/json, text/event-stream" }),
+        ),
+        body: line,
+      });
+    } catch (err) {
+      answered.get(msg.id)?.();
+      return failed(msg, `Could not reach ${cfg.url}: ${(err as Error).message}`);
+    }
+    const sid = res.headers.get("mcp-session-id");
+    if (sid) sessionId = sid;
+    if (!res.ok) {
+      answered.get(msg.id)?.();
+      const text = await res.text().catch(() => "");
+      const errors = linesOf(text).filter((l) => JSON.parse(l).id !== undefined);
+      if (errors.length) return errors.forEach(write);
+      return failed(msg, `${cfg.url} answered HTTP ${res.status}${text ? `: ${text.slice(0, 200)}` : ""}`);
+    }
+    // On the sse transport every answer comes on the event stream.
+    if (cfg.transport === "sse") return;
+    const type = res.headers.get("content-type") || "";
+    const onAnswer = (text: string) => {
+      for (const l of linesOf(text)) {
+        const parsed = JSON.parse(l) as Json;
+        const result = parsed.result as Json | undefined;
+        if (msg.method === "initialize" && parsed.id === msg.id && typeof result?.protocolVersion === "string") {
+          protocolVersion = result.protocolVersion;
+        }
+        write(l);
+      }
+    };
+    if (type.includes("text/event-stream") && res.body) await readSse(res.body, onAnswer);
+    else onAnswer(await res.text());
+    if (msg.method === "notifications/initialized" && cfg.transport === "http") openListener();
+  };
+
+  // Messages go out as they come, except that nothing overtakes initialize:
+  // its answer names the session every later message must carry.
+  let initialized: Promise<void> = Promise.resolve();
+  const lines = createInterface({ input, crlfDelay: Infinity });
+  for await (const line of lines) {
+    if (!line.trim()) continue;
+    const sent = initialized.then(() => relay(line));
+    if (/"method"\s*:\s*"initialize"/.test(line)) initialized = sent;
+    pending.push(sent);
+  }
+  await Promise.all(pending);
+  await Promise.all(awaiting.values());
+  streams.abort();
+  if (sessionId && cfg.transport === "http") {
+    await fetchImpl(cfg.url, { method: "DELETE", headers: headers(sessionHeaders({})) }).catch(() => {});
+  }
+}
+
+/** The `--mcp-bridge` entry: runs the bridge, or says why it cannot and exits 1. */
+export async function bridgeMain(
+  env: Record<string, string | undefined> = process.env,
+  run: typeof runBridge = runBridge,
+  exit: (code: number) => void = process.exit.bind(process),
+): Promise<void> {
+  const cfg = bridgeConfigFromEnv(env);
+  if (typeof cfg === "string") {
+    console.error(`[mcp-bridge] ${cfg}`);
+    return exit(1);
+  }
+  await run(cfg);
+  exit(0);
+}

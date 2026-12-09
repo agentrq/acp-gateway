@@ -49,6 +49,7 @@ import { extractModels, formatModelsText } from "./models.js";
 import { debug, followAgentStderr, isVerbose, setVerbose } from "./log.js";
 import { pkg } from "./version.js";
 import { authorizeMcpServers, mcpLogin, mcpLogout } from "./mcpOAuth.js";
+import { BRIDGE_FLAG, bridgeMain } from "./mcpBridge.js";
 
 /** How long a tool call waits for a human verdict by default: 30 minutes. */
 export const DEFAULT_PERMISSION_TIMEOUT_MS = 30 * 60 * 1000;
@@ -1419,6 +1420,7 @@ export async function main(
     listAgents?: typeof runListAgents;
     gateway?: typeof runGateway;
     mcpCommand?: typeof runMcpCommand;
+    mcpBridge?: typeof bridgeMain;
   } = {},
 ): Promise<void> {
   const {
@@ -1426,7 +1428,12 @@ export async function main(
     listAgents = runListAgents,
     gateway = runGateway,
     mcpCommand = runMcpCommand,
+    mcpBridge = bridgeMain,
   } = deps;
+
+  // An agent starting one of .mcp.json's http servers as stdio (mcpServers.ts):
+  // stdout is the agent's JSON-RPC line, so nothing else may print there.
+  if (args[0] === BRIDGE_FLAG) return mcpBridge(process.env, undefined, exit);
 
   // Everything after `--` is the agent command. Without a separator the
   // gateway's own options are still recognised and whatever is left over is
