@@ -18,6 +18,11 @@
  * - ACP_GATEWAY_BRIDGE_TOKENS: the --mcp-login token file. A login saved there
  *   for this URL is read again for every request, so a token the gateway
  *   refreshes reaches a bridge that is already running.
+ *
+ * On streamable HTTP, a 404 for the session the bridge named means the server
+ * no longer holds it (it restarted, or closed it). The bridge then starts a new
+ * session with the agent's own initialize, once, and sends the message again:
+ * the agent keeps its tools without ever seeing the 404.
  */
 
 import { createInterface } from "node:readline";
@@ -185,10 +190,13 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
 
   // Server-initiated messages on streamable HTTP: one GET stream, opened once
   // the session exists. A server that offers none answers 405, which is fine.
+  let listener: AbortController | undefined;
   const openListener = () => {
+    listener?.abort();
+    listener = new AbortController();
     fetchImpl(cfg.url, {
       headers: headers(sessionHeaders({ Accept: "text/event-stream" })),
-      signal: streams.signal,
+      signal: AbortSignal.any([streams.signal, listener.signal]),
     })
       .then((res) => (res.ok && res.body ? readSse(res.body, fromStream) : undefined))
       .catch(() => {});
@@ -198,6 +206,54 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
     if (sessionId) out["Mcp-Session-Id"] = sessionId;
     if (protocolVersion) out["MCP-Protocol-Version"] = protocolVersion;
     return out;
+  };
+
+  /** POSTs a line, in the session unless `fresh`: a new session's handshake names none. */
+  const post = (line: string, fresh = false) => {
+    const base = { "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
+    return fetchImpl(postUrl!, { method: "POST", headers: headers(fresh ? base : sessionHeaders(base)), body: line });
+  };
+
+  // What a new session needs: the agent's handshake, kept as it sent it.
+  let initLine: string | undefined;
+  let initializedLine: string | undefined;
+  let recovering: { stale: string; done: Promise<boolean> } | undefined;
+  /** A new session in place of `stale`, the one the server answered 404 for; false when none could be had. */
+  const recover = (stale: string): Promise<boolean> => {
+    if (recovering?.stale === stale) return recovering.done;
+    recovering = { stale, done: reinitialize() };
+    return recovering.done;
+  };
+  // The old session stays named until the new one is had, so a message sent
+  // meanwhile meets the same 404 and waits for this one. When none can be had,
+  // the next message's 404 tries again: the server may only have been down.
+  const reinitialize = async (): Promise<boolean> => {
+    log("[mcp-bridge] The server no longer holds the session: starting a new one.");
+    const giveUp = (reason: string) => {
+      log(`[mcp-bridge] Could not start a new session: ${reason}`);
+      recovering = undefined;
+      return false;
+    };
+    try {
+      const res = await post(initLine!, true);
+      const sid = res.headers.get("mcp-session-id");
+      const text = await res.text();
+      if (!res.ok || !sid) return giveUp(`${cfg.url} answered HTTP ${res.status}.`);
+      const lines: string[] = [];
+      if ((res.headers.get("content-type") || "").includes("text/event-stream")) {
+        await readSse(new Response(text).body!, (m) => lines.push(...linesOf(m)));
+      } else lines.push(...linesOf(text));
+      sessionId = sid;
+      for (const l of lines) {
+        const v = (JSON.parse(l) as Json).result as Json | undefined;
+        if (typeof v?.protocolVersion === "string") protocolVersion = v.protocolVersion;
+      }
+      if (initializedLine) await (await post(initializedLine)).text();
+      openListener();
+      return true;
+    } catch (err) {
+      return giveUp((err as Error).message);
+    }
   };
 
   const relay = async (line: string) => {
@@ -215,21 +271,28 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
     if (cfg.transport === "sse" && msg.id !== undefined && msg.method !== undefined) {
       awaiting.set(msg.id, new Promise<void>((done) => answered.set(msg.id, done)));
     }
+    if (cfg.transport === "http" && msg.method === "initialize") initLine = line;
+    if (cfg.transport === "http" && msg.method === "notifications/initialized") initializedLine = line;
     let res: Response;
+    let named: string | undefined;
     try {
-      res = await fetchImpl(postUrl!, {
-        method: "POST",
-        headers: headers(
-          sessionHeaders({ "Content-Type": "application/json", Accept: "application/json, text/event-stream" }),
-        ),
-        body: line,
-      });
+      named = sessionId;
+      res = await post(line);
+      if (res.status === 404 && named && initLine && msg.method !== "initialize" && (await recover(named))) {
+        await res.body?.cancel();
+        // The new session's handshake already carried the agent's initialized.
+        if (msg.method === "notifications/initialized") return;
+        named = sessionId;
+        res = await post(line);
+      }
     } catch (err) {
       answered.get(msg.id)?.();
       return failed(msg, `Could not reach ${cfg.url}: ${(err as Error).message}`);
     }
+    // A session is taken from an answer to a message that named none: a late
+    // answer from a session already replaced must not bring it back.
     const sid = res.headers.get("mcp-session-id");
-    if (sid) sessionId = sid;
+    if (sid && !named) sessionId = sid;
     if (!res.ok) {
       answered.get(msg.id)?.();
       const text = await res.text().catch(() => "");
