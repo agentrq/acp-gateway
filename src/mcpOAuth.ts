@@ -20,8 +20,8 @@
 
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes, randomInt } from "node:crypto";
+import { lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import type { McpServerConfig } from "./config.js";
@@ -107,8 +107,13 @@ export function writeTokenStore(file: string, store: TokenStore): void {
   // Written whole and renamed into place, so a crash never leaves half a file,
   // and created 0600 so the tokens are never readable by anyone else.
   const tmp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-  writeFileSync(tmp, JSON.stringify(store, null, 2), { mode: 0o600, flag: "wx" });
-  renameSync(tmp, file);
+  try {
+    writeFileSync(tmp, JSON.stringify(store, null, 2), { mode: 0o600, flag: "wx" });
+    renameSync(tmp, file);
+  } catch (err) {
+    unlinkQuietly(tmp);
+    throw err;
+  }
 }
 
 export interface TokenStoreLockOptions {
@@ -151,34 +156,47 @@ export function isPidAlive(pid: number): boolean {
   }
 }
 
-function isLockStale(lockPath: string, nowMs: number, staleMs: number, alive: (pid: number) => boolean): boolean {
+type StaleLock = { owner?: string };
+
+function inspectStaleLock(
+  lockPath: string,
+  nowMs: number,
+  staleMs: number,
+  alive: (pid: number) => boolean,
+): StaleLock | undefined {
   try {
-    const raw = readFileSync(lockPath, "utf-8");
     try {
-      const parsed = JSON.parse(raw);
+      const parsed = JSON.parse(readFileSync(lockPath, "utf-8"));
       if (parsed && typeof parsed === "object" && typeof parsed.pid === "number" && typeof parsed.timestamp === "number") {
-        return nowMs - parsed.timestamp >= staleMs || !alive(parsed.pid);
+        if (nowMs - parsed.timestamp >= staleMs || !alive(parsed.pid)) {
+          return { owner: typeof parsed.owner === "string" ? parsed.owner : undefined };
+        }
+        return undefined;
       }
     } catch {
-      // Partially written or corrupted lock: fall through to mtime so we never
-      // steal a lock whose creator just opened it and is still writing its body.
+      // Partially written, corrupted, or dangling symlink: fall through to
+      // lstat mtime so we never steal a lock whose creator just opened it.
     }
-    return nowMs - statSync(lockPath).mtimeMs >= staleMs;
+    return nowMs - lstatSync(lockPath).mtimeMs >= staleMs ? {} : undefined;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
 const heldLocks = new Map<string, string>();
 
-function releaseLockFile(lockPath: string, owner: string): void {
+function releaseLockFile(lockPath: string, owner: string): boolean {
   try {
     const parsed = JSON.parse(readFileSync(lockPath, "utf-8"));
-    if (parsed?.owner !== owner) return;
+    if (parsed?.owner !== owner) return false;
   } catch {
-    return;
+    return false;
   }
-  unlinkQuietly(lockPath);
+  return unlinkQuietly(lockPath);
+}
+
+function unlinkStaleLock(lockPath: string, stale: StaleLock): boolean {
+  return stale.owner !== undefined ? releaseLockFile(lockPath, stale.owner) : unlinkQuietly(lockPath);
 }
 
 function releaseAllHeldLocks(): void {
@@ -203,9 +221,9 @@ function releaseHeldLock(lockPath: string, owner: string): void {
 }
 
 /**
- * Serializes stale-lock removal behind a short-lived `.reclaim` file so two
- * processes recovering the same abandoned lock cannot unlink each other's
- * newly acquired lock.
+ * Serializes stale-lock removal behind a short-lived `.reclaim` file and checks
+ * the observed owner before unlinking so two processes recovering an abandoned
+ * lock cannot delete a newly acquired live lock.
  */
 function tryReclaimStaleLock(
   lockPath: string,
@@ -222,11 +240,13 @@ function tryReclaimStaleLock(
     });
   } catch (err) {
     if (errorCode(err) !== "EEXIST") throw err;
-    if (isLockStale(reclaimPath, now(), staleMs, alive)) unlinkQuietly(reclaimPath);
+    const staleReclaim = inspectStaleLock(reclaimPath, now(), staleMs, alive);
+    if (staleReclaim) unlinkStaleLock(reclaimPath, staleReclaim);
     return false;
   }
   try {
-    return isLockStale(lockPath, now(), staleMs, alive) && unlinkQuietly(lockPath);
+    const stale = inspectStaleLock(lockPath, now(), staleMs, alive);
+    return stale !== undefined && unlinkStaleLock(lockPath, stale);
   } finally {
     releaseLockFile(reclaimPath, owner);
   }
@@ -237,6 +257,8 @@ function tryReclaimStaleLock(
  *
  * Recovers locks left behind by dead processes or past `staleMs`, bounds the
  * wait to `timeoutMs`, and releases the lock on return, error, or process exit.
+ * Callbacks should stay short relative to `staleMs` (token-store updates are
+ * synchronous local I/O).
  */
 export async function withTokenStoreLock<T>(
   file: string,
@@ -250,12 +272,13 @@ export async function withTokenStoreLock<T>(
     now = Date.now,
     isPidAlive: alive = isPidAlive,
   } = opts;
-  const lockPath = tokenStoreLockPath(file);
+  const lockPath = path.resolve(tokenStoreLockPath(file));
   const owner = randomBytes(16).toString("hex");
   const deadline = now() + timeoutMs;
 
-  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  mkdirSync(path.dirname(lockPath), { recursive: true, mode: 0o700 });
 
+  let reclaimed = false;
   for (;;) {
     try {
       writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: now(), owner }), {
@@ -267,8 +290,11 @@ export async function withTokenStoreLock<T>(
       if (errorCode(err) !== "EEXIST") throw err;
     }
 
-    if (isLockStale(lockPath, now(), staleMs, alive) && tryReclaimStaleLock(lockPath, now, staleMs, alive)) {
-      continue;
+    if (inspectStaleLock(lockPath, now(), staleMs, alive) && tryReclaimStaleLock(lockPath, now, staleMs, alive)) {
+      if (!reclaimed) {
+        reclaimed = true;
+        continue;
+      }
     }
 
     const remaining = deadline - now();
@@ -276,7 +302,7 @@ export async function withTokenStoreLock<T>(
       throw new Error(`Could not lock the MCP token store (${file}) within ${timeoutMs} ms.`);
     }
     const base = Math.max(1, retryMs);
-    await sleep(Math.min(remaining, base + (randomBytes(1)[0] % base)));
+    await sleep(Math.min(remaining, base + randomInt(base)));
   }
 
   trackHeldLock(lockPath, owner);

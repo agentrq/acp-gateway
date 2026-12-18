@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { spawn } from "node:child_process";
 import { createServer, type IncomingMessage, type ServerResponse, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -103,11 +103,17 @@ describe("token store", () => {
     expect(readTokenStore(join(dir, "arr.json"))).toEqual({});
   });
 
-  it("writes a file only its owner can read", () => {
+  it("writes a file only its owner can read and removes temp files on error", () => {
     const entry = { clientId: "c", tokenEndpoint: "https://t", accessToken: "a" };
     writeTokenStore(store, { "https://m/": entry });
     expect(readTokenStore(store)).toEqual({ "https://m/": entry });
     if (process.platform !== "win32") expect(statSync(store).mode & 0o777).toBe(0o600);
+
+    // If renameSync fails (target is an existing directory), no plaintext .tmp file is left behind.
+    const dirTarget = join(dir, "nested", "as-dir");
+    mkdirSync(dirTarget, { recursive: true });
+    expect(() => writeTokenStore(dirTarget, { "https://m/": entry })).toThrow();
+    expect(readdirSync(join(dir, "nested")).filter((n) => n.endsWith(".tmp"))).toEqual([]);
   });
 });
 
@@ -963,8 +969,8 @@ describe("token store cross-process lock", () => {
     expect(await withTokenStoreLock(store, () => "from-dead", { timeoutMs: 100, retryMs: 5 })).toBe("from-dead");
     expect(existsSync(lockPath)).toBe(false);
 
-    // Case 2: live PID with timestamp past the stale window.
-    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: Date.now() - 60_000, owner: "old" }), { mode: 0o600 });
+    // Case 2: live PID with timestamp past the stale window (including a legacy lock with no owner field).
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: Date.now() - 60_000 }), { mode: 0o600 });
     expect(await withTokenStoreLock(store, () => "from-old", { staleMs: 1_000, timeoutMs: 100, retryMs: 5 })).toBe("from-old");
     expect(existsSync(lockPath)).toBe(false);
 
@@ -1031,6 +1037,28 @@ describe("token store cross-process lock", () => {
       mcpLogout({ name: "m", type: "http", url: "https://m/" }, { storePath: store, lock: { timeoutMs: 25, retryMs: 5 } }),
     ).rejects.toThrow(/Could not lock the MCP token store/);
 
+    // And through mcpLogin.
+    const s = await oauthServer();
+    try {
+      const lines: string[] = [];
+      await expect(
+        mcpLogin(
+          { name: "docs", type: "http", url: `${s.base}/mcp` },
+          {
+            storePath: store,
+            now: () => 0,
+            lock: { timeoutMs: 25, retryMs: 5 },
+            print: (line) => {
+              lines.push(line);
+              if (/authorize/.test(line)) void fetch(browserFrom(lines).back);
+            },
+          },
+        ),
+      ).rejects.toThrow(/Could not lock the MCP token store/);
+    } finally {
+      await s.close();
+    }
+
     // Release refuses to unlink a lock whose owner changed (e.g. after a stale takeover) or was already removed.
     rmSync(lockPath);
     await withTokenStoreLock(store, () => {
@@ -1057,22 +1085,28 @@ describe("token store cross-process lock", () => {
     let firstLocked!: () => void;
     const firstIsLocked = new Promise<void>((r) => (firstLocked = r));
     const firstDone = withTokenStoreLock(store, async () => {
+      // Read before yielding so an unlocked concurrent writer would be clobbered when we write back.
+      const cur = readTokenStore(store);
       firstLocked();
       await new Promise<void>((r) => (releaseFirst = r));
-      const cur = readTokenStore(store);
       cur[urlA] = entry("fresh-a", { refreshToken: "ra", expiresAt: 3_600_000 });
       writeTokenStore(store, cur);
     });
     await firstIsLocked;
 
     // Start refreshing B while A holds the lock: B's save must wait, then re-read A's update inside the lock.
+    let refreshSettled = false;
     const refreshB = authorizeMcpServers([{ name: "b", type: "http", url: urlB }], {
       storePath: store,
       fetch: vi.fn(async () => new Response(JSON.stringify({ access_token: "fresh-b", expires_in: 3600 }))) as any,
       now: () => 10_000,
       lock: { timeoutMs: 2_000, retryMs: 5 },
+    }).then((stop) => {
+      refreshSettled = true;
+      return stop;
     });
     await new Promise((r) => setTimeout(r, 25));
+    expect(refreshSettled).toBe(false);
     releaseFirst();
     await firstDone;
     const stop = await refreshB;
@@ -1088,18 +1122,22 @@ describe("token store cross-process lock", () => {
     let secondLocked!: () => void;
     const secondIsLocked = new Promise<void>((r) => (secondLocked = r));
     const secondDone = withTokenStoreLock(store, async () => {
+      const cur = readTokenStore(store);
       secondLocked();
       await new Promise<void>((r) => (releaseSecond = r));
-      const cur = readTokenStore(store);
       cur[urlC] = entry("fresh-c");
       writeTokenStore(store, cur);
     });
     await secondIsLocked;
+    let logoutSettled = false;
     const logoutB = mcpLogout(
       { name: "b", type: "http", url: urlB },
       { storePath: store, print: () => {}, lock: { timeoutMs: 2_000, retryMs: 5 } },
-    );
+    ).then(() => {
+      logoutSettled = true;
+    });
     await new Promise((r) => setTimeout(r, 25));
+    expect(logoutSettled).toBe(false);
     releaseSecond();
     await Promise.all([secondDone, logoutB]);
     expect(Object.keys(readTokenStore(store)).sort()).toEqual([urlA, urlC].sort());
@@ -1133,14 +1171,63 @@ describe("token store cross-process lock", () => {
     expect(out.trim()).toBe("locked");
     expect(existsSync(lockPath)).toBe(false);
 
-    // Also verify the in-process exit listener cleans up and detaches.
-    const listenersBefore = process.listenerCount("exit");
+    // Also verify the in-process exit listener cleans up and detaches without firing unrelated exit listeners.
+    const beforeListeners = process.listeners("exit");
     await withTokenStoreLock(store, () => {
       expect(existsSync(lockPath)).toBe(true);
-      process.emit("exit", 0);
+      const added = process.listeners("exit").filter((l) => !beforeListeners.includes(l));
+      expect(added).toHaveLength(1);
+      (added[0] as (code: number) => void)(0);
       expect(existsSync(lockPath)).toBe(false);
     });
-    expect(process.listenerCount("exit")).toBe(listenersBefore);
+    expect(process.listenerCount("exit")).toBe(beforeListeners.length);
+  });
+
+  it("bounds repeated stale-lock reclaims by timeoutMs and serializes concurrent same-process callers", async () => {
+    const lockPath = tokenStoreLockPath(store);
+    mkdirSync(join(dir, "nested"), { recursive: true, mode: 0o700 });
+
+    // Simulate a racing process that immediately recreates a stale lock after each reclaim:
+    // the second reclaim must fall through to the deadline check and sleep rather than spin forever.
+    writeFileSync(lockPath, JSON.stringify({ pid: 999999, timestamp: Date.now(), owner: "stale-0" }), { mode: 0o600 });
+    let clock = 1000;
+    let seq = 0;
+    await expect(
+      withTokenStoreLock(store, () => "nope", {
+        timeoutMs: 20,
+        staleMs: 100,
+        retryMs: 5,
+        now: () => {
+          clock += 10;
+          if (!existsSync(lockPath)) {
+            writeFileSync(lockPath, JSON.stringify({ pid: 999999, timestamp: clock, owner: `stale-${++seq}` }), { mode: 0o600 });
+          }
+          return clock;
+        },
+        isPidAlive: () => false,
+      }),
+    ).rejects.toThrow(/Could not lock the MCP token store/);
+    rmSync(lockPath, { force: true });
+
+    // Same-process concurrent callers on the same file never overlap inside the critical section.
+    let active = 0;
+    let maxActive = 0;
+    await Promise.all(
+      Array.from({ length: 5 }, (_, i) =>
+        withTokenStoreLock(
+          store,
+          async () => {
+            active++;
+            maxActive = Math.max(maxActive, active);
+            await new Promise((r) => setTimeout(r, 5));
+            active--;
+            return i;
+          },
+          { timeoutMs: 2_000, retryMs: 2 },
+        ),
+      ),
+    );
+    expect(maxActive).toBe(1);
   });
 
   it("propagates non-EEXIST lock errors instead of retrying until timeout", async () => {
@@ -1184,8 +1271,8 @@ describe("token store cross-process lock", () => {
     });
     expect(res1).toBe("vanished-before-read");
 
-    // Lock disappears right after isLockStale returns true, so unlinkQuietly sees ENOENT.
-    writeFileSync(lockPath, JSON.stringify({ pid: 999999, timestamp: Date.now(), owner: "gone2" }), { mode: 0o600 });
+    // Lock (legacy, no owner) disappears right after inspectStaleLock returns stale, so unlinkQuietly sees ENOENT.
+    writeFileSync(lockPath, JSON.stringify({ pid: 999999, timestamp: Date.now() }), { mode: 0o600 });
     let aliveCalls2 = 0;
     const res2 = await withTokenStoreLock(store, () => "vanished-before-unlink", {
       timeoutMs: 1_000,
