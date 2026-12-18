@@ -69,7 +69,7 @@ export interface MapOptions {
  * was never the gateway's to replace keeps that header.
  */
 function signedIn(cfg: McpServerConfig, tokenStore: string): boolean {
-  const token = storedLogin(readTokenStore(tokenStore), loginKey(cfg), cfg.url!)?.entry.accessToken;
+  const token = storedLogin(readTokenStore(tokenStore), cfg)?.accessToken;
   return token !== undefined && cfg.headers?.Authorization === `Bearer ${token}`;
 }
 

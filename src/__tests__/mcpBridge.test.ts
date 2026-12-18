@@ -176,13 +176,14 @@ describe("runBridge over streamable HTTP", () => {
     expect(other.calls[0].headers.Authorization).toBe("Bearer t");
   });
 
-  it("reads the login under the key it was given, else under the URL", async () => {
+  it("reads the login under the key it was given, never the URL's, and under the URL with no key", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "bridge-"));
     const store = path.join(dir, "tokens.json");
     writeFileSync(store, JSON.stringify({ k1: { accessToken: "one" }, "http://srv/mcp": { accessToken: "url" } }));
     const ok = () => jsonResponse({ jsonrpc: "2.0", id: 2, result: {} });
     expect((await run({ ...http, tokenStore: store, tokenKey: "k1" }, [list], ok)).calls[0].headers.Authorization).toBe("Bearer one");
-    expect((await run({ ...http, tokenStore: store, tokenKey: "k2" }, [list], ok)).calls[0].headers.Authorization).toBe("Bearer url");
+    expect((await run({ ...http, tokenStore: store, tokenKey: "k2" }, [list], ok)).calls[0].headers.Authorization).toBe("Bearer t");
+    expect((await run({ ...http, tokenStore: store }, [list], ok)).calls[0].headers.Authorization).toBe("Bearer url");
   });
 
   it("an answer with no content type is read as JSON, and an empty one writes nothing", async () => {

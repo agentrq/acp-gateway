@@ -29,7 +29,7 @@
 
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
-import { readTokenStore, storedLogin } from "./mcpOAuth.js";
+import { readTokenStore } from "./mcpOAuth.js";
 
 export const BRIDGE_FLAG = "--mcp-bridge";
 export const BRIDGE_ENV = {
@@ -151,7 +151,7 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
   const headers = (extra: Record<string, string>): Record<string, string> => {
     const out = { ...cfg.headers, ...extra };
     if (cfg.tokenStore) {
-      const stored = storedLogin(readTokenStore(cfg.tokenStore), cfg.tokenKey ?? cfg.url, cfg.url)?.entry;
+      const stored = readTokenStore(cfg.tokenStore)[cfg.tokenKey ?? cfg.url] as { accessToken?: string } | undefined;
       if (stored?.accessToken) out.Authorization = `Bearer ${stored.accessToken}`;
     }
     return out;
