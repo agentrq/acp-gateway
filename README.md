@@ -225,6 +225,9 @@ It follows the [MCP authorization spec](https://modelcontextprotocol.io/specific
 
 The tokens are saved per server URL in `$XDG_CONFIG_HOME/acp-gateway/mcp-oauth.json`, else
 `~/.config/acp-gateway/mcp-oauth.json` (`%APPDATA%\acp-gateway\mcp-oauth.json` on Windows), readable only by you.
+Since they are keyed by the URL alone, one URL holds one sign-in: for a server whose URL is the same for every
+workspace, as AgentRQ's `/mcp/workspace` is, the saved login is that of the one workspace signed in last, and
+signing in for another workspace replaces it.
 From then on, every session the gateway opens hands the agent that server with an
 `Authorization: Bearer` header. The gateway refreshes the token before it expires, for as long as it runs.
 
@@ -279,13 +282,17 @@ Example `.mcp.json`:
   "mcpServers": {
     "agentrq": {
       "type": "http",
-      "url": "https://<workspace>.mcp.agentrq.com/?token=<token>"
+      "url": "https://mcp.agentrq.com/mcp/workspace?token=<token>"
     }
   }
 }
 ```
 
 `acp-gateway` connects through the first HTTP server (with a `url`) it finds under these names, in this order:
+
+Every workspace has the same URL, `https://mcp.agentrq.com/mcp/workspace`: the token says which workspace it is.
+The older per-workspace addresses (`<id>.mcp.agentrq.com`, `/mcp/<id>`) are gone; change such a `url` to the one
+above and keep its token.
 
 1. `agentrq-workspace`
 2. `agentrq-<11-character workspace id>`, e.g. `agentrq-0an2BXTfpGj`
@@ -307,8 +314,10 @@ frame AgentRQ sends becomes one line on the agent's stdin. It reads only the JSO
 directory and to keep the agent across a new connection (below).
 
 - **Where it connects.** The endpoint is the AgentRQ server's own origin with the path `/api/acp/v1`, over
-  `wss://` for an `https://` server and `ws://` for `http://`. The workspace token is the URL's `?token=` or the
-  entry's `Authorization: Bearer` header. `--acp-url` names the endpoint outright.
+  `wss://` for an `https://` server and `ws://` for `http://`: `https://mcp.agentrq.com/mcp/workspace?token=…`
+  connects to `wss://mcp.agentrq.com/api/acp/v1`. The workspace token is the URL's `?token=` or the entry's
+  `Authorization: Bearer` header, and AgentRQ finds the workspace from it; the gateway never reads a workspace
+  from the host or path. `--acp-url` names the endpoint outright.
 - **The agent gets the workspace's MCP servers.** Every server in `.mcp.json` (and any config named with
   `--mcp-json`) is handed to each session the agent opens — `session/new`, `session/load` and `session/resume` —
   ahead of what AgentRQ offers, so the agent can use them as tools exactly as it did under the MCP bridge. Where
