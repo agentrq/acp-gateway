@@ -288,9 +288,9 @@ Example `.mcp.json`:
 }
 ```
 
-Every workspace has the same URL, `https://mcp.agentrq.com/mcp/workspace`: the token says which workspace it is.
-The older per-workspace addresses (`<id>.mcp.agentrq.com`, `/mcp/<id>`) are gone; change such a `url` to the one
-above and keep its token.
+The URL no longer names the workspace: it ends in `/mcp/workspace`, and the token says which workspace it is. The
+older per-workspace addresses (`<id>.mcp.agentrq.com`, `/mcp/<id>`) are gone; copy the new `url` from the
+workspace's setup in AgentRQ and keep the token. The gateway connects to whatever host that URL names.
 
 `acp-gateway` connects through the first HTTP server (with a `url`) it finds under these names, in this order:
 
