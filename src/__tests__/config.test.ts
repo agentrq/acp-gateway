@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { loadMcpConfig, pickAgentrqServer } from "../config.js";
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 
 vi.mock("node:fs");
@@ -9,6 +9,7 @@ vi.mock("node:path");
 describe("config", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(realpathSync).mockImplementation((p) => String(p));
   });
 
   describe("loadMcpConfig", () => {
@@ -35,6 +36,17 @@ describe("config", () => {
         headers: undefined,
         source: "/dummy/.mcp.json",
       });
+    });
+
+    it("names the file an entry came from by its real path, through any symlink, or as found when it has none", () => {
+      vi.mocked(resolve).mockImplementation((...args: string[]) => args.join("/"));
+      vi.mocked(readFileSync).mockReturnValue(JSON.stringify({ mcpServers: { a: { type: "http", url: "http://a" } } }));
+      vi.mocked(realpathSync).mockImplementation(() => "/real/proj/.mcp.json");
+      expect(loadMcpConfig("/link")[0].source).toBe("/real/proj/.mcp.json");
+      vi.mocked(realpathSync).mockImplementation(() => {
+        throw new Error("ENOENT");
+      });
+      expect(loadMcpConfig("/link")[0].source).toBe("/link/.mcp.json");
     });
 
     it("should pass an sse server through as its own transport", () => {

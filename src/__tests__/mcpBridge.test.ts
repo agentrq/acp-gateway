@@ -358,6 +358,125 @@ describe("runBridge when the server drops the session", () => {
     expect(calls.at(-1)).toMatchObject({ method: "DELETE", headers: { "Mcp-Session-Id": "S2" } });
   });
 
+  it("closes a new session whose initialized failed, keeps the old one named, and tries again on the next call", async () => {
+    for (const fail of [() => new Response("no", { status: 500 }), () => Promise.reject(new Error("ECONNRESET"))]) {
+      const answer = server(new Set(["S1"]));
+      let failures = 0;
+      const { calls, written, logs } = await run(http, [init, initialized, call(2)], (c) => {
+        if (c.body === initialized && c.headers["Mcp-Session-Id"] === "S2" && failures++ === 0) return fail();
+        // Closing it may fail too, which changes nothing.
+        if (c.method === "DELETE" && c.headers["Mcp-Session-Id"] === "S2") return Promise.reject(new Error("gone"));
+        return answer(c);
+      });
+      expect(logs.some((l) => l.startsWith("[mcp-bridge] Could not start a new session:"))).toBe(true);
+      // The agent is told of the 404; S2 is closed, never used, and no listener opened on it.
+      expect(written.at(-1).error.message).toBe("http://srv/mcp answered HTTP 404: session not found\n");
+      expect(calls.filter((c) => c.method === "DELETE").map((c) => c.headers["Mcp-Session-Id"])).toEqual(["S2", "S1"]);
+      expect(calls.some((c) => c.method === "GET")).toBe(false);
+      expect(calls.filter((c) => c.body === call(2)).map((c) => c.headers["Mcp-Session-Id"])).toEqual(["S1"]);
+    }
+    // The next call, still on S1, meets the 404 again and gets a new session.
+    const answer = server(new Set(["S1"]));
+    let failures = 0;
+    const { written } = await run(http, [init, initialized, call(2), call(3)], async (c) => {
+      if (c.body === call(3) && c.headers["Mcp-Session-Id"] === "S1") await new Promise((r) => setTimeout(r, 30));
+      if (c.body === initialized && c.headers["Mcp-Session-Id"] === "S2" && failures++ === 0) return new Response("no", { status: 500 });
+      return answer(c);
+    });
+    expect(written).toContainEqual({ jsonrpc: "2.0", id: 3, result: { session: "S3" } });
+  });
+
+  it("sends nothing to the new session before the agent's initialized has reached it", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let out = "";
+    output.on("data", (d) => (out += d));
+    const calls: Call[] = [];
+    const answer = server(new Set(["S1"]));
+    let initializedDone = false;
+    const fetchImpl = vi.fn(async (url: any, opts: any = {}) => {
+      const c: Call = { url: String(url), method: opts.method ?? "GET", headers: { ...(opts.headers ?? {}) }, body: opts.body };
+      calls.push(c);
+      if (c.body !== initialized && c.headers["Mcp-Session-Id"] === "S2") expect(initializedDone).toBe(true);
+      if (c.body === initialized && c.headers["Mcp-Session-Id"] === "S2") {
+        // The new session is made but not yet initialized: the agent sends another call.
+        input.write(call(3) + "\n");
+        input.end();
+        await new Promise((r) => setTimeout(r, 20));
+        initializedDone = true;
+      }
+      return answer(c);
+    });
+    const done = runBridge(http, { fetch: fetchImpl as any, input, output, log: () => {} });
+    input.write(init + "\n" + initialized + "\n" + call(2) + "\n");
+    await done;
+    const written = out.trim().split("\n").map((l) => JSON.parse(l));
+    expect(written.slice(1)).toEqual(
+      expect.arrayContaining([2, 3].map((id) => ({ jsonrpc: "2.0", id, result: { session: "S2" } }))),
+    );
+    // call(3) went to S1, met the 404, and waited for S2.
+    expect(calls.filter((c) => c.body === call(3)).map((c) => c.headers["Mcp-Session-Id"])).toEqual(["S1", "S2"]);
+    expect(calls.filter((c) => c.body === init)).toHaveLength(2);
+  });
+
+  it("sends a late 404 from a session replaced twice on the current one, which it leaves alone", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let out = "";
+    output.on("data", (d) => (out += d));
+    const calls: Call[] = [];
+    const dead = new Set(["S1"]);
+    const answer = server(dead);
+    const fetchImpl = vi.fn(async (url: any, opts: any = {}) => {
+      const c: Call = { url: String(url), method: opts.method ?? "GET", headers: { ...(opts.headers ?? {}) }, body: opts.body };
+      calls.push(c);
+      const named = c.headers["Mcp-Session-Id"];
+      // call(2) on S1 is slow: its 404 comes after S1 and then S2 are replaced.
+      if (c.body === call(2) && named === "S1") {
+        await new Promise((r) => setTimeout(r, 80));
+        return notFound();
+      }
+      if (c.body === call(3) && named === "S2") {
+        // call(3) is answered on S2: then S2 dies too, and the agent sends another call.
+        const res = answer(c);
+        dead.add("S2");
+        input.write(call(4) + "\n");
+        input.end();
+        return res;
+      }
+      return answer(c);
+    });
+    const done = runBridge(http, { fetch: fetchImpl as any, input, output, log: () => {} });
+    input.write(init + "\n" + call(2) + "\n" + call(3) + "\n");
+    await done;
+    const written = out.trim().split("\n").map((l) => JSON.parse(l));
+    expect(written).toContainEqual({ jsonrpc: "2.0", id: 2, result: { session: "S3" } });
+    expect(written).toContainEqual({ jsonrpc: "2.0", id: 3, result: { session: "S2" } });
+    expect(written).toContainEqual({ jsonrpc: "2.0", id: 4, result: { session: "S3" } });
+    // No fourth session: S3 is kept, and closed only when the bridge ends.
+    expect(calls.filter((c) => c.body === init)).toHaveLength(3);
+    expect(calls.filter((c) => c.method === "DELETE").map((c) => c.headers["Mcp-Session-Id"])).toEqual(["S3"]);
+  });
+
+  it("keeps the protocol version it had when the new handshake's answer names none", async () => {
+    const { calls } = await run(
+      http,
+      [init, call(2)],
+      server(new Set(["S1"]), (_c, n) => (n === 1 ? jsonResponse({ jsonrpc: "2.0", id: 1, result: {} }, { "mcp-session-id": "N" }) : undefined)),
+    );
+    expect(calls.find((c) => c.body === call(2) && c.headers["Mcp-Session-Id"] === "N")!.headers["MCP-Protocol-Version"]).toBe(
+      "2025-11-25",
+    );
+  });
+
+  it("moves to the session a second initialize makes, with its protocol version", async () => {
+    const init2 = JSON.stringify({ jsonrpc: "2.0", id: 5, method: "initialize", params: {} });
+    const { calls, written } = await run(http, [init, call(2), init2, call(3)], server(new Set()));
+    expect(written).toContainEqual({ jsonrpc: "2.0", id: 2, result: { session: "S1" } });
+    expect(written).toContainEqual({ jsonrpc: "2.0", id: 3, result: { session: "S2" } });
+    expect(calls.at(-1)).toMatchObject({ method: "DELETE", headers: { "Mcp-Session-Id": "S2" } });
+  });
+
   it("tries a new session once per message, and never for a handshake or with no session", async () => {
     // Every session is dead: the call sent again meets a 404 too, and that is passed on.
     const everyone = { has: () => true } as unknown as Set<string>;
