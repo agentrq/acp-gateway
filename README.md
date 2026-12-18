@@ -228,8 +228,9 @@ The tokens are saved per server URL in `$XDG_CONFIG_HOME/acp-gateway/mcp-oauth.j
 AgentRQ's `/mcp/workspace` URL is the same for every workspace, so a sign-in there is saved for the `.mcp.json` file
 and entry it was made for: each workspace keeps its own, and `--mcp-logout` signs out only that entry. A login an
 older gateway saved there under the URL alone is not used, since nothing says which workspace it is for: sign in once
-more for each entry. It is left in the file, so an older gateway still finds it. Moving or renaming the project folder
-also means signing in again.
+more for each entry. It is left in the file, so an older gateway still finds it, until `--mcp-logout` for an entry at
+that URL removes it too. The file is named by its real path, so a symlink to it finds the same sign-in; moving or
+renaming the project folder means signing in again.
 From then on, every session the gateway opens hands the agent that server with an
 `Authorization: Bearer` header. The gateway refreshes the token before it expires, for as long as it runs.
 

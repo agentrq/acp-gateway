@@ -838,14 +838,25 @@ describe("logins at AgentRQ's shared workspace URL", () => {
     expect(readTokenStore(store)).toEqual({ [W]: old, "https://linear.app/mcp": login("lin") });
   });
 
-  it("signs an entry in and out without touching a login saved under the URL alone", async () => {
-    writeTokenStore(store, { [W]: login("old"), [loginKey(b)]: login("tb") });
+  it("signing out removes a login saved under the URL alone too, and says so, leaving other entries and servers be", () => {
+    const linear = "https://linear.app/mcp";
+    writeTokenStore(store, { [W]: login("old"), [loginKey(b)]: login("tb"), [linear]: login("lin") });
     const print = vi.fn();
     mcpLogout(a, { storePath: store, print });
-    expect(print).toHaveBeenLastCalledWith(expect.stringMatching(/no saved login for "agentrq-a"/));
+    expect(print).toHaveBeenLastCalledWith(expect.stringMatching(/Signed out of "agentrq-a"\. The login an older acp-gateway saved for its URL.*removed too/));
+    expect(readTokenStore(store)).toEqual({ [loginKey(b)]: login("tb"), [linear]: login("lin") });
     mcpLogout(b, { storePath: store, print });
-    expect(readTokenStore(store)).toEqual({ [W]: login("old") });
+    expect(print).toHaveBeenLastCalledWith('[mcp] Signed out of "agentrq-a".');
+    expect(readTokenStore(store)).toEqual({ [linear]: login("lin") });
+    mcpLogout(a, { storePath: store, print });
+    expect(print).toHaveBeenLastCalledWith(expect.stringMatching(/no saved login for "agentrq-a"/));
+    // Away from the shared URL, a login under the URL is the entry's own: no "older" note.
+    mcpLogout({ name: "linear", type: "http", url: linear, source: "/a/.mcp.json" }, { storePath: store, print });
+    expect(print).toHaveBeenLastCalledWith('[mcp] Signed out of "linear".');
+    expect(readTokenStore(store)).toEqual({});
+  });
 
+  it("signs an entry in without touching a login saved under the URL alone", async () => {
     const s = await oauthServer();
     try {
       const wa = { ...a, url: `${s.base}/mcp/workspace` };

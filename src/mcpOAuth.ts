@@ -564,12 +564,23 @@ export function mcpLogout(
   deps: { storePath?: string; print?: (line: string) => void } = {},
 ): void {
   const { storePath = tokenStorePath(), print = defaultPrint } = deps;
-  if (!server.url || !storedLogin(readTokenStore(storePath), server)) {
+  const store = server.url ? readTokenStore(storePath) : {};
+  const own = server.url !== undefined && storedLogin(store, server) !== undefined;
+  // At the shared URL, a login an older gateway saved under the URL alone is
+  // never used, but it still holds a live token, maybe this entry's: signing
+  // out removes it too, rather than leave it behind with no way to remove it.
+  const urlOnly = server.url !== undefined && loginKey(server) !== server.url && store[server.url] !== undefined;
+  if (!own && !urlOnly) {
     print(`[mcp] acp-gateway had no saved login for "${server.name}".`);
     return;
   }
-  saveStored(storePath, server, undefined);
-  print(`[mcp] Signed out of "${server.name}".`);
+  delete store[loginKey(server)];
+  if (urlOnly) delete store[server.url!];
+  writeTokenStore(storePath, store);
+  print(
+    `[mcp] Signed out of "${server.name}".` +
+      (urlOnly ? " The login an older acp-gateway saved for its URL, shared by every workspace, is removed too." : ""),
+  );
 }
 
 export function needsLoginMessage(name: string, urlOnly = false): string {

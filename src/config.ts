@@ -10,7 +10,7 @@
  * the workspace it belongs to.
  */
 
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { debug } from "./log.js";
 
@@ -173,6 +173,18 @@ function searchForMcpJson(startDir: string): McpServerConfig[] {
 }
 
 /**
+ * The file's one true path, through any symlink, so that a login saved for an
+ * entry (see `loginKey`) is found again however the file is reached.
+ */
+function canonical(file: string): string {
+  try {
+    return realpathSync(file);
+  } catch {
+    return file;
+  }
+}
+
+/**
  * Turns one parsed config into servers, and refuses the ones no agent could
  * use. `source` names the file in anything it complains about — which matters
  * more now that the file is not necessarily called .mcp.json.
@@ -191,7 +203,7 @@ function toServers(parsed: McpJson, source: string): McpServerConfig[] {
       args: cfg?.args,
       env: cfg?.env,
       headers: cfg?.headers,
-      source,
+      source: canonical(source),
     }),
   );
   servers.forEach((server) => assertUsable(server, source));
