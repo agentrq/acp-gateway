@@ -288,11 +288,11 @@ Example `.mcp.json`:
 }
 ```
 
-`acp-gateway` connects through the first HTTP server (with a `url`) it finds under these names, in this order:
-
 Every workspace has the same URL, `https://mcp.agentrq.com/mcp/workspace`: the token says which workspace it is.
 The older per-workspace addresses (`<id>.mcp.agentrq.com`, `/mcp/<id>`) are gone; change such a `url` to the one
 above and keep its token.
+
+`acp-gateway` connects through the first HTTP server (with a `url`) it finds under these names, in this order:
 
 1. `agentrq-workspace`
 2. `agentrq-<11-character workspace id>`, e.g. `agentrq-0an2BXTfpGj`
