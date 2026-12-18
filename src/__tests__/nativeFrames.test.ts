@@ -178,6 +178,12 @@ describe("endpoints and tokens", () => {
     );
   });
 
+  it("connects the static /mcp/workspace URL to the origin's ACP endpoint", () => {
+    expect(nativeEndpoint("https://mcp.agentrq.com/mcp/workspace?token=t")).toBe("wss://mcp.agentrq.com/api/acp/v1");
+    expect(nativeEndpoint("https://mcp.d/mcp/workspace")).toBe("wss://mcp.d/api/acp/v1");
+    expect(nativeEndpoint("http://localhost:3911/mcp/workspace?token=t")).toBe("ws://localhost:3911/api/acp/v1");
+  });
+
   it("derives ws from http for a local server", () => {
     expect(nativeEndpoint("http://localhost:3911/mcp/0kAbc?token=t#x")).toBe("ws://localhost:3911/api/acp/v1");
   });

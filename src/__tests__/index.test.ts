@@ -1757,7 +1757,7 @@ describe("index", () => {
     const agentrq: McpServerConfig = {
       name: "agentrq",
       type: "http",
-      url: "https://4hro0x9eslxd.mcp.agentrq.com/?token=t",
+      url: "https://mcp.agentrq.com/mcp/workspace?token=t",
       env: { A: "1" },
     };
 
@@ -1769,7 +1769,7 @@ describe("index", () => {
       expect(nativeOptionsFor(options, ["npx", "codex-acp"], ws(agentrq), "/work")).toEqual({
         acpCmdArgs: ["npx", "codex-acp"],
         env: { A: "1" },
-        endpoint: "wss://4hro0x9eslxd.mcp.agentrq.com/api/acp/v1",
+        endpoint: "wss://mcp.agentrq.com/api/acp/v1",
         token: "t",
         agentId: "codex-acp",
         modelId: "m",
@@ -1849,7 +1849,7 @@ describe("index", () => {
       const run = vi.fn(async () => {});
       const exit = vi.fn();
       await startNativeMode(parseGatewayArgs(["--acp-version", "1"]), ["a"], ws(agentrq), run, exit);
-      expect(run).toHaveBeenCalledWith(expect.objectContaining({ endpoint: "wss://4hro0x9eslxd.mcp.agentrq.com/api/acp/v1", token: "t" }));
+      expect(run).toHaveBeenCalledWith(expect.objectContaining({ endpoint: "wss://mcp.agentrq.com/api/acp/v1", token: "t" }));
       expect(exit).not.toHaveBeenCalled();
     });
 
@@ -1877,10 +1877,19 @@ describe("index", () => {
       errorSpy.mockRestore();
     });
 
+    it("tells workspaces on the one static URL apart by their token alone", () => {
+      const options = parseGatewayArgs([]);
+      const url = "https://mcp.agentrq.com/mcp/workspace";
+      const a = nativeOptionsFor(options, [], ws({ name: "agentrq", type: "http", url: `${url}?token=a` }));
+      const b = nativeOptionsFor(options, [], ws({ name: "agentrq", type: "http", url, headers: { Authorization: "Bearer b" } }));
+      expect(a).toMatchObject({ endpoint: "wss://mcp.agentrq.com/api/acp/v1", token: "a" });
+      expect(b).toMatchObject({ endpoint: "wss://mcp.agentrq.com/api/acp/v1", token: "b" });
+    });
+
     it("always connects to the ACP v1 endpoint", () => {
       const options = parseGatewayArgs([]);
       expect(nativeOptionsFor(options, [], ws(agentrq))).toMatchObject({
-        endpoint: "wss://4hro0x9eslxd.mcp.agentrq.com/api/acp/v1",
+        endpoint: "wss://mcp.agentrq.com/api/acp/v1",
         agentId: "",
       });
     });
@@ -1904,7 +1913,7 @@ describe("index", () => {
       writeFileSync(
         join(dir, ".mcp.json"),
         JSON.stringify({
-          mcpServers: { agentrq: { type: "http", url: "https://h.mcp.agentrq.com/?token=t", env: { A: "1" } } },
+          mcpServers: { agentrq: { type: "http", url: "https://mcp.agentrq.com/mcp/workspace?token=t", env: { A: "1" } } },
         }),
       );
       return dir;

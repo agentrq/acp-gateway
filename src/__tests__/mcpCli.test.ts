@@ -89,13 +89,22 @@ describe("startNativeMode: MCP logins", () => {
     const agentrq: McpServerConfig = {
       name: "agentrq-workspace",
       type: "http",
-      url: "https://4hro0x9eslxd.mcp.agentrq.com/mcp",
+      url: "https://mcp.agentrq.com/mcp/workspace",
       headers: { Authorization: "Bearer t" },
     };
     const docs: McpServerConfig = { name: "docs", type: "http", url: "https://docs/mcp" };
     await startNativeMode(parseGatewayArgs([]), ["a"], { configs: [agentrq, docs], agentrqConfig: agentrq }, run, vi.fn(), authorize);
     expect(authorize).toHaveBeenCalledWith([agentrq, docs], { skip: "agentrq-workspace" });
     expect(order).toEqual(["authorize", "run"]);
+  });
+});
+
+describe("static workspace URL", () => {
+  it("runs the bridge against the origin of https://mcp.d/mcp/workspace", async () => {
+    const run = vi.fn(async () => {});
+    const agentrq: McpServerConfig = { name: "agentrq-workspace", type: "http", url: "https://mcp.d/mcp/workspace?token=t" };
+    await startNativeMode(parseGatewayArgs([]), ["a"], { configs: [agentrq], agentrqConfig: agentrq }, run, vi.fn(), vi.fn(async () => () => {}));
+    expect(run).toHaveBeenCalledWith(expect.objectContaining({ endpoint: "wss://mcp.d/api/acp/v1", token: "t" }));
   });
 });
 
