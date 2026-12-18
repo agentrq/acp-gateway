@@ -1,15 +1,18 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { spawn } from "node:child_process";
 import { createServer, type IncomingMessage, type ServerResponse, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { McpServerConfig } from "../config.js";
 import {
   authorizeMcpServers,
   createPkce,
   discoverOAuth,
+  isPidAlive,
   isSharedWorkspaceUrl,
   loginKey,
   mcpLogin,
@@ -22,7 +25,9 @@ import {
   refreshStored,
   registerClient,
   storedLogin,
+  tokenStoreLockPath,
   tokenStorePath,
+  withTokenStoreLock,
   writeTokenStore,
   type StoredMcpAuth,
 } from "../mcpOAuth.js";
@@ -594,16 +599,16 @@ describe("mcpLogin", () => {
 });
 
 describe("mcpLogout", () => {
-  it("forgets a saved login, and says when there was none", () => {
+  it("forgets a saved login, and says when there was none", async () => {
     const print = vi.fn();
     const server: McpServerConfig = { name: "docs", type: "http", url: "https://m/" };
     writeTokenStore(store, { "https://m/": { clientId: "c", tokenEndpoint: "t", accessToken: "a" }, "https://o/": { clientId: "c", tokenEndpoint: "t", accessToken: "b" } });
-    mcpLogout(server, { storePath: store, print });
+    await mcpLogout(server, { storePath: store, print });
     expect(Object.keys(readTokenStore(store))).toEqual(["https://o/"]);
     expect(print).toHaveBeenLastCalledWith(expect.stringMatching(/Signed out of "docs"/));
-    mcpLogout(server, { storePath: store, print });
+    await mcpLogout(server, { storePath: store, print });
     expect(print).toHaveBeenLastCalledWith(expect.stringMatching(/had no saved login for "docs"/));
-    mcpLogout({ name: "local", type: "stdio", command: "x" }, { storePath: store, print });
+    await mcpLogout({ name: "local", type: "stdio", command: "x" }, { storePath: store, print });
     expect(print).toHaveBeenLastCalledWith(expect.stringMatching(/had no saved login for "local"/));
   });
 });
@@ -816,7 +821,7 @@ describe("logins at AgentRQ's shared workspace URL", () => {
     expect(readTokenStore(store)[loginKey(b)].accessToken).toBe("tb");
 
     const print = vi.fn();
-    mcpLogout(a, { storePath: store, print });
+    await mcpLogout(a, { storePath: store, print });
     expect(Object.keys(readTokenStore(store))).toEqual([loginKey(b)]);
     expect(print).toHaveBeenLastCalledWith(expect.stringMatching(/Signed out of "agentrq-a"/));
   });
@@ -838,20 +843,20 @@ describe("logins at AgentRQ's shared workspace URL", () => {
     expect(readTokenStore(store)).toEqual({ [W]: old, "https://linear.app/mcp": login("lin") });
   });
 
-  it("signing out removes a login saved under the URL alone too, and says so, leaving other entries and servers be", () => {
+  it("signing out removes a login saved under the URL alone too, and says so, leaving other entries and servers be", async () => {
     const linear = "https://linear.app/mcp";
     writeTokenStore(store, { [W]: login("old"), [loginKey(b)]: login("tb"), [linear]: login("lin") });
     const print = vi.fn();
-    mcpLogout(a, { storePath: store, print });
+    await mcpLogout(a, { storePath: store, print });
     expect(print).toHaveBeenLastCalledWith(expect.stringMatching(/Signed out of "agentrq-a"\. The login an older acp-gateway saved for its URL.*removed too/));
     expect(readTokenStore(store)).toEqual({ [loginKey(b)]: login("tb"), [linear]: login("lin") });
-    mcpLogout(b, { storePath: store, print });
+    await mcpLogout(b, { storePath: store, print });
     expect(print).toHaveBeenLastCalledWith('[mcp] Signed out of "agentrq-a".');
     expect(readTokenStore(store)).toEqual({ [linear]: login("lin") });
-    mcpLogout(a, { storePath: store, print });
+    await mcpLogout(a, { storePath: store, print });
     expect(print).toHaveBeenLastCalledWith(expect.stringMatching(/no saved login for "agentrq-a"/));
     // Away from the shared URL, a login under the URL is the entry's own: no "older" note.
-    mcpLogout({ name: "linear", type: "http", url: linear, source: "/a/.mcp.json" }, { storePath: store, print });
+    await mcpLogout({ name: "linear", type: "http", url: linear, source: "/a/.mcp.json" }, { storePath: store, print });
     expect(print).toHaveBeenLastCalledWith('[mcp] Signed out of "linear".');
     expect(readTokenStore(store)).toEqual({});
   });
@@ -877,4 +882,408 @@ describe("logins at AgentRQ's shared workspace URL", () => {
       await s.close();
     }
   });
+});
+
+const oauthModuleUrl = pathToFileURL(fileURLToPath(new URL("../mcpOAuth.ts", import.meta.url))).href;
+
+/** Spawns a short-lived Node process and returns its exited (dead) PID. */
+async function deadPid(): Promise<number> {
+  const child = spawn(process.execPath, ["-e", ""]);
+  const pid = child.pid!;
+  await new Promise<void>((resolve, reject) => {
+    child.on("error", reject);
+    child.on("exit", () => resolve());
+  });
+  return pid;
+}
+
+describe("token store cross-process lock", () => {
+  const entry = (accessToken: string, over: Partial<StoredMcpAuth> = {}): StoredMcpAuth => ({
+    clientId: "cid",
+    tokenEndpoint: "https://as/token",
+    accessToken,
+    ...over,
+  });
+
+  it("checks whether a PID is alive, including EPERM and invalid values", async () => {
+    expect(isPidAlive(process.pid)).toBe(true);
+    expect(isPidAlive(0)).toBe(false);
+    expect(isPidAlive(-5)).toBe(false);
+    expect(isPidAlive(1.5)).toBe(false);
+    expect(isPidAlive(await deadPid())).toBe(false);
+
+    const killSpy = vi.spyOn(process, "kill").mockImplementationOnce(() => {
+      throw Object.assign(new Error("denied"), { code: "EPERM" });
+    });
+    try {
+      expect(isPidAlive(1)).toBe(true);
+    } finally {
+      killSpy.mockRestore();
+    }
+  });
+
+  it("creates 0700 dir and 0600 lock file, and always releases on return or error", async () => {
+    const lockPath = tokenStoreLockPath(store);
+    let insideMode = 0;
+    let dirMode = 0;
+    const result = await withTokenStoreLock(store, () => {
+      expect(existsSync(lockPath)).toBe(true);
+      const record = JSON.parse(readFileSync(lockPath, "utf-8"));
+      expect(record.pid).toBe(process.pid);
+      expect(typeof record.timestamp).toBe("number");
+      if (process.platform !== "win32") {
+        insideMode = statSync(lockPath).mode & 0o777;
+        dirMode = statSync(join(dir, "nested")).mode & 0o777;
+      }
+      return "ok";
+    });
+    expect(result).toBe("ok");
+    expect(existsSync(lockPath)).toBe(false);
+    if (process.platform !== "win32") {
+      expect(insideMode).toBe(0o600);
+      expect(dirMode).toBe(0o700);
+    }
+
+    await expect(
+      withTokenStoreLock(store, () => {
+        throw new Error("boom");
+      }),
+    ).rejects.toThrow("boom");
+    expect(existsSync(lockPath)).toBe(false);
+    // Lock is truly released: a follow-up acquisition succeeds immediately.
+    expect(await withTokenStoreLock(store, () => 42, { timeoutMs: 20, retryMs: 5 })).toBe(42);
+  });
+
+  it("recovers from a stale lock left by a dead process or past the stale window", async () => {
+    const lockPath = tokenStoreLockPath(store);
+    mkdirSync(join(dir, "nested"), { recursive: true, mode: 0o700 });
+
+    // Case 1: dead PID with fresh timestamp.
+    writeFileSync(lockPath, JSON.stringify({ pid: await deadPid(), timestamp: Date.now(), owner: "dead" }), { mode: 0o600 });
+    expect(await withTokenStoreLock(store, () => "from-dead", { timeoutMs: 100, retryMs: 5 })).toBe("from-dead");
+    expect(existsSync(lockPath)).toBe(false);
+
+    // Case 2: live PID with timestamp past the stale window.
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: Date.now() - 60_000, owner: "old" }), { mode: 0o600 });
+    expect(await withTokenStoreLock(store, () => "from-old", { staleMs: 1_000, timeoutMs: 100, retryMs: 5 })).toBe("from-old");
+    expect(existsSync(lockPath)).toBe(false);
+
+    // Case 3: corrupt/truncated lock file past the stale window (falls back to mtime).
+    writeFileSync(lockPath, "{not-json", { mode: 0o600 });
+    const past = new Date(Date.now() - 60_000);
+    utimesSync(lockPath, past, past);
+    expect(await withTokenStoreLock(store, () => "from-corrupt", { staleMs: 1_000, timeoutMs: 100, retryMs: 5 })).toBe("from-corrupt");
+    expect(existsSync(lockPath)).toBe(false);
+
+    // Case 4: freshly opened empty lock file (creator mid-write) is NOT stolen before staleMs.
+    writeFileSync(lockPath, "", { mode: 0o600 });
+    await expect(withTokenStoreLock(store, () => "nope", { staleMs: 10_000, timeoutMs: 30, retryMs: 5 })).rejects.toThrow(
+      /Could not lock the MCP token store/,
+    );
+    expect(existsSync(lockPath)).toBe(true);
+  });
+
+  it("handles contended and stale .reclaim files during stale-lock recovery", async () => {
+    const lockPath = tokenStoreLockPath(store);
+    const reclaimPath = `${lockPath}.reclaim`;
+    mkdirSync(join(dir, "nested"), { recursive: true, mode: 0o700 });
+    const expiredPid = await deadPid();
+
+    // Live .reclaim file prevents a second process from unlinking the lock; waiter times out cleanly.
+    writeFileSync(lockPath, JSON.stringify({ pid: expiredPid, timestamp: Date.now(), owner: "dead" }), { mode: 0o600 });
+    writeFileSync(reclaimPath, JSON.stringify({ pid: process.pid, timestamp: Date.now(), owner: "live-reclaimer" }), { mode: 0o600 });
+    await expect(withTokenStoreLock(store, () => "nope", { staleMs: 10_000, timeoutMs: 35, retryMs: 5 })).rejects.toThrow(
+      /Could not lock the MCP token store/,
+    );
+    expect(existsSync(lockPath)).toBe(true);
+
+    // Stale .reclaim file (dead pid) is cleaned up and recovery succeeds.
+    writeFileSync(reclaimPath, JSON.stringify({ pid: expiredPid, timestamp: Date.now(), owner: "dead-reclaimer" }), { mode: 0o600 });
+    expect(await withTokenStoreLock(store, () => "recovered", { staleMs: 10_000, timeoutMs: 200, retryMs: 5 })).toBe("recovered");
+    expect(existsSync(lockPath)).toBe(false);
+    expect(existsSync(reclaimPath)).toBe(false);
+  });
+
+  it("waits on a held lock, times out clearly, and never deletes another owner's lock", async () => {
+    const lockPath = tokenStoreLockPath(store);
+    mkdirSync(join(dir, "nested"), { recursive: true, mode: 0o700 });
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: Date.now(), owner: "other" }), { mode: 0o600 });
+
+    await expect(withTokenStoreLock(store, () => "nope", { timeoutMs: 40, retryMs: 5 })).rejects.toThrow(
+      `Could not lock the MCP token store (${store}) within 40 ms.`,
+    );
+    // Timed-out waiter leaves the live holder's lock untouched.
+    expect(JSON.parse(readFileSync(lockPath, "utf-8")).owner).toBe("other");
+
+    // Lock timeout propagates cleanly through authorizeMcpServers and mcpLogout.
+    writeTokenStore(store, { "https://m/": entry("old", { refreshToken: "rt", expiresAt: 1 }) });
+    const print = vi.fn();
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ access_token: "fresh" })));
+    await authorizeMcpServers([{ name: "m", type: "http", url: "https://m/" }], {
+      storePath: store,
+      fetch: fetchImpl as any,
+      now: () => 10_000,
+      print,
+      lock: { timeoutMs: 25, retryMs: 5 },
+    });
+    expect(print).toHaveBeenCalledWith(expect.stringMatching(/Could not lock the MCP token store/));
+    await expect(
+      mcpLogout({ name: "m", type: "http", url: "https://m/" }, { storePath: store, lock: { timeoutMs: 25, retryMs: 5 } }),
+    ).rejects.toThrow(/Could not lock the MCP token store/);
+
+    // Release refuses to unlink a lock whose owner changed (e.g. after a stale takeover) or was already removed.
+    rmSync(lockPath);
+    await withTokenStoreLock(store, () => {
+      writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: Date.now(), owner: "new-owner" }), { mode: 0o600 });
+    });
+    expect(JSON.parse(readFileSync(lockPath, "utf-8")).owner).toBe("new-owner");
+
+    rmSync(lockPath);
+    await withTokenStoreLock(store, () => {
+      rmSync(lockPath);
+    });
+    expect(existsSync(lockPath)).toBe(false);
+  });
+
+  it("re-reads the token store inside the lock after waiting for another writer", async () => {
+    const urlA = "https://a.example/mcp";
+    const urlB = "https://b.example/mcp";
+    writeTokenStore(store, {
+      [urlA]: entry("old-a", { refreshToken: "ra", expiresAt: 1 }),
+      [urlB]: entry("old-b", { refreshToken: "rb", expiresAt: 1 }),
+    });
+
+    let releaseFirst!: () => void;
+    let firstLocked!: () => void;
+    const firstIsLocked = new Promise<void>((r) => (firstLocked = r));
+    const firstDone = withTokenStoreLock(store, async () => {
+      firstLocked();
+      await new Promise<void>((r) => (releaseFirst = r));
+      const cur = readTokenStore(store);
+      cur[urlA] = entry("fresh-a", { refreshToken: "ra", expiresAt: 3_600_000 });
+      writeTokenStore(store, cur);
+    });
+    await firstIsLocked;
+
+    // Start refreshing B while A holds the lock: B's save must wait, then re-read A's update inside the lock.
+    const refreshB = authorizeMcpServers([{ name: "b", type: "http", url: urlB }], {
+      storePath: store,
+      fetch: vi.fn(async () => new Response(JSON.stringify({ access_token: "fresh-b", expires_in: 3600 }))) as any,
+      now: () => 10_000,
+      lock: { timeoutMs: 2_000, retryMs: 5 },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    releaseFirst();
+    await firstDone;
+    const stop = await refreshB;
+    stop();
+
+    const final = readTokenStore(store);
+    expect(final[urlA].accessToken).toBe("fresh-a");
+    expect(final[urlB].accessToken).toBe("fresh-b");
+
+    // Same for mcpLogout: waits on a held lock, re-reads C's new entry, and deletes only B.
+    const urlC = "https://c.example/mcp";
+    let releaseSecond!: () => void;
+    let secondLocked!: () => void;
+    const secondIsLocked = new Promise<void>((r) => (secondLocked = r));
+    const secondDone = withTokenStoreLock(store, async () => {
+      secondLocked();
+      await new Promise<void>((r) => (releaseSecond = r));
+      const cur = readTokenStore(store);
+      cur[urlC] = entry("fresh-c");
+      writeTokenStore(store, cur);
+    });
+    await secondIsLocked;
+    const logoutB = mcpLogout(
+      { name: "b", type: "http", url: urlB },
+      { storePath: store, print: () => {}, lock: { timeoutMs: 2_000, retryMs: 5 } },
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    releaseSecond();
+    await Promise.all([secondDone, logoutB]);
+    expect(Object.keys(readTokenStore(store)).sort()).toEqual([urlA, urlC].sort());
+  });
+
+  it("removes held locks on process exit", async () => {
+    const lockPath = tokenStoreLockPath(store);
+
+    // Real child process exits while holding the lock: exit handler cleans it up.
+    const script = `
+      import { withTokenStoreLock } from ${JSON.stringify(oauthModuleUrl)};
+      await withTokenStoreLock(${JSON.stringify(store)}, () => {
+        process.stdout.write("locked\\n");
+        process.exit(0);
+      });
+    `;
+    const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+      env: { ...process.env, NODE_ENV: "test" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => (err += d));
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.on("error", reject);
+      child.on("exit", (c) => resolve(c));
+    });
+    expect(err).toBe("");
+    expect(code).toBe(0);
+    expect(out.trim()).toBe("locked");
+    expect(existsSync(lockPath)).toBe(false);
+
+    // Also verify the in-process exit listener cleans up and detaches.
+    const listenersBefore = process.listenerCount("exit");
+    await withTokenStoreLock(store, () => {
+      expect(existsSync(lockPath)).toBe(true);
+      process.emit("exit", 0);
+      expect(existsSync(lockPath)).toBe(false);
+    });
+    expect(process.listenerCount("exit")).toBe(listenersBefore);
+  });
+
+  it("propagates non-EEXIST lock errors instead of retrying until timeout", async () => {
+    if (process.platform === "win32" || process.getuid?.() === 0) return;
+    const lockedDir = join(dir, "readonly");
+    const lockedStore = join(lockedDir, "mcp-oauth.json");
+    const lockPath = tokenStoreLockPath(lockedStore);
+    mkdirSync(lockedDir, { recursive: true, mode: 0o700 });
+    chmodSync(lockedDir, 0o500);
+    try {
+      await expect(withTokenStoreLock(lockedStore, () => "nope", { timeoutMs: 2_000, retryMs: 5 })).rejects.toThrow(/EACCES|EPERM/);
+    } finally {
+      chmodSync(lockedDir, 0o700);
+    }
+
+    // Same for non-EEXIST while trying to create the .reclaim file.
+    writeFileSync(lockPath, JSON.stringify({ pid: await deadPid(), timestamp: Date.now(), owner: "dead" }), { mode: 0o600 });
+    chmodSync(lockedDir, 0o500);
+    try {
+      await expect(withTokenStoreLock(lockedStore, () => "nope", { timeoutMs: 2_000, retryMs: 5 })).rejects.toThrow(/EACCES|EPERM/);
+    } finally {
+      chmodSync(lockedDir, 0o700);
+    }
+  });
+
+  it("handles a lock file disappearing mid-staleness check and tracks multiple held locks cleanly", async () => {
+    const lockPath = tokenStoreLockPath(store);
+    mkdirSync(join(dir, "nested"), { recursive: true, mode: 0o700 });
+
+    // Lock disappears right before isLockStale reads it (inside tryReclaimStaleLock).
+    writeFileSync(lockPath, JSON.stringify({ pid: 999999, timestamp: Date.now(), owner: "gone" }), { mode: 0o600 });
+    let aliveCalls = 0;
+    const res1 = await withTokenStoreLock(store, () => "vanished-before-read", {
+      timeoutMs: 1_000,
+      retryMs: 5,
+      isPidAlive: () => {
+        aliveCalls++;
+        if (aliveCalls === 1) rmSync(lockPath, { force: true });
+        return false;
+      },
+    });
+    expect(res1).toBe("vanished-before-read");
+
+    // Lock disappears right after isLockStale returns true, so unlinkQuietly sees ENOENT.
+    writeFileSync(lockPath, JSON.stringify({ pid: 999999, timestamp: Date.now(), owner: "gone2" }), { mode: 0o600 });
+    let aliveCalls2 = 0;
+    const res2 = await withTokenStoreLock(store, () => "vanished-before-unlink", {
+      timeoutMs: 1_000,
+      retryMs: 5,
+      isPidAlive: () => {
+        aliveCalls2++;
+        if (aliveCalls2 === 2) rmSync(lockPath, { force: true });
+        return false;
+      },
+    });
+    expect(res2).toBe("vanished-before-unlink");
+
+    // Holding two locks on different stores simultaneously shares one exit listener until both release.
+    const store2 = join(dir, "nested", "other-oauth.json");
+    const listenersBefore = process.listenerCount("exit");
+    await withTokenStoreLock(store, async () => {
+      expect(process.listenerCount("exit")).toBe(listenersBefore + 1);
+      await withTokenStoreLock(store2, () => {
+        expect(process.listenerCount("exit")).toBe(listenersBefore + 1);
+      });
+      expect(process.listenerCount("exit")).toBe(listenersBefore + 1);
+    });
+    expect(process.listenerCount("exit")).toBe(listenersBefore);
+  });
+
+  it("keeps every refreshed entry when two real child processes refresh concurrently in a loop", async () => {
+    const rounds = 40;
+    const initial: Record<string, StoredMcpAuth> = {};
+    for (let i = 0; i < rounds; i++) {
+      initial[`https://a.example/${i}`] = entry("old", { refreshToken: `ra-${i}`, expiresAt: 1 });
+      initial[`https://b.example/${i}`] = entry("old", { refreshToken: `rb-${i}`, expiresAt: 1 });
+    }
+    writeTokenStore(store, initial);
+
+    const workerCode = `
+      import { authorizeMcpServers } from ${JSON.stringify(oauthModuleUrl)};
+      const [storePath, prefix, roundsStr] = process.argv.slice(1);
+      const rounds = Number(roundsStr);
+      process.stdout.write("ready\\n");
+      await new Promise((resolve) => process.stdin.once("data", resolve));
+      process.stdin.pause();
+      for (let i = 0; i < rounds; i++) {
+        const url = \`https://\${prefix}.example/\${i}\`;
+        const stop = await authorizeMcpServers(
+          [{ name: \`\${prefix}-\${i}\`, type: "http", url }],
+          {
+            storePath,
+            now: () => 10_000,
+            fetch: async () =>
+              new Response(
+                JSON.stringify({ access_token: \`fresh-\${prefix}-\${i}\`, refresh_token: \`r-\${prefix}-\${i}\`, expires_in: 3600 }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              ),
+          },
+        );
+        stop();
+      }
+    `;
+    const spawnWorker = (prefix: string) => {
+      const child = spawn(
+        process.execPath,
+        ["--import", "tsx", "--input-type=module", "-e", workerCode, store, prefix, String(rounds)],
+        { env: { ...process.env, NODE_ENV: "test" }, stdio: ["pipe", "pipe", "pipe"] },
+      );
+      let stderr = "";
+      child.stderr.on("data", (d) => (stderr += d));
+      const ready = new Promise<void>((resolve, reject) => {
+        let out = "";
+        child.stdout.on("data", (d) => {
+          out += d;
+          if (out.includes("ready")) resolve();
+        });
+        child.on("error", reject);
+        child.on("exit", (code) => {
+          if (!out.includes("ready")) reject(new Error(`worker ${prefix} exited early (${code}): ${stderr}`));
+        });
+      });
+      const done = new Promise<void>((resolve, reject) => {
+        child.on("exit", (code) => {
+          if (code === 0) resolve();
+          else reject(new Error(`worker ${prefix} failed (${code}): ${stderr}`));
+        });
+      });
+      return { child, ready, done };
+    };
+
+    const a = spawnWorker("a");
+    const b = spawnWorker("b");
+    await Promise.all([a.ready, b.ready]);
+    a.child.stdin.end("go\n");
+    b.child.stdin.end("go\n");
+    await Promise.all([a.done, b.done]);
+
+    const final = readTokenStore(store);
+    for (let i = 0; i < rounds; i++) {
+      expect(final[`https://a.example/${i}`]?.accessToken).toBe(`fresh-a-${i}`);
+      expect(final[`https://b.example/${i}`]?.accessToken).toBe(`fresh-b-${i}`);
+    }
+    expect(existsSync(tokenStoreLockPath(store))).toBe(false);
+  }, 20_000);
 });

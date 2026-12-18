@@ -21,7 +21,7 @@
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import type { McpServerConfig } from "./config.js";
@@ -67,6 +67,12 @@ const REFRESH_MARGIN_MS = 60_000;
 const LOGIN_TIMEOUT_MS = 5 * 60_000;
 const PROBE_TIMEOUT_MS = 10_000;
 const CALLBACK_PATH = "/callback";
+/** How long before an abandoned token-store lock file is taken over. */
+const LOCK_STALE_MS = 10_000;
+/** How long to wait for another process's lock before failing. */
+const LOCK_TIMEOUT_MS = 5_000;
+/** Base pause between lock attempts (jittered to avoid lockstep retries). */
+const LOCK_RETRY_MS = 10;
 
 const defaultPrint = (line: string) => console.error(line);
 
@@ -100,9 +106,185 @@ export function writeTokenStore(file: string, store: TokenStore): void {
   mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   // Written whole and renamed into place, so a crash never leaves half a file,
   // and created 0600 so the tokens are never readable by anyone else.
-  const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(store, null, 2), { mode: 0o600 });
+  const tmp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  writeFileSync(tmp, JSON.stringify(store, null, 2), { mode: 0o600, flag: "wx" });
   renameSync(tmp, file);
+}
+
+export interface TokenStoreLockOptions {
+  /** Give up after waiting this long for a held lock (ms). */
+  timeoutMs?: number;
+  /** Treat a lock older than this as abandoned even if its pid still exists (ms). */
+  staleMs?: number;
+  /** Base wait between retries while the lock is held (ms). */
+  retryMs?: number;
+  now?: () => number;
+  isPidAlive?: (pid: number) => boolean;
+}
+
+const errorCode = (err: unknown): string | undefined => (err as NodeJS.ErrnoException | null)?.code;
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+function unlinkQuietly(file: string): boolean {
+  try {
+    unlinkSync(file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Path of the exclusive lock file guarding a token store file. */
+export function tokenStoreLockPath(file: string): string {
+  return `${file}.lock`;
+}
+
+/** Whether a process id still exists on this machine. */
+export function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return errorCode(err) === "EPERM";
+  }
+}
+
+function isLockStale(lockPath: string, nowMs: number, staleMs: number, alive: (pid: number) => boolean): boolean {
+  try {
+    const raw = readFileSync(lockPath, "utf-8");
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && typeof parsed.pid === "number" && typeof parsed.timestamp === "number") {
+        return nowMs - parsed.timestamp >= staleMs || !alive(parsed.pid);
+      }
+    } catch {
+      // Partially written or corrupted lock: fall through to mtime so we never
+      // steal a lock whose creator just opened it and is still writing its body.
+    }
+    return nowMs - statSync(lockPath).mtimeMs >= staleMs;
+  } catch {
+    return false;
+  }
+}
+
+const heldLocks = new Map<string, string>();
+
+function releaseLockFile(lockPath: string, owner: string): void {
+  try {
+    const parsed = JSON.parse(readFileSync(lockPath, "utf-8"));
+    if (parsed?.owner !== owner) return;
+  } catch {
+    return;
+  }
+  unlinkQuietly(lockPath);
+}
+
+function releaseAllHeldLocks(): void {
+  for (const [lockPath, owner] of heldLocks) {
+    releaseLockFile(lockPath, owner);
+  }
+  heldLocks.clear();
+  process.off("exit", releaseAllHeldLocks);
+}
+
+function trackHeldLock(lockPath: string, owner: string): void {
+  if (heldLocks.size === 0) process.on("exit", releaseAllHeldLocks);
+  heldLocks.set(lockPath, owner);
+}
+
+function releaseHeldLock(lockPath: string, owner: string): void {
+  if (heldLocks.get(lockPath) === owner) {
+    heldLocks.delete(lockPath);
+    if (heldLocks.size === 0) process.off("exit", releaseAllHeldLocks);
+  }
+  releaseLockFile(lockPath, owner);
+}
+
+/**
+ * Serializes stale-lock removal behind a short-lived `.reclaim` file so two
+ * processes recovering the same abandoned lock cannot unlink each other's
+ * newly acquired lock.
+ */
+function tryReclaimStaleLock(
+  lockPath: string,
+  now: () => number,
+  staleMs: number,
+  alive: (pid: number) => boolean,
+): boolean {
+  const reclaimPath = `${lockPath}.reclaim`;
+  const owner = randomBytes(16).toString("hex");
+  try {
+    writeFileSync(reclaimPath, JSON.stringify({ pid: process.pid, timestamp: now(), owner }), {
+      flag: "wx",
+      mode: 0o600,
+    });
+  } catch (err) {
+    if (errorCode(err) !== "EEXIST") throw err;
+    if (isLockStale(reclaimPath, now(), staleMs, alive)) unlinkQuietly(reclaimPath);
+    return false;
+  }
+  try {
+    return isLockStale(lockPath, now(), staleMs, alive) && unlinkQuietly(lockPath);
+  } finally {
+    releaseLockFile(reclaimPath, owner);
+  }
+}
+
+/**
+ * Runs `fn` while holding a cross-process exclusive lock file for `file`.
+ *
+ * Recovers locks left behind by dead processes or past `staleMs`, bounds the
+ * wait to `timeoutMs`, and releases the lock on return, error, or process exit.
+ */
+export async function withTokenStoreLock<T>(
+  file: string,
+  fn: () => T | Promise<T>,
+  opts: TokenStoreLockOptions = {},
+): Promise<T> {
+  const {
+    timeoutMs = LOCK_TIMEOUT_MS,
+    staleMs = LOCK_STALE_MS,
+    retryMs = LOCK_RETRY_MS,
+    now = Date.now,
+    isPidAlive: alive = isPidAlive,
+  } = opts;
+  const lockPath = tokenStoreLockPath(file);
+  const owner = randomBytes(16).toString("hex");
+  const deadline = now() + timeoutMs;
+
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+
+  for (;;) {
+    try {
+      writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: now(), owner }), {
+        flag: "wx",
+        mode: 0o600,
+      });
+      break;
+    } catch (err) {
+      if (errorCode(err) !== "EEXIST") throw err;
+    }
+
+    if (isLockStale(lockPath, now(), staleMs, alive) && tryReclaimStaleLock(lockPath, now, staleMs, alive)) {
+      continue;
+    }
+
+    const remaining = deadline - now();
+    if (remaining <= 0) {
+      throw new Error(`Could not lock the MCP token store (${file}) within ${timeoutMs} ms.`);
+    }
+    const base = Math.max(1, retryMs);
+    await sleep(Math.min(remaining, base + (randomBytes(1)[0] % base)));
+  }
+
+  trackHeldLock(lockPath, owner);
+  try {
+    return await fn();
+  } finally {
+    releaseHeldLock(lockPath, owner);
+  }
 }
 
 /**
@@ -137,11 +319,21 @@ export function storedLogin(store: TokenStore, server: McpServerConfig): StoredM
   return store[loginKey(server)];
 }
 
-function saveStored(file: string, server: McpServerConfig, entry: StoredMcpAuth | undefined): void {
-  const store = readTokenStore(file);
-  if (entry) store[loginKey(server)] = entry;
-  else delete store[loginKey(server)];
-  writeTokenStore(file, store);
+async function saveStored(
+  file: string,
+  server: McpServerConfig,
+  entry: StoredMcpAuth,
+  lock?: TokenStoreLockOptions,
+): Promise<void> {
+  await withTokenStoreLock(
+    file,
+    () => {
+      const store = readTokenStore(file);
+      store[loginKey(server)] = entry;
+      writeTokenStore(file, store);
+    },
+    lock,
+  );
 }
 
 /** The parameters of a `WWW-Authenticate` challenge. */
@@ -474,6 +666,7 @@ export interface McpLoginDeps {
   print?: (line: string) => void;
   now?: () => number;
   timeoutMs?: number;
+  lock?: TokenStoreLockOptions;
 }
 
 /** Runs the OAuth sign-in for one MCP server and saves its tokens. */
@@ -486,6 +679,7 @@ export async function mcpLogin(server: McpServerConfig, deps: McpLoginDeps = {})
     print = defaultPrint,
     now = Date.now,
     timeoutMs = LOGIN_TIMEOUT_MS,
+    lock,
   } = deps;
   if (server.type === "stdio" || !server.url) {
     throw new Error(`MCP server "${server.name}" runs as a local command; only http and sse servers have an OAuth login.`);
@@ -548,7 +742,7 @@ export async function mcpLogin(server: McpServerConfig, deps: McpLoginDeps = {})
       },
       fetchImpl,
     );
-    saveStored(storePath, server, toStored(tokens, client, info.tokenEndpoint, info.resource, now()));
+    await saveStored(storePath, server, toStored(tokens, client, info.tokenEndpoint, info.resource, now()), lock);
     print(`[mcp] Signed in to "${server.name}". acp-gateway hands the agent its token from now on.`);
   } finally {
     clearTimeout(timer);
@@ -559,27 +753,41 @@ export async function mcpLogin(server: McpServerConfig, deps: McpLoginDeps = {})
 }
 
 /** Forgets the saved login for one MCP server. */
-export function mcpLogout(
+export async function mcpLogout(
   server: McpServerConfig,
-  deps: { storePath?: string; print?: (line: string) => void } = {},
-): void {
-  const { storePath = tokenStorePath(), print = defaultPrint } = deps;
-  const store = server.url ? readTokenStore(storePath) : {};
-  const own = server.url !== undefined && storedLogin(store, server) !== undefined;
-  // At the shared URL, a login an older gateway saved under the URL alone is
-  // never used, but it still holds a live token, maybe this entry's: signing
-  // out removes it too, rather than leave it behind with no way to remove it.
-  const urlOnly = server.url !== undefined && loginKey(server) !== server.url && store[server.url] !== undefined;
-  if (!own && !urlOnly) {
+  deps: { storePath?: string; print?: (line: string) => void; lock?: TokenStoreLockOptions } = {},
+): Promise<void> {
+  const { storePath = tokenStorePath(), print = defaultPrint, lock } = deps;
+  if (!server.url) {
     print(`[mcp] acp-gateway had no saved login for "${server.name}".`);
     return;
   }
-  delete store[loginKey(server)];
-  if (urlOnly) delete store[server.url!];
-  writeTokenStore(storePath, store);
+  const removed = await withTokenStoreLock(
+    storePath,
+    () => {
+      const store = readTokenStore(storePath);
+      const own = storedLogin(store, server) !== undefined;
+      // At the shared URL, a login an older gateway saved under the URL alone is
+      // never used, but it still holds a live token, maybe this entry's: signing
+      // out removes it too, rather than leave it behind with no way to remove it.
+      const urlOnly = loginKey(server) !== server.url && store[server.url!] !== undefined;
+      if (!own && !urlOnly) return undefined;
+      delete store[loginKey(server)];
+      if (urlOnly) delete store[server.url!];
+      writeTokenStore(storePath, store);
+      return { urlOnly };
+    },
+    lock,
+  );
+  if (!removed) {
+    print(`[mcp] acp-gateway had no saved login for "${server.name}".`);
+    return;
+  }
   print(
     `[mcp] Signed out of "${server.name}".` +
-      (urlOnly ? " The login an older acp-gateway saved for its URL, shared by every workspace, is removed too." : ""),
+      (removed.urlOnly
+        ? " The login an older acp-gateway saved for its URL, shared by every workspace, is removed too."
+        : ""),
   );
 }
 
@@ -603,6 +811,7 @@ export interface McpAuthDeps {
   print?: (line: string) => void;
   /** A server to leave alone: the AgentRQ one, which carries its own token. */
   skip?: string;
+  lock?: TokenStoreLockOptions;
 }
 
 /**
@@ -624,6 +833,7 @@ export async function authorizeMcpServers(
     now = Date.now,
     print = defaultPrint,
     skip,
+    lock,
   } = deps;
   const timers = new Set<NodeJS.Timeout>();
 
@@ -638,7 +848,7 @@ export async function authorizeMcpServers(
     }
     try {
       const next = await refreshStored(stored, fetchImpl, now);
-      saveStored(storePath, cfg, next);
+      await saveStored(storePath, cfg, next, lock);
       debug(`[mcp] Refreshed the login for MCP server "${cfg.name}".`);
       return next;
     } catch (err) {
