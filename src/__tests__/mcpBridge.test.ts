@@ -66,8 +66,9 @@ describe("bridgeConfigFromEnv", () => {
         ACP_GATEWAY_BRIDGE_TRANSPORT: "sse",
         ACP_GATEWAY_BRIDGE_HEADERS: '{"Authorization":"Bearer t","N":1}',
         ACP_GATEWAY_BRIDGE_TOKENS: "/t.json",
+        ACP_GATEWAY_BRIDGE_TOKEN_KEY: "k",
       }),
-    ).toEqual({ url: "http://x", transport: "sse", headers: { Authorization: "Bearer t", N: "1" }, tokenStore: "/t.json" });
+    ).toEqual({ url: "http://x", transport: "sse", headers: { Authorization: "Bearer t", N: "1" }, tokenStore: "/t.json", tokenKey: "k" });
     expect(bridgeConfigFromEnv({ ACP_GATEWAY_BRIDGE_URL: "http://x" })).toEqual({
       url: "http://x",
       transport: "http",
@@ -173,6 +174,16 @@ describe("runBridge over streamable HTTP", () => {
       jsonResponse({ jsonrpc: "2.0", id: 2, result: {} }),
     );
     expect(other.calls[0].headers.Authorization).toBe("Bearer t");
+  });
+
+  it("reads the login under the key it was given, never the URL's, and under the URL with no key", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bridge-"));
+    const store = path.join(dir, "tokens.json");
+    writeFileSync(store, JSON.stringify({ k1: { accessToken: "one" }, "http://srv/mcp": { accessToken: "url" } }));
+    const ok = () => jsonResponse({ jsonrpc: "2.0", id: 2, result: {} });
+    expect((await run({ ...http, tokenStore: store, tokenKey: "k1" }, [list], ok)).calls[0].headers.Authorization).toBe("Bearer one");
+    expect((await run({ ...http, tokenStore: store, tokenKey: "k2" }, [list], ok)).calls[0].headers.Authorization).toBe("Bearer t");
+    expect((await run({ ...http, tokenStore: store }, [list], ok)).calls[0].headers.Authorization).toBe("Bearer url");
   });
 
   it("an answer with no content type is read as JSON, and an empty one writes nothing", async () => {

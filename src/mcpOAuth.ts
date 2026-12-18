@@ -29,7 +29,7 @@ import { askOnTerminalUntil, redirectToDeliver, type AbortableAsker } from "./au
 import { debug } from "./log.js";
 import { pkg } from "./version.js";
 
-/** What is kept for one MCP server, by its URL. */
+/** What is kept for one MCP server, under its `loginKey`. */
 export interface StoredMcpAuth {
   clientId: string;
   clientSecret?: string;
@@ -105,10 +105,42 @@ export function writeTokenStore(file: string, store: TokenStore): void {
   renameSync(tmp, file);
 }
 
-function saveStored(file: string, url: string, entry: StoredMcpAuth | undefined): void {
+/**
+ * Whether the URL is AgentRQ's one MCP URL for every workspace, where the
+ * token, not the URL, says which workspace a login is for.
+ */
+export function isSharedWorkspaceUrl(url: string): boolean {
+  try {
+    return new URL(url).pathname.replace(/\/+$/, "") === "/mcp/workspace";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Where a server's login is kept: its URL, except at AgentRQ's shared
+ * workspace URL, where the URL alone would let one workspace's sign-in replace
+ * another's, and is joined by the .mcp.json file and entry it was made for.
+ */
+export function loginKey(server: McpServerConfig): string {
+  const url = server.url!;
+  return isSharedWorkspaceUrl(url) ? JSON.stringify([url, server.source ?? "", server.name]) : url;
+}
+
+/**
+ * The login saved for a server. At the shared workspace URL, one an older
+ * gateway saved under the URL alone is never used: it is for whichever
+ * workspace signed in last, and nothing says which. It is left in the file,
+ * where an older gateway still finds it.
+ */
+export function storedLogin(store: TokenStore, server: McpServerConfig): StoredMcpAuth | undefined {
+  return store[loginKey(server)];
+}
+
+function saveStored(file: string, server: McpServerConfig, entry: StoredMcpAuth | undefined): void {
   const store = readTokenStore(file);
-  if (entry) store[url] = entry;
-  else delete store[url];
+  if (entry) store[loginKey(server)] = entry;
+  else delete store[loginKey(server)];
   writeTokenStore(file, store);
 }
 
@@ -516,7 +548,7 @@ export async function mcpLogin(server: McpServerConfig, deps: McpLoginDeps = {})
       },
       fetchImpl,
     );
-    saveStored(storePath, server.url, toStored(tokens, client, info.tokenEndpoint, info.resource, now()));
+    saveStored(storePath, server, toStored(tokens, client, info.tokenEndpoint, info.resource, now()));
     print(`[mcp] Signed in to "${server.name}". acp-gateway hands the agent its token from now on.`);
   } finally {
     clearTimeout(timer);
@@ -532,17 +564,20 @@ export function mcpLogout(
   deps: { storePath?: string; print?: (line: string) => void } = {},
 ): void {
   const { storePath = tokenStorePath(), print = defaultPrint } = deps;
-  if (!server.url || !readTokenStore(storePath)[server.url]) {
+  if (!server.url || !storedLogin(readTokenStore(storePath), server)) {
     print(`[mcp] acp-gateway had no saved login for "${server.name}".`);
     return;
   }
-  saveStored(storePath, server.url, undefined);
+  saveStored(storePath, server, undefined);
   print(`[mcp] Signed out of "${server.name}".`);
 }
 
-export function needsLoginMessage(name: string): string {
+export function needsLoginMessage(name: string, urlOnly = false): string {
   return (
     `[mcp] MCP server "${name}" needs a login, so the agent will not get its tools. ` +
+    (urlOnly
+      ? "The login an older acp-gateway saved for its URL is not used, since every workspace shares that URL. "
+      : "") +
     `Sign in once with: acp-gateway --mcp-login ${name}`
   );
 }
@@ -592,7 +627,7 @@ export async function authorizeMcpServers(
     }
     try {
       const next = await refreshStored(stored, fetchImpl, now);
-      saveStored(storePath, cfg.url!, next);
+      saveStored(storePath, cfg, next);
       debug(`[mcp] Refreshed the login for MCP server "${cfg.name}".`);
       return next;
     } catch (err) {
@@ -618,7 +653,8 @@ export async function authorizeMcpServers(
   };
 
   const authorizeOne = async (cfg: McpServerConfig) => {
-    let stored: StoredMcpAuth | undefined = readTokenStore(storePath)[cfg.url!];
+    const store = readTokenStore(storePath);
+    let stored = storedLogin(store, cfg);
     if (!stored) {
       let probe: ProbeResult;
       try {
@@ -627,7 +663,9 @@ export async function authorizeMcpServers(
         debug(`[mcp] Could not reach MCP server "${cfg.name}" to see whether it needs a login: ${(err as Error).message}`);
         return;
       }
-      if (probe.needsLogin) print(needsLoginMessage(cfg.name));
+      // With no login under its key, a login under its URL is one an older
+      // gateway saved at the shared URL, which is not used.
+      if (probe.needsLogin) print(needsLoginMessage(cfg.name, store[cfg.url!] !== undefined));
       return;
     }
     if (stored.expiresAt !== undefined && stored.expiresAt - REFRESH_MARGIN_MS <= now()) {

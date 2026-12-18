@@ -18,6 +18,8 @@
  * - ACP_GATEWAY_BRIDGE_TOKENS: the --mcp-login token file. A login saved there
  *   for this URL is read again for every request, so a token the gateway
  *   refreshes reaches a bridge that is already running.
+ * - ACP_GATEWAY_BRIDGE_TOKEN_KEY: where in that file the login is, when that
+ *   is not the URL (see `loginKey`).
  *
  * On streamable HTTP, a 404 for the session the bridge named means the server
  * no longer holds it (it restarted, or closed it). The bridge then starts a new
@@ -35,6 +37,7 @@ export const BRIDGE_ENV = {
   transport: "ACP_GATEWAY_BRIDGE_TRANSPORT",
   headers: "ACP_GATEWAY_BRIDGE_HEADERS",
   tokens: "ACP_GATEWAY_BRIDGE_TOKENS",
+  tokenKey: "ACP_GATEWAY_BRIDGE_TOKEN_KEY",
 } as const;
 
 export interface BridgeConfig {
@@ -42,6 +45,8 @@ export interface BridgeConfig {
   transport: "http" | "sse";
   headers: Record<string, string>;
   tokenStore?: string;
+  /** The login's key in tokenStore; the URL when absent. */
+  tokenKey?: string;
 }
 
 export interface BridgeDeps {
@@ -69,7 +74,13 @@ export function bridgeConfigFromEnv(env: Record<string, string | undefined> = pr
       return `${BRIDGE_ENV.headers} is not a JSON object of headers (${(err as Error).message}).`;
     }
   }
-  return { url, transport, headers, tokenStore: env[BRIDGE_ENV.tokens] || undefined };
+  return {
+    url,
+    transport,
+    headers,
+    tokenStore: env[BRIDGE_ENV.tokens] || undefined,
+    tokenKey: env[BRIDGE_ENV.tokenKey] || undefined,
+  };
 }
 
 /** Every JSON-RPC message in an SSE body, in order; `endpoint` events are handed to onEndpoint. */
@@ -140,7 +151,7 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
   const headers = (extra: Record<string, string>): Record<string, string> => {
     const out = { ...cfg.headers, ...extra };
     if (cfg.tokenStore) {
-      const stored = readTokenStore(cfg.tokenStore)[cfg.url] as { accessToken?: string } | undefined;
+      const stored = readTokenStore(cfg.tokenStore)[cfg.tokenKey ?? cfg.url] as { accessToken?: string } | undefined;
       if (stored?.accessToken) out.Authorization = `Bearer ${stored.accessToken}`;
     }
     return out;
