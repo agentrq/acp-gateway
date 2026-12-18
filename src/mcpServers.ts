@@ -10,7 +10,7 @@ import type { McpServerConfig, McpTransport } from "./config.js";
 import { fileURLToPath } from "node:url";
 import { debug } from "./log.js";
 import { BRIDGE_ENV, BRIDGE_FLAG } from "./mcpBridge.js";
-import { readTokenStore } from "./mcpOAuth.js";
+import { loginKey, readTokenStore, storedLogin } from "./mcpOAuth.js";
 
 /**
  * What the agent said about a transport, if anything.
@@ -69,7 +69,7 @@ export interface MapOptions {
  * was never the gateway's to replace keeps that header.
  */
 function signedIn(cfg: McpServerConfig, tokenStore: string): boolean {
-  const token = readTokenStore(tokenStore)[cfg.url!]?.accessToken;
+  const token = storedLogin(readTokenStore(tokenStore), loginKey(cfg), cfg.url!)?.entry.accessToken;
   return token !== undefined && cfg.headers?.Authorization === `Bearer ${token}`;
 }
 
@@ -119,7 +119,10 @@ export function mapMcpServers(
           [BRIDGE_ENV.transport]: cfg.type,
           [BRIDGE_ENV.headers]: JSON.stringify(cfg.headers || {}),
         };
-        if (tokenStore && signedIn(cfg, tokenStore)) vars[BRIDGE_ENV.tokens] = tokenStore;
+        if (tokenStore && signedIn(cfg, tokenStore)) {
+          vars[BRIDGE_ENV.tokens] = tokenStore;
+          if (loginKey(cfg) !== cfg.url) vars[BRIDGE_ENV.tokenKey] = loginKey(cfg);
+        }
         return {
           name: cfg.name,
           command: bridge.command,

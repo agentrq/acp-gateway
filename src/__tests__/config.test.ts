@@ -33,6 +33,7 @@ describe("config", () => {
         command: undefined,
         env: undefined,
         headers: undefined,
+        source: "/dummy/.mcp.json",
       });
     });
 

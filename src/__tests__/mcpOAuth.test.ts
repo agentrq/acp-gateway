@@ -10,6 +10,8 @@ import {
   authorizeMcpServers,
   createPkce,
   discoverOAuth,
+  isSharedWorkspaceUrl,
+  loginKey,
   mcpLogin,
   mcpLogout,
   needsLoginMessage,
@@ -19,6 +21,7 @@ import {
   readTokenStore,
   refreshStored,
   registerClient,
+  storedLogin,
   tokenStorePath,
   writeTokenStore,
   type StoredMcpAuth,
@@ -378,12 +381,14 @@ describe("refreshStored", () => {
 /** An MCP server that wants a login, with everything a full sign-in needs. */
 async function oauthServer({ scopes }: { scopes?: string[] } = { scopes: ["mcp"] }) {
   let base = "";
+  const challenge: Handler = (_q, _b, res) => {
+    res
+      .writeHead(401, { "www-authenticate": `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource/mcp"` })
+      .end();
+  };
   const s = await fakeServer({
-    "/mcp": (_q, _b, res) => {
-      res
-        .writeHead(401, { "www-authenticate": `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource/mcp"` })
-        .end();
-    },
+    "/mcp": challenge,
+    "/mcp/workspace": challenge,
     "/.well-known/oauth-protected-resource/mcp": (_q, _b, res) =>
       json(200, { resource: `${base}/mcp`, authorization_servers: [base], scopes_supported: scopes })(_q, _b, res),
     "/.well-known/oauth-authorization-server": (_q, _b, res) =>
@@ -729,5 +734,109 @@ describe("authorizeMcpServers", () => {
       if (xdg === undefined) delete process.env.XDG_CONFIG_HOME;
       else process.env.XDG_CONFIG_HOME = xdg;
     }
+  });
+});
+
+describe("logins at AgentRQ's shared workspace URL", () => {
+  const W = "https://mcp.agentrq.com/mcp/workspace";
+  const a: McpServerConfig = { name: "agentrq-a", type: "http", url: W, source: "/a/.mcp.json" };
+  const b: McpServerConfig = { name: "agentrq-a", type: "http", url: W, source: "/b/.mcp.json" };
+  const login = (accessToken: string, over: Partial<StoredMcpAuth> = {}): StoredMcpAuth => ({
+    clientId: "cid",
+    tokenEndpoint: "https://as/token",
+    accessToken,
+    ...over,
+  });
+
+  it("knows the shared URL by its path, on any host, and nothing else", () => {
+    expect(isSharedWorkspaceUrl(W)).toBe(true);
+    expect(isSharedWorkspaceUrl("http://localhost:3911/mcp/workspace/?token=t")).toBe(true);
+    expect(isSharedWorkspaceUrl("https://mcp.d/mcp/0kAbc")).toBe(false);
+    expect(isSharedWorkspaceUrl("https://mcp.d/mcp/workspaces")).toBe(false);
+    expect(isSharedWorkspaceUrl("https://linear.app/mcp")).toBe(false);
+    expect(isSharedWorkspaceUrl("not a url")).toBe(false);
+  });
+
+  it("keys a login there by URL, file and entry, and every other server by URL alone", () => {
+    expect(loginKey(a)).toBe(JSON.stringify([W, "/a/.mcp.json", "agentrq-a"]));
+    expect(loginKey(b)).not.toBe(loginKey(a));
+    expect(loginKey({ ...a, name: "agentrq-b" })).not.toBe(loginKey(a));
+    expect(loginKey({ name: "x", type: "http", url: W })).toBe(JSON.stringify([W, "", "x"]));
+    expect(loginKey({ name: "linear", type: "http", url: "https://linear.app/mcp", source: "/a/.mcp.json" })).toBe("https://linear.app/mcp");
+  });
+
+  it("finds a login under its key first, then under the URL an older gateway used", () => {
+    const own = login("own");
+    const old = login("old");
+    expect(storedLogin({ [loginKey(a)]: own, [W]: old }, loginKey(a), W)).toEqual({ key: loginKey(a), entry: own });
+    expect(storedLogin({ [W]: old }, loginKey(a), W)).toEqual({ key: W, entry: old });
+    expect(storedLogin({}, loginKey(a), W)).toBeUndefined();
+  });
+
+  it("signs two workspaces in side by side, neither replacing the other", async () => {
+    const s = await oauthServer();
+    const tokens = ["token-a", "token-b"];
+    s.calls.length = 0;
+    const print = (lines: string[]) => (line: string) => {
+      lines.push(line);
+      if (/authorize/.test(line)) void fetch(browserFrom(lines).back);
+    };
+    try {
+      const url = `${s.base}/mcp/workspace`;
+      const wa = { ...a, url };
+      const wb = { ...b, url };
+      // The fake token endpoint always answers "at": each login is renamed as it lands.
+      await mcpLogin(wa, { storePath: store, print: print([]), now: () => 0 });
+      const first = readTokenStore(store);
+      writeTokenStore(store, { [loginKey(wa)]: { ...first[loginKey(wa)], accessToken: tokens[0] } });
+      await mcpLogin(wb, { storePath: store, print: print([]), now: () => 0 });
+      const both = readTokenStore(store);
+      expect(Object.keys(both).sort()).toEqual([loginKey(wa), loginKey(wb)].sort());
+      expect(both[loginKey(wa)].accessToken).toBe(tokens[0]);
+      expect(both[loginKey(wb)].accessToken).toBe("at");
+      expect(both[url]).toBeUndefined();
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("hands each workspace its own token, refreshes and signs out only that one", async () => {
+    writeTokenStore(store, {
+      [loginKey(a)]: login("ta", { refreshToken: "ra", expiresAt: 1 }),
+      [loginKey(b)]: login("tb"),
+    });
+    const configs = [{ ...a }, { ...b }];
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ access_token: "ta2" }), { status: 200 }));
+    const stop = await authorizeMcpServers(configs, { storePath: store, fetch: fetchImpl as any, now: () => 0 });
+    stop();
+    expect(configs[0].headers).toEqual({ Authorization: "Bearer ta2" });
+    expect(configs[1].headers).toEqual({ Authorization: "Bearer tb" });
+    expect(readTokenStore(store)[loginKey(b)].accessToken).toBe("tb");
+
+    const print = vi.fn();
+    mcpLogout(a, { storePath: store, print });
+    expect(Object.keys(readTokenStore(store))).toEqual([loginKey(b)]);
+    expect(print).toHaveBeenLastCalledWith(expect.stringMatching(/Signed out of "agentrq-a"/));
+  });
+
+  it("still reads a login saved under the URL alone, and moves it on its next save", async () => {
+    writeTokenStore(store, {
+      [W]: login("old", { refreshToken: "r", expiresAt: 1 }),
+      "https://linear.app/mcp": login("lin"),
+    });
+    const configs = [{ ...a }];
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ access_token: "new" }), { status: 200 }));
+    const stop = await authorizeMcpServers(configs, { storePath: store, fetch: fetchImpl as any, now: () => 0 });
+    stop();
+    expect(configs[0].headers).toEqual({ Authorization: "Bearer new" });
+    const saved = readTokenStore(store);
+    expect(Object.keys(saved).sort()).toEqual([loginKey(a), "https://linear.app/mcp"].sort());
+    expect(saved[loginKey(a)]).toMatchObject({ accessToken: "new", refreshToken: "r" });
+  });
+
+  it("signs an entry out of a login saved under the URL alone", () => {
+    writeTokenStore(store, { [W]: login("old"), [loginKey(b)]: login("tb") });
+    mcpLogout(a, { storePath: store, print: vi.fn() });
+    expect(Object.keys(readTokenStore(store))).toEqual([loginKey(b)]);
   });
 });

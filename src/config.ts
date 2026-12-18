@@ -27,6 +27,8 @@ export interface McpServerConfig {
   args?: string[];
   env?: Record<string, string>;
   headers?: Record<string, string>;
+  /** The file the entry was read from, as an absolute path. */
+  source?: string;
 }
 
 interface McpJson {
@@ -189,6 +191,7 @@ function toServers(parsed: McpJson, source: string): McpServerConfig[] {
       args: cfg?.args,
       env: cfg?.env,
       headers: cfg?.headers,
+      source,
     }),
   );
   servers.forEach((server) => assertUsable(server, source));

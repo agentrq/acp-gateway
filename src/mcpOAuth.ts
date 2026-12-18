@@ -29,7 +29,7 @@ import { askOnTerminalUntil, redirectToDeliver, type AbortableAsker } from "./au
 import { debug } from "./log.js";
 import { pkg } from "./version.js";
 
-/** What is kept for one MCP server, by its URL. */
+/** What is kept for one MCP server, by `loginKey`. */
 export interface StoredMcpAuth {
   clientId: string;
   clientSecret?: string;
@@ -105,10 +105,47 @@ export function writeTokenStore(file: string, store: TokenStore): void {
   renameSync(tmp, file);
 }
 
-function saveStored(file: string, url: string, entry: StoredMcpAuth | undefined): void {
+/**
+ * Whether the URL is AgentRQ's one MCP URL for every workspace, where the
+ * token, not the URL, says which workspace a login is for.
+ */
+export function isSharedWorkspaceUrl(url: string): boolean {
+  try {
+    return new URL(url).pathname.replace(/\/+$/, "") === "/mcp/workspace";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Where a server's login is kept: its URL, except at AgentRQ's shared
+ * workspace URL, where the URL alone would let one workspace's sign-in replace
+ * another's, and is joined by the .mcp.json file and entry it was made for.
+ */
+export function loginKey(server: McpServerConfig): string {
+  const url = server.url!;
+  return isSharedWorkspaceUrl(url) ? JSON.stringify([url, server.source ?? "", server.name]) : url;
+}
+
+/**
+ * The login saved under `key`, else, for a key that is not the URL, one saved
+ * by an older gateway under the URL alone, which it is moved from on its next save.
+ */
+export function storedLogin(store: TokenStore, key: string, url: string): { key: string; entry: StoredMcpAuth } | undefined {
+  if (store[key]) return { key, entry: store[key] };
+  if (store[url]) return { key: url, entry: store[url] };
+  return undefined;
+}
+
+function findStored(file: string, server: McpServerConfig) {
+  return storedLogin(readTokenStore(file), loginKey(server), server.url!);
+}
+
+/** Saves a server's login under its key, dropping any older copy under its URL alone. */
+function saveStored(file: string, server: McpServerConfig, entry: StoredMcpAuth): void {
   const store = readTokenStore(file);
-  if (entry) store[url] = entry;
-  else delete store[url];
+  delete store[server.url!];
+  store[loginKey(server)] = entry;
   writeTokenStore(file, store);
 }
 
@@ -516,7 +553,7 @@ export async function mcpLogin(server: McpServerConfig, deps: McpLoginDeps = {})
       },
       fetchImpl,
     );
-    saveStored(storePath, server.url, toStored(tokens, client, info.tokenEndpoint, info.resource, now()));
+    saveStored(storePath, server, toStored(tokens, client, info.tokenEndpoint, info.resource, now()));
     print(`[mcp] Signed in to "${server.name}". acp-gateway hands the agent its token from now on.`);
   } finally {
     clearTimeout(timer);
@@ -532,11 +569,14 @@ export function mcpLogout(
   deps: { storePath?: string; print?: (line: string) => void } = {},
 ): void {
   const { storePath = tokenStorePath(), print = defaultPrint } = deps;
-  if (!server.url || !readTokenStore(storePath)[server.url]) {
+  const found = server.url ? findStored(storePath, server) : undefined;
+  if (!found) {
     print(`[mcp] acp-gateway had no saved login for "${server.name}".`);
     return;
   }
-  saveStored(storePath, server.url, undefined);
+  const store = readTokenStore(storePath);
+  delete store[found.key];
+  writeTokenStore(storePath, store);
   print(`[mcp] Signed out of "${server.name}".`);
 }
 
@@ -592,7 +632,7 @@ export async function authorizeMcpServers(
     }
     try {
       const next = await refreshStored(stored, fetchImpl, now);
-      saveStored(storePath, cfg.url!, next);
+      saveStored(storePath, cfg, next);
       debug(`[mcp] Refreshed the login for MCP server "${cfg.name}".`);
       return next;
     } catch (err) {
@@ -618,7 +658,7 @@ export async function authorizeMcpServers(
   };
 
   const authorizeOne = async (cfg: McpServerConfig) => {
-    let stored: StoredMcpAuth | undefined = readTokenStore(storePath)[cfg.url!];
+    let stored: StoredMcpAuth | undefined = findStored(storePath, cfg)?.entry;
     if (!stored) {
       let probe: ProbeResult;
       try {

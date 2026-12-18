@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { bridgeAcpServers, defaultBridgeCommand, mapMcpServers } from "../mcpServers.js";
 import { setVerbose } from "../log.js";
+import { loginKey } from "../mcpOAuth.js";
 import type { McpServerConfig } from "../config.js";
 
 const HTTP = { mcpCapabilities: { http: true } } as any;
@@ -79,6 +80,20 @@ describe("mapMcpServers", () => {
     expect(names({ type: "http", name: "a", url: "http://a", headers: { Authorization: "Bearer mine" } })).not.toContain("ACP_GATEWAY_BRIDGE_TOKENS");
     expect(names({ type: "http", name: "b", url: "http://b" })).not.toContain("ACP_GATEWAY_BRIDGE_TOKENS");
     expect(names({ type: "http", name: "a", url: "http://a", headers: { Authorization: "Bearer saved" } })).toContain("ACP_GATEWAY_BRIDGE_TOKENS");
+  });
+
+  it("tells the bridges of two workspaces on the shared URL where each one's login is", () => {
+    const store = path.join(mkdtempSync(path.join(tmpdir(), "map-")), "mcp-oauth.json");
+    const url = "https://mcp.d/mcp/workspace";
+    const a: McpServerConfig = { type: "http", name: "w", url, source: "/a/.mcp.json" };
+    const b: McpServerConfig = { type: "http", name: "w", url, source: "/b/.mcp.json" };
+    writeFileSync(store, JSON.stringify({ [loginKey(a)]: { accessToken: "ta" }, [loginKey(b)]: { accessToken: "tb" } }));
+    const env = (cfg: McpServerConfig) =>
+      Object.fromEntries((mapMcpServers([cfg], {} as any, { ...on, tokenStore: store })[0] as any).env.map((e: any) => [e.name, e.value]));
+    expect(env({ ...a, headers: { Authorization: "Bearer ta" } })).toMatchObject({ ACP_GATEWAY_BRIDGE_TOKENS: store, ACP_GATEWAY_BRIDGE_TOKEN_KEY: loginKey(a) });
+    expect(env({ ...b, headers: { Authorization: "Bearer tb" } })).toMatchObject({ ACP_GATEWAY_BRIDGE_TOKEN_KEY: loginKey(b) });
+    // a's token is not b's login: the bridge never reads the file for it.
+    expect(env({ ...b, headers: { Authorization: "Bearer ta" } })).not.toHaveProperty("ACP_GATEWAY_BRIDGE_TOKENS");
   });
 
   it("bridges an sse server too, with no token file when there is none", () => {
