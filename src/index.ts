@@ -1061,6 +1061,20 @@ export function makeIsolatedDir(): { dir: string; remove: () => void } {
 }
 
 /**
+ * The command that lists models in the directory [makeIsolatedDir] made.
+ *
+ * Cursor refuses a session in a folder nobody trusted, and nobody can have
+ * trusted one made a moment ago. `--trust` covers only the folder it runs in,
+ * so never pass it for a session in a workspace: that trust is the person's.
+ */
+export function trustIsolatedDir(acpCmdArgs: string[]): string[] {
+  const [cmd, ...args] = acpCmdArgs;
+  // Either separator: the registry's Windows command has backslashes.
+  const program = cmd.split(/[\\/]/).pop()!;
+  return /^cursor-agent(\.(cmd|exe))?$/i.test(program) ? [cmd, "--trust", ...args] : acpCmdArgs;
+}
+
+/**
  * Runs a one-shot command against the agent and shuts it down again.
  *
  * These commands exist so a login — or a look at what the agent supports — can
@@ -1080,7 +1094,7 @@ export async function runAgentCommand(
   let agent: AgentConnection;
   try {
     agent = await openAgentConnection({
-      acpCmdArgs,
+      acpCmdArgs: isolated ? trustIsolatedDir(acpCmdArgs) : acpCmdArgs,
       env,
       label: command,
       cwd: isolated?.dir,

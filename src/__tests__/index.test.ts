@@ -32,6 +32,7 @@ import {
   runAgentCommand,
   loadWorkspace,
   makeIsolatedDir,
+  trustIsolatedDir,
   WORKSPACE_OPTIONAL_COMMANDS,
   CLOSE_SESSION_TIMEOUT_MS,
   supportsCloseSession,
@@ -1306,6 +1307,24 @@ describe("index", () => {
     });
   });
 
+  describe("trustIsolatedDir", () => {
+    it.each([
+      "cursor-agent",
+      "/home/me/.cache/cursor/dist-package/cursor-agent",
+      "C:\\agents\\dist-package\\cursor-agent.cmd",
+      "cursor-agent.exe",
+    ])("should have Cursor trust the directory, run as %s", (cmd) => {
+      expect(trustIsolatedDir([cmd, "acp"])).toEqual([cmd, "--trust", "acp"]);
+    });
+
+    it.each(["gemini", "npx", "/opt/cursor-agent/other", "my-cursor-agent"])(
+      "should leave %s as it is",
+      (cmd) => {
+        expect(trustIsolatedDir([cmd, "acp"])).toEqual([cmd, "acp"]);
+      },
+    );
+  });
+
   describe("runAgentCommand", () => {
     const agentrqConfig: any = { env: {} };
     let logSpy: any;
@@ -1362,6 +1381,21 @@ describe("index", () => {
         expect.objectContaining({ cwd: sessionCwd }),
       );
       expect(existsSync(sessionCwd)).toBe(false);
+    });
+
+    it("should trust only the --list-models directory in Cursor, never the workspace's", async () => {
+      const { spawn } = await import("node:child_process");
+      mockConnection({
+        newSession: vi.fn().mockResolvedValue({ sessionId: "m-sess", configOptions: [] }),
+      });
+      await runAgentCommand("list-models", ["cursor-agent", "acp"], agentrqConfig.env, undefined, true);
+      expect(vi.mocked(spawn).mock.calls.at(-1)![1]).toEqual(["--trust", "acp"]);
+      // What it reports is the command it was given.
+      expect(JSON.parse(logSpy.mock.calls.at(-1)![0]).agent).toBe("cursor-agent acp");
+
+      mockConnection({});
+      await runAgentCommand("agent-info", ["cursor-agent", "acp"], agentrqConfig.env);
+      expect(vi.mocked(spawn).mock.calls.at(-1)![1]).toEqual(["acp"]);
     });
 
     it("should remove the --list-models directory when the agent fails to start", async () => {
