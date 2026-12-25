@@ -496,7 +496,7 @@ describe("a turn that is not taken over", () => {
     expect(server().acp()).toEqual([]);
     expect(printed()).toMatch(/did not take the running turn over/);
     await moves("C");
-    expect(server().offers()).toEqual([{ agentrqBridge: "turn" }]);
+    expect(server().offers()).toEqual([{ agentrqBridge: "turn", connectionId: "B" }]);
   });
 
   it("is cancelled in the agent's own session, whatever AgentRQ called it", async () => {
@@ -511,6 +511,18 @@ describe("a turn that is not taken over", () => {
     // S2 means nothing any more: what the agent says of S1 goes out as S1.
     await agent(says("late"));
     expect(server().acp()).toEqual([says("late")]);
+  });
+
+  it("loses the name an older server gave its session with that server", async () => {
+    await prompted(OLD);
+    await agent({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } });
+    await moves("B", OLD);
+    server().says(prompt(9, undefined, "S2"));
+    await agent(says("on B"));
+    expect(server().acp()).toEqual([says("on B", "S2")]);
+    await moves("C", OLD);
+    await agent(says("on C"));
+    expect(server().acp()).toEqual([says("on C")]);
   });
 
   it("is cancelled at once when the next server is an older one", async () => {
@@ -529,7 +541,7 @@ describe("a turn that is not taken over", () => {
     toAgent = [];
     await moves("B");
     expect(toAgent).toEqual(cancelled);
-    expect(server().offers()).toEqual([{ agentrqBridge: "turn" }]);
+    expect(server().offers()).toEqual([{ agentrqBridge: "turn", connectionId: "A" }]);
   });
 
   it("is cancelled when it said more than is kept", async () => {
@@ -539,7 +551,7 @@ describe("a turn that is not taken over", () => {
     toAgent = [];
     await moves("B");
     expect(toAgent).toEqual(cancelled.slice(1));
-    expect(server().offers()).toEqual([{ agentrqBridge: "turn" }]);
+    expect(server().offers()).toEqual([{ agentrqBridge: "turn", connectionId: "A" }]);
   });
 
   it("starts again when it outgrows what is kept while on offer", async () => {
@@ -557,8 +569,96 @@ describe("a turn that is not taken over", () => {
     server().welcomes("C");
     await flush();
     expect(toAgent).toEqual(cancelled);
-    expect(server().sent).toEqual([{ agentrqBridge: "turn" }]);
+    expect(server().sent).toEqual([{ agentrqBridge: "turn", connectionId: "B" }]);
     expect(printed()).toMatch(/said more than is kept to hand over/);
+  });
+
+  /** B's answer to the offer is lost with its socket, and the connection is resumed. */
+  async function resumesUnanswered() {
+    await moves("B");
+    server().onclose?.({ code: 1006, reason: "" });
+    vi.advanceTimersByTime(1000);
+    server().welcomes("B", NEW, { resumed: true });
+    toAgent = [];
+  }
+
+  it("gives way to the next prompt when the answer to its offer was lost", async () => {
+    await prompted();
+    await agent(asks(7));
+    await resumesUnanswered();
+    server().says(prompt(9, "200.0"));
+    server().answers(true); // to the old offer, repeated
+    await flush();
+    expect(toAgent.slice(0, 2)).toEqual(cancelled);
+    expect(toAgent[2]).toMatchObject({ id: "1:9", method: "session/prompt" });
+    await agent(
+      { jsonrpc: "2.0", id: 3, result: { stopReason: "cancelled" } },
+      says("new"),
+      { jsonrpc: "2.0", id: "1:9", result: { stopReason: "end_turn" } },
+    );
+    expect(server().acp()).toEqual([says("new"), { jsonrpc: "2.0", id: 9, result: { stopReason: "end_turn" } }]);
+  });
+
+  it("is not cancelled for the next prompt once it is over", async () => {
+    await prompted();
+    await agent({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } });
+    await resumesUnanswered();
+    server().says(prompt(9, undefined));
+    server().answers(false);
+    await flush();
+    expect(toAgent.map((m) => m.method)).toEqual(["session/prompt"]);
+  });
+
+  it("gives way to a session AgentRQ opens after a refusal that was lost", async () => {
+    await prompted();
+    await resumesUnanswered();
+    server().says({ jsonrpc: "2.0", id: 9, method: "session/resume", params: { sessionId: "S1", mcpServers: [] } });
+    server().answers(false);
+    await flush();
+    expect(toAgent.map((m) => m.method)).toEqual(["session/cancel", "session/resume"]);
+  });
+
+  it("closes only its own requests when it is refused", async () => {
+    await prompted();
+    await agent(asks(7));
+    await moves("B");
+    const login = { jsonrpc: "2.0", id: 8, method: "elicitation/create", params: { requestId: 99, mode: "url", message: "Log in" } };
+    await agent(login);
+    expect(server().acp()).toEqual([login]);
+    toAgent = [];
+    server().answers(false);
+    await flush();
+    expect(toAgent).toEqual(cancelled);
+    server().says({ jsonrpc: "2.0", id: 8, result: { action: "accept" } });
+    await flush();
+    expect(toAgent.at(-1)).toEqual({ jsonrpc: "2.0", id: 8, result: { action: "accept" } });
+  });
+
+  it("is not kept without end while AgentRQ is away in the middle of a replay", async () => {
+    await prompted();
+    await agent(...Array.from({ length: 600 }, (_, i) => says(`${i} `)));
+    await moves("B");
+    server().answers(true);
+    server().onclose?.({ code: 1006, reason: "" });
+    const long = says("x".repeat(9 * 1024 * 1024));
+    await agent(long, long, long, long, says("more"));
+    expect(printed()).toMatch(/Too much waits behind the turn/);
+    vi.advanceTimersByTime(1000);
+    expect(server().init.headers["X-AgentRQ-Resume"]).toBeUndefined();
+  });
+
+  it("is told on a new connection when AgentRQ does not keep up with a replay", async () => {
+    await prompted();
+    await agent(...Array.from({ length: 600 }, (_, i) => says(`${i} `)));
+    await moves("B");
+    server().answers(true);
+    const long = says("x".repeat(9 * 1024 * 1024));
+    await agent(long, long, long, long);
+    expect(server().sent).toEqual([]);
+    expect(server().init.headers["X-AgentRQ-Resume"]).toBeUndefined();
+    server().welcomes("C");
+    // The journal has not all of it either, so the task is carried on instead.
+    expect(server().offers()).toEqual([{ agentrqBridge: "turn", connectionId: "B" }]);
   });
 
   it("is gone with an agent that exits", async () => {
@@ -566,7 +666,7 @@ describe("a turn that is not taken over", () => {
     server().says({ agentrqBridge: "restart", reason: "asked" });
     await flush();
     server().welcomes("B");
-    expect(server().offers()).toEqual([{ agentrqBridge: "turn" }]);
+    expect(server().offers()).toEqual([{ agentrqBridge: "turn", connectionId: "A" }]);
   });
 
   it("is not a turn at all once AgentRQ closed its session", async () => {

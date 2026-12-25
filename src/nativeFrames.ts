@@ -19,6 +19,8 @@ export const CAUGHT_UP = '{"jsonrpc":"2.0","method":"agentrq/caughtUp"}';
 /** AgentRQ knows the prompt of a turn it took over by this id. */
 export const TAKEN_PROMPT_ID = 0;
 export const JOURNAL_MAX_BYTES = 16 * 1024 * 1024;
+/** What may wait behind a replay: a turn's journal, and as much again said since. */
+export const REPLAY_BACKLOG_MAX_BYTES = 2 * JOURNAL_MAX_BYTES;
 export const CONTROL_PREFIX = '{"agentrqBridge":';
 export const REPLAY_MAX_FRAMES = 1024;
 export const REPLAY_MAX_BYTES = 8 * 1024 * 1024;
@@ -147,12 +149,15 @@ export class ReplayRing {
     if (this.broken) return;
     this.frames.push(f);
     this.bytes += Buffer.byteLength(f);
-    if (this.frames.length - this.head > REPLAY_MAX_FRAMES || this.bytes > REPLAY_MAX_BYTES) {
-      this.broken = true;
-      this.frames = [];
-      this.head = 0;
-      this.bytes = 0;
-    }
+    if (this.frames.length - this.head > REPLAY_MAX_FRAMES || this.bytes > REPLAY_MAX_BYTES) this.lose();
+  }
+
+  /** Gives the frames up: the connection cannot be resumed any more. */
+  lose(): void {
+    this.broken = true;
+    this.frames = [];
+    this.head = 0;
+    this.bytes = 0;
   }
 
   /** Whether half the ring is still free with this frame in it, for a sender that can wait. */

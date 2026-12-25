@@ -26,6 +26,7 @@ import {
   TAKEN_PROMPT_ID,
   TAKEOVER_SUBPROTOCOL,
   TurnJournal,
+  REPLAY_BACKLOG_MAX_BYTES,
   abandonedAnswer,
   backoffMs,
   decodeControl,
@@ -274,16 +275,18 @@ export async function runNative(o: NativeOptions): Promise<void> {
   /**
    * Set while AgentRQ has the running turn on offer and has not said whether it
    * takes it. The turn's lines are only journalled meanwhile; `held` has the
-   * mode and config changes, which the offer itself was too early for, `after`
+   * its mode and config changes, which the offer itself was too early for, `after`
    * what the agent said once its turn was over, and `from` the connection the
    * turn was on.
    */
-  let offering: { held: string[]; after: TurnJournal; from?: string } | undefined;
+  let offering: { turn: Turn; held: string[]; after: TurnJournal; from?: string } | undefined;
   /**
    * What is left of a replay, and all that came since: sent as AgentRQ
    * acknowledges what went before, so that `ring` can still resume the connection.
    */
   let replaying: string[] | undefined;
+  /** The bytes in `replaying`. */
+  let backlog = 0;
   /** What each open session of the agent's looks like, by the agent's id for it. */
   const sessions = new Map<string, SessionInfo>();
   /** By session, the last word on what only the last word matters of. */
@@ -574,7 +577,21 @@ export async function runNative(o: NativeOptions): Promise<void> {
   const adaptTheirs = (theirs: unknown[]) => bridgeAcpServers(theirs, agentCapabilities());
 
   const toServer = (line: string) => {
-    if (replaying) return void replaying.push(line);
+    if (replaying) {
+      replaying.push(line);
+      backlog += Buffer.byteLength(line);
+      if (backlog <= REPLAY_BACKLOG_MAX_BYTES) return;
+      // AgentRQ does not keep up, or is away. A new connection is told the turn
+      // anew, from the journal, if that still has all of it.
+      console.error("[acp-gateway] Too much waits behind the turn AgentRQ is being told; starting a new connection.");
+      replaying = undefined;
+      ring.lose();
+      if (ready) {
+        connectionId = undefined;
+        reconnectNow();
+      }
+      return;
+    }
     ring.push(line);
     if (ready) send(line);
   };
@@ -586,6 +603,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
     let sent = 0;
     while (sent < lines.length && ring.hasRoom(lines[sent])) toServer(lines[sent++]);
     if (sent < lines.length) replaying = lines.slice(sent);
+    backlog = (replaying ?? []).reduce((n, l) => n + Buffer.byteLength(l), 0);
   };
 
   const onAgentLine = (line: string) => {
@@ -614,7 +632,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
       const withdrawn = shape.params.requestId as string | number;
       agentRequests.delete(withdrawn);
       // AgentRQ has not been told of the request, and now will not be.
-      if (offering && (turn!.journal.asked(withdrawn) || offering.after.asked(withdrawn))) return;
+      if (offering && (offering.turn.journal.asked(withdrawn) || offering.after.asked(withdrawn))) return;
     } else if (shape?.method !== undefined && shape.id !== undefined) {
       agentRequests.set(shape.id, shape.method);
       if (shape.method === "session/request_permission") {
@@ -771,9 +789,14 @@ export async function runNative(o: NativeOptions): Promise<void> {
     return requestId === undefined ? shape.id === undefined : String(requestId) === t.promptId;
   };
 
-  /** Tells AgentRQ of the turn the agent is in the middle of; an empty frame says there is none. */
+  /**
+   * Tells AgentRQ of the turn the agent is in the middle of; a frame with no
+   * turn says there is none. Either names the connection before, which AgentRQ
+   * may still hold and would wait for.
+   */
   const offerTurn = () => {
-    if (!turn || !offering) return sendControl({ agentrqBridge: "turn" });
+    if (!offering) return sendControl({ agentrqBridge: "turn", connectionId: lastConnectionId });
+    const { turn } = offering;
     sendControl({
       agentrqBridge: "turn",
       connectionId: offering.from,
@@ -820,7 +843,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
   const keepAgent = () => {
     console.error("[acp-gateway] AgentRQ started a new connection; keeping the agent and its sessions.");
     const after = offering?.after ?? new TurnJournal();
-    offering = takesOver() && turn?.journal.complete ? { held: [], after, from: lastConnectionId } : undefined;
+    offering = takesOver() && turn?.journal.complete ? { turn, held: [], after, from: lastConnectionId } : undefined;
     replaying = undefined;
     const announced = offering && promptTasks.has(turn!.promptId) ? promptTasks.get(turn!.promptId) : null;
     ring.reset();
@@ -854,12 +877,36 @@ export async function runNative(o: NativeOptions): Promise<void> {
       sessionsInUse.delete(sessionId);
       stdin?.write(JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } }) + "\n");
     }
-    for (const [agentSide, serverSide] of toServerSession) {
-      if (agentSide === kept?.sessionId) continue;
-      toServerSession.delete(agentSide);
-      toAgentSession.delete(serverSide);
-    }
+    for (const agentSide of toServerSession.keys()) if (agentSide !== kept?.sessionId) forgetSession(agentSide);
     if (!kept) turn = undefined;
+  };
+
+  /**
+   * Ends an offer AgentRQ did not take: the turn is cancelled, and only its own
+   * requests closed, since AgentRQ may have been sent others meanwhile.
+   */
+  const dropOffer = (cancel = true) => {
+    const { turn: t, after } = offering!;
+    offering = undefined;
+    const stdin = agent.child.stdin;
+    for (const [id, method] of agentRequests) {
+      if (!t.journal.asked(id) && !after.asked(id)) continue;
+      agentRequests.delete(id);
+      stdin?.write(abandonedAnswer(id, method) + "\n");
+    }
+    if (cancel) {
+      stdin?.write(JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: t.sessionId } }) + "\n");
+    }
+    turn = undefined;
+  };
+
+  /** Forgets the name AgentRQ's earlier connection had for a session. */
+  const forgetSession = (agentSide: string) => {
+    sessionsInUse.delete(agentSide);
+    const serverSide = toServerSession.get(agentSide);
+    if (serverSide === undefined) return;
+    toServerSession.delete(agentSide);
+    toAgentSession.delete(serverSide);
   };
 
   const takesOver = () => socket?.protocol === TAKEOVER_SUBPROTOCOL;
@@ -948,6 +995,14 @@ export async function runNative(o: NativeOptions): Promise<void> {
       if (epoch > 0) frame = withRequestId(frame, taken ? turn!.agentPromptId : agentReqId);
     }
     if (shape?.method !== undefined && shape.id !== undefined) {
+      const opens = SESSION_OPEN_METHODS.has(shape.method);
+      if (offering && (opens || shape.method === "session/prompt")) {
+        // AgentRQ has gone on without the turn, or it was stopped there: its
+        // answer to the offer was lost with a socket, and is of no more use.
+        const { turn: offered } = offering;
+        dropOffer(offered.answer === undefined);
+        if (opens) forgetSession(offered.sessionId);
+      }
       if (shape.method === "initialize") {
         // The agent was initialized once and is still running: a new
         // connection is given that answer rather than a second handshake.
@@ -1067,10 +1122,11 @@ export async function runNative(o: NativeOptions): Promise<void> {
         return replayOn();
       case "turn": {
         if (!offering) return; // answered already; this is the answer to a repeated offer
-        if (c.accepted) return handTurnOver(turn!, offering.held, offering.after);
+        if (c.accepted) return handTurnOver(offering.turn, offering.held, offering.after);
         console.error("[acp-gateway] AgentRQ did not take the running turn over; cancelling it.");
-        offering = undefined;
-        return letGo();
+        const { sessionId } = offering.turn;
+        dropOffer();
+        return forgetSession(sessionId);
       }
       case "restart":
         restartAgent(c.reason ?? "AgentRQ asked for it");
