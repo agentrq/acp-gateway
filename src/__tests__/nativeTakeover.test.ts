@@ -618,6 +618,31 @@ describe("a turn that is not taken over", () => {
     expect(toAgent.map((m) => m.method)).toEqual(["session/cancel", "session/resume"]);
   });
 
+  it("opens a session under AgentRQ's own name for it once an offer is let go", async () => {
+    await prompted(OLD);
+    await agent({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } });
+    await moves("B");
+    server().says(prompt(9, "200.0", "S2")); // S1 to the agent
+    await moves("C");
+    server().onclose?.({ code: 1006, reason: "" });
+    vi.advanceTimersByTime(1000);
+    server().welcomes("C", NEW, { resumed: true });
+    toAgent = [];
+    server().says({ jsonrpc: "2.0", id: 9, method: "session/resume", params: { sessionId: "S2", mcpServers: [] } });
+    await flush();
+    expect(toAgent.map((m) => [m.method, m.params.sessionId])).toEqual([["session/cancel", "S1"], ["session/resume", "S2"]]);
+  });
+
+  it("has its requests closed on a refusal, even past what is kept of it", async () => {
+    await prompted();
+    await moves("B");
+    await agent(asks(7), says("x".repeat(17 * 1024 * 1024)));
+    toAgent = [];
+    server().answers(false);
+    await flush();
+    expect(toAgent).toEqual(cancelled);
+  });
+
   it("closes only its own requests when it is refused", async () => {
     await prompted();
     await agent(asks(7));

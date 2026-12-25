@@ -203,6 +203,8 @@ export class ReplayRing {
  */
 export class TurnJournal {
   private entries: { line: string; request?: string | number }[] = [];
+  /** Kept past the limit, so a turn too long to hand over still has its requests closed. */
+  private readonly requests = new Set<string | number>();
   private bytes = 0;
   private broken = false;
 
@@ -214,6 +216,7 @@ export class TurnJournal {
 
   /** `request` is the id of a line that is a request of the agent's. */
   push(line: string, request?: string | number): void {
+    if (request !== undefined) this.requests.add(request);
     if (this.broken) return;
     this.bytes += Buffer.byteLength(line);
     if (this.bytes > this.maxBytes) {
@@ -226,7 +229,7 @@ export class TurnJournal {
 
   /** Whether the turn is where the agent made this request. */
   asked(request: string | number): boolean {
-    return this.entries.some((e) => e.request === request);
+    return this.requests.has(request);
   }
 
   /** The turn so far, with only the requests that are still `open`. */

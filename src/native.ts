@@ -940,6 +940,17 @@ export async function runNative(o: NativeOptions): Promise<void> {
         }
       }
     }
+    if (offering && shape?.method !== undefined && shape.id !== undefined) {
+      const opens = SESSION_OPEN_METHODS.has(shape.method);
+      if (opens || shape.method === "session/prompt") {
+        // AgentRQ has gone on without the turn, or it was stopped there: its
+        // answer to the offer was lost with a socket, and is of no more use.
+        // Before the frame's session is looked up, as after a refusal.
+        const { turn: offered } = offering;
+        dropOffer(offered.answer === undefined);
+        if (opens) forgetSession(offered.sessionId);
+      }
+    }
     let closingSession: string | undefined;
     let promptTaskId: string | undefined;
     const isPrompt = shape?.method === "session/prompt";
@@ -995,14 +1006,6 @@ export async function runNative(o: NativeOptions): Promise<void> {
       if (epoch > 0) frame = withRequestId(frame, taken ? turn!.agentPromptId : agentReqId);
     }
     if (shape?.method !== undefined && shape.id !== undefined) {
-      const opens = SESSION_OPEN_METHODS.has(shape.method);
-      if (offering && (opens || shape.method === "session/prompt")) {
-        // AgentRQ has gone on without the turn, or it was stopped there: its
-        // answer to the offer was lost with a socket, and is of no more use.
-        const { turn: offered } = offering;
-        dropOffer(offered.answer === undefined);
-        if (opens) forgetSession(offered.sessionId);
-      }
       if (shape.method === "initialize") {
         // The agent was initialized once and is still running: a new
         // connection is given that answer rather than a second handshake.
