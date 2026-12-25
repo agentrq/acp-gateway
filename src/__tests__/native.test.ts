@@ -9,6 +9,7 @@ class FakeSocket {
   static instances: FakeSocket[] = [];
   readyState = 0;
   bufferedAmount = 0;
+  protocol = "";
   sent: string[] = [];
   closedWith?: number;
   onopen: ((ev: any) => void) | null = null;
@@ -156,7 +157,7 @@ describe("runNative", () => {
   it("connects with the subprotocol and headers, and no resume the first time", async () => {
     const t = await start({ agentId: "codex-acp", modelId: "m", effort: "high", modeId: "plan" });
     expect(t.ws().url).toBe("wss://h/api/acp/v1");
-    expect(t.ws().init.protocols).toEqual(["agentrq.bridge.1"]);
+    expect(t.ws().init.protocols).toEqual(["agentrq.bridge.2", "agentrq.bridge.1"]);
     expect(t.ws().init.headers).toMatchObject({
       Authorization: "Bearer t",
       "X-AgentRQ-Cwd": "/work",

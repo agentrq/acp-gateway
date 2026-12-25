@@ -8,6 +8,19 @@
  */
 
 export const BRIDGE_SUBPROTOCOL = "agentrq.bridge.1";
+/** The same frames, with a server that can take a running turn over from another connection. */
+export const TAKEOVER_SUBPROTOCOL = "agentrq.bridge.2";
+/** A server picks the first one offered that it knows, so the newest leads. */
+export const BRIDGE_SUBPROTOCOLS = [TAKEOVER_SUBPROTOCOL, BRIDGE_SUBPROTOCOL];
+/** Names the turn a prompt starts, in the prompt's `_meta`. The agent never sees it. */
+export const TURN_META = "agentrq.com/turn";
+/** Tells AgentRQ that what follows is live, no longer the replay of a turn it took over. */
+export const CAUGHT_UP = '{"jsonrpc":"2.0","method":"agentrq/caughtUp"}';
+/** AgentRQ knows the prompt of a turn it took over by this id. */
+export const TAKEN_PROMPT_ID = 0;
+export const JOURNAL_MAX_BYTES = 16 * 1024 * 1024;
+/** What may wait behind a replay: a turn's journal, and as much again said since. */
+export const REPLAY_BACKLOG_MAX_BYTES = 2 * JOURNAL_MAX_BYTES;
 export const CONTROL_PREFIX = '{"agentrqBridge":';
 export const REPLAY_MAX_FRAMES = 1024;
 export const REPLAY_MAX_BYTES = 8 * 1024 * 1024;
@@ -29,6 +42,19 @@ export interface Control {
   reason?: string;
   error?: string;
   message?: string;
+  /** `turn`: the running turn on offer, with none of these when there is none. */
+  taskId?: string;
+  sessionId?: string;
+  turn?: string;
+  session?: SessionInfo;
+  /** `turn`, from AgentRQ: whether it took the turn over. */
+  accepted?: boolean;
+}
+
+/** What the agent said of a session when it opened it, kept up to date. */
+export interface SessionInfo {
+  modes?: unknown;
+  configOptions?: unknown;
 }
 
 /** A control frame is recognised by its first bytes alone; ACP frames are never parsed. */
@@ -123,12 +149,21 @@ export class ReplayRing {
     if (this.broken) return;
     this.frames.push(f);
     this.bytes += Buffer.byteLength(f);
-    if (this.frames.length - this.head > REPLAY_MAX_FRAMES || this.bytes > REPLAY_MAX_BYTES) {
-      this.broken = true;
-      this.frames = [];
-      this.head = 0;
-      this.bytes = 0;
-    }
+    if (this.frames.length - this.head > REPLAY_MAX_FRAMES || this.bytes > REPLAY_MAX_BYTES) this.lose();
+  }
+
+  /** Gives the frames up: the connection cannot be resumed any more. */
+  lose(): void {
+    this.broken = true;
+    this.frames = [];
+    this.head = 0;
+    this.bytes = 0;
+  }
+
+  /** Whether half the ring is still free with this frame in it, for a sender that can wait. */
+  hasRoom(f: string): boolean {
+    const waiting = this.frames.length - this.head;
+    return waiting === 0 || (waiting < REPLAY_MAX_FRAMES / 2 && this.bytes + Buffer.byteLength(f) <= REPLAY_MAX_BYTES / 2);
   }
 
   ack(received: number): void {
@@ -158,6 +193,48 @@ export class ReplayRing {
     this.bytes = 0;
     this.total = 0;
     this.broken = false;
+  }
+}
+
+/**
+ * What the agent has said in the turn it is running, oldest first, so that a
+ * new AgentRQ connection can be told all of it. Past the size cap it is
+ * dropped whole: a turn with a gap is not one to hand over.
+ */
+export class TurnJournal {
+  private entries: { line: string; request?: string | number }[] = [];
+  /** Kept past the limit, so a turn too long to hand over still has its requests closed. */
+  private readonly requests = new Set<string | number>();
+  private bytes = 0;
+  private broken = false;
+
+  constructor(private readonly maxBytes = JOURNAL_MAX_BYTES) {}
+
+  get complete(): boolean {
+    return !this.broken;
+  }
+
+  /** `request` is the id of a line that is a request of the agent's. */
+  push(line: string, request?: string | number): void {
+    if (request !== undefined) this.requests.add(request);
+    if (this.broken) return;
+    this.bytes += Buffer.byteLength(line);
+    if (this.bytes > this.maxBytes) {
+      this.broken = true;
+      this.entries = [];
+      return;
+    }
+    this.entries.push({ line, request });
+  }
+
+  /** Whether the turn is where the agent made this request. */
+  asked(request: string | number): boolean {
+    return this.requests.has(request);
+  }
+
+  /** The turn so far, with only the requests that are still `open`. */
+  lines(open: (request: string | number) => boolean): string[] {
+    return this.entries.filter((e) => e.request === undefined || open(e.request)).map((e) => e.line);
   }
 }
 
@@ -377,6 +454,19 @@ export function promptTextOf(prompt: unknown): string {
   const combined = parts.join("\n").trim();
   const stripped = combined.replace(TASK_HEADER_PREFIX, "").trim();
   return stripped || combined;
+}
+
+/** The turn AgentRQ says a prompt starts, and the prompt without that note. */
+export function takeTurnMeta(frame: string): { frame: string; taskId?: string; turn?: string } {
+  if (!frame.includes(TURN_META)) return { frame };
+  const m = JSON.parse(frame);
+  const meta = m.params?._meta;
+  const note = meta?.[TURN_META];
+  if (note === undefined) return { frame };
+  delete meta[TURN_META];
+  if (Object.keys(meta).length === 0) delete m.params._meta;
+  const named = typeof note?.taskId === "string" && typeof note?.turn === "string";
+  return { frame: JSON.stringify(m), ...(named ? { taskId: note.taskId, turn: note.turn } : {}) };
 }
 
 /** The frame with its `params.sessionId` replaced. */

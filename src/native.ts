@@ -5,8 +5,9 @@
  * Each line the agent writes becomes one WebSocket text frame and each frame
  * becomes one line on the agent's stdin. Besides the bridge's own control
  * frames, recognised by their prefix, it reads only the JSON-RPC envelope: to
- * give sessions this process's working directory, and to keep the agent — and
- * each task's session in it — across a new AgentRQ connection.
+ * give sessions this process's working directory, and to keep the agent — with
+ * each task's session, and the turn it is running — across a new AgentRQ
+ * connection.
  */
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -15,12 +16,17 @@ import type { McpServerConfig } from "./config.js";
 import { bridgeAcpServers, mapMcpServers } from "./mcpServers.js";
 import { tokenStorePath } from "./mcpOAuth.js";
 import {
-  BRIDGE_SUBPROTOCOL,
+  BRIDGE_SUBPROTOCOLS,
+  CAUGHT_UP,
   LineSplitter,
   MAX_LINE_BYTES,
   ReplayRing,
   SESSION_OPEN_METHODS,
   STDERR_TAIL_LINES,
+  TAKEN_PROMPT_ID,
+  TAKEOVER_SUBPROTOCOL,
+  TurnJournal,
+  REPLAY_BACKLOG_MAX_BYTES,
   abandonedAnswer,
   backoffMs,
   decodeControl,
@@ -32,11 +38,14 @@ import {
   prepareSessionRequest,
   rpcShape,
   stderrTail,
+  takeTurnMeta,
   taskIdOf,
   withRequestId,
   withSessionId,
   upgradeHeaders,
   type Control,
+  type RpcShape,
+  type SessionInfo,
 } from "./nativeFrames.js";
 import {
   findLoopbackRedirect,
@@ -71,9 +80,22 @@ const LOW_WATER = 1024 * 1024;
 const DRAIN_POLL_MS = 50;
 const WS_OPEN = 1;
 const MAX_TOOL_CALL_TITLES = 1024;
+/** Session updates of which a new connection needs only the last. */
+const LATEST_UPDATES: ReadonlySet<string> = new Set(["available_commands_update", "usage_update"]);
+/** Session updates an offer describes the outcome of, so a journal has no use for them. */
+const SESSION_UPDATES: ReadonlySet<string> = new Set(["current_mode_update", "config_option_update"]);
+const SESSION_SET_METHODS: ReadonlySet<string> = new Set(["session/set_mode", "session/set_config_option"]);
+
+/** Which `session/update` a frame is, "" for any other frame. */
+const updateKind = (shape: RpcShape): string =>
+  shape.method === "session/update"
+    ? String((shape.params?.update as { sessionUpdate?: unknown } | undefined)?.sessionUpdate ?? "")
+    : "";
 
 /** The part of a WebSocket the bridge uses; the built-in one in production, a fake in tests. */
 export interface BridgeSocket {
+  /** The subprotocol the server picked, once open. */
+  readonly protocol?: string;
   readonly readyState: number;
   readonly bufferedAmount: number;
   send(data: string): void;
@@ -119,6 +141,22 @@ export interface NativeOptions {
   /** `process.versions.node`, for the Node 22 check. */
   nodeVersion?: string;
   exit?: (code: number) => void;
+}
+
+/**
+ * The turn AgentRQ named in its last prompt. It outlives its answer, until the
+ * next prompt: the connection may be lost before AgentRQ has filed that.
+ */
+interface Turn {
+  id: string;
+  taskId: string;
+  /** The agent's own id for the session, and for the prompt. */
+  sessionId: string;
+  agentPromptId: string | number;
+  promptId: string;
+  journal: TurnJournal;
+  /** The agent's answer to the prompt, as it sent it. */
+  answer?: string;
 }
 
 interface Agent {
@@ -169,6 +207,8 @@ export async function runNative(o: NativeOptions): Promise<void> {
   let received = 0;
   let unacked = 0;
   let connectionId: string | undefined;
+  /** The last connection there was, which `connectionId` forgets once it cannot be resumed. */
+  let lastConnectionId: string | undefined;
   let socket: BridgeSocket | undefined;
   /** True between the welcome and the close: until then agent lines only go into the ring. */
   let ready = false;
@@ -231,6 +271,28 @@ export async function runNative(o: NativeOptions): Promise<void> {
   const toAgentSession = new Map<string, string>();
   /** The same, the other way round. */
   const toServerSession = new Map<string, string>();
+  let turn: Turn | undefined;
+  /**
+   * Set while AgentRQ has the running turn on offer and has not said whether it
+   * takes it. The turn's lines are only journalled meanwhile; `held` has the
+   * its mode and config changes, which the offer itself was too early for, `after`
+   * what the agent said once its turn was over, and `from` the connection the
+   * turn was on.
+   */
+  let offering: { turn: Turn; held: string[]; after: TurnJournal; from?: string } | undefined;
+  /**
+   * What is left of a replay, and all that came since: sent as AgentRQ
+   * acknowledges what went before, so that `ring` can still resume the connection.
+   */
+  let replaying: string[] | undefined;
+  /** The bytes in `replaying`. */
+  let backlog = 0;
+  /** What each open session of the agent's looks like, by the agent's id for it. */
+  const sessions = new Map<string, SessionInfo>();
+  /** By session, the last word on what only the last word matters of. */
+  const latest = new Map<string, Map<string, string>>();
+  /** Agent-side request id → the request, where its answer changes `sessions`. */
+  const sessionRequests = new Map<string, { method: string; params: Record<string, unknown> }>();
   const exits: number[] = [];
   const timers = new Set<ReturnType<typeof setTimeout>>();
   let drainPoll: ReturnType<typeof setInterval> | undefined;
@@ -381,6 +443,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
     });
     const a: Agent = { child, instance: randomUUID(), replaced: false, ended: false, stderr: [] };
     ring.reset();
+    replaying = undefined;
     received = 0;
     unacked = 0;
     agentFresh = true;
@@ -398,6 +461,11 @@ export async function runNative(o: NativeOptions): Promise<void> {
     taskSessions.clear();
     toAgentSession.clear();
     toServerSession.clear();
+    turn = undefined;
+    offering = undefined;
+    sessions.clear();
+    latest.clear();
+    sessionRequests.clear();
 
     const lines = new LineSplitter(MAX_LINE_BYTES, () => dropLine("a line over 16 MiB", true));
     child.stdout?.setEncoding("utf8");
@@ -509,19 +577,42 @@ export async function runNative(o: NativeOptions): Promise<void> {
   const adaptTheirs = (theirs: unknown[]) => bridgeAcpServers(theirs, agentCapabilities());
 
   const toServer = (line: string) => {
+    if (replaying) {
+      replaying.push(line);
+      backlog += Buffer.byteLength(line);
+      if (backlog <= REPLAY_BACKLOG_MAX_BYTES) return;
+      // AgentRQ does not keep up, or is away. A new connection is told the turn
+      // anew, from the journal, if that still has all of it.
+      console.error("[acp-gateway] Too much waits behind the turn AgentRQ is being told; starting a new connection.");
+      replaying = undefined;
+      ring.lose();
+      if (ready) {
+        connectionId = undefined;
+        reconnectNow();
+      }
+      return;
+    }
     ring.push(line);
     if (ready) send(line);
+  };
+
+  /** Sends on what a replay still has waiting, as far as there is room. */
+  const replayOn = () => {
+    const lines = replaying ?? [];
+    replaying = undefined;
+    let sent = 0;
+    while (sent < lines.length && ring.hasRoom(lines[sent])) toServer(lines[sent++]);
+    if (sent < lines.length) replaying = lines.slice(sent);
+    backlog = (replaying ?? []).reduce((n, l) => n + Buffer.byteLength(l), 0);
   };
 
   const onAgentLine = (line: string) => {
     if (isControl(line)) return dropLine("a line that looks like a bridge control frame");
     const shape = rpcShape(line);
-    const serverSide = toServerSession.get(shape?.params?.sessionId as string);
-    if (serverSide !== undefined) line = withSessionId(line, serverSide);
-    if (epoch > 0 && shape?.params?.requestId !== undefined) {
-      const original = requestIds.get(String(shape.params.requestId));
-      if (original !== undefined) line = withRequestId(line, original);
-    }
+    if (shape?.method?.startsWith("agentrq/")) return dropLine(`a line that claims to be the gateway's own (${shape.method})`);
+    const raw = line;
+    line = forServer(line, shape);
+    noteSession(raw, shape);
     if (shape?.method === "session/update") {
       const update = shape.params?.update as Record<string, unknown> | undefined;
       if (
@@ -538,7 +629,10 @@ export async function runNative(o: NativeOptions): Promise<void> {
       }
     }
     if (shape?.method === "$/cancel_request" && shape.params?.requestId !== undefined) {
-      agentRequests.delete(shape.params.requestId as string | number);
+      const withdrawn = shape.params.requestId as string | number;
+      agentRequests.delete(withdrawn);
+      // AgentRQ has not been told of the request, and now will not be.
+      if (offering && (offering.turn.journal.asked(withdrawn) || offering.after.asked(withdrawn))) return;
     } else if (shape?.method !== undefined && shape.id !== undefined) {
       agentRequests.set(shape.id, shape.method);
       if (shape.method === "session/request_permission") {
@@ -618,6 +712,10 @@ export async function runNative(o: NativeOptions): Promise<void> {
           return toServer(JSON.stringify({ ...JSON.parse(line), id }));
         }
       }
+      if (turn?.promptId === idKey) {
+        turn.answer = raw;
+        if (offering) return;
+      }
       if (epoch > 0) {
         const original = requestIds.get(idKey);
         // An answer to a request of a connection that is gone: nobody asked.
@@ -626,17 +724,128 @@ export async function runNative(o: NativeOptions): Promise<void> {
         line = JSON.stringify({ ...JSON.parse(line), id: original });
       }
     }
+    if (shape?.method && shape.method !== "$/cancel_request" && turn && inTurn(turn, shape)) {
+      const kind = updateKind(shape);
+      const over = turn.answer !== undefined;
+      if (SESSION_UPDATES.has(kind)) offering?.held.push(raw);
+      else if (!LATEST_UPDATES.has(kind)) (over ? offering?.after : turn.journal)?.push(raw, shape.id);
+      if (offering) return;
+    }
     toServer(line);
+  };
+
+  /** A line of the agent's as AgentRQ knows its session and the request it is about. */
+  const forServer = (line: string, shape = rpcShape(line)): string => {
+    const serverSide = toServerSession.get(shape?.params?.sessionId as string);
+    if (serverSide !== undefined) line = withSessionId(line, serverSide);
+    // What the agent cancels is a request of its own, never one of AgentRQ's.
+    if (epoch > 0 && shape?.params?.requestId !== undefined && shape.method !== "$/cancel_request") {
+      const original = requestIds.get(String(shape.params.requestId));
+      if (original !== undefined) line = withRequestId(line, original);
+    }
+    return line;
+  };
+
+  /** Keeps `sessions` and `latest` as the agent last described each session. */
+  const noteSession = (raw: string, shape: RpcShape | undefined) => {
+    if (!shape) return;
+    const kind = updateKind(shape);
+    const sessionId = shape.params?.sessionId as string;
+    const update = shape.params?.update as Record<string, unknown> | undefined;
+    const updated = sessions.get(sessionId);
+    if (LATEST_UPDATES.has(kind)) {
+      latest.set(sessionId, (latest.get(sessionId) ?? new Map<string, string>()).set(kind, raw));
+    } else if (updated && kind === "current_mode_update") {
+      updated.modes = { ...(updated.modes as object), currentModeId: update!.currentModeId };
+    } else if (updated && kind === "config_option_update") {
+      updated.configOptions = update!.configOptions;
+    }
+    if (!shape.isResponse) return;
+    const asked = sessionRequests.get(String(shape.id));
+    sessionRequests.delete(String(shape.id));
+    if (!asked || shape.error !== undefined) return;
+    const result = (shape.result ?? {}) as Record<string, unknown>;
+    if (SESSION_OPEN_METHODS.has(asked.method)) {
+      const { modes, configOptions } = result;
+      sessions.set(String(result.sessionId ?? asked.params.sessionId), { modes, configOptions });
+      return;
+    }
+    const session = sessions.get(asked.params.sessionId as string);
+    if (session && asked.method === "session/set_mode") {
+      session.modes = { ...(session.modes as object), currentModeId: asked.params.modeId };
+    } else if (session && result.configOptions !== undefined) {
+      session.configOptions = result.configOptions;
+    }
+  };
+
+  /**
+   * Whether a line of the agent's belongs to the turn, by its session or the
+   * prompt it names. A request that names neither is nobody's to find again, so
+   * it is not the turn's.
+   */
+  const inTurn = (t: Turn, shape: RpcShape): boolean => {
+    const { sessionId, requestId } = shape.params ?? {};
+    if (sessionId !== undefined) return sessionId === t.sessionId;
+    return requestId === undefined ? shape.id === undefined : String(requestId) === t.promptId;
+  };
+
+  /**
+   * Tells AgentRQ of the turn the agent is in the middle of; a frame with no
+   * turn says there is none. Either names the connection before, which AgentRQ
+   * may still hold and would wait for.
+   */
+  const offerTurn = () => {
+    if (!offering) return sendControl({ agentrqBridge: "turn", connectionId: lastConnectionId });
+    const { turn } = offering;
+    sendControl({
+      agentrqBridge: "turn",
+      connectionId: offering.from,
+      taskId: turn.taskId,
+      sessionId: toServerSession.get(turn.sessionId) ?? turn.sessionId,
+      turn: turn.id,
+      session: sessions.get(turn.sessionId),
+    });
+  };
+
+  /**
+   * AgentRQ took the turn over: it is told the turn from its start, as if it
+   * had been there, and then what comes next as it comes.
+   */
+  const handTurnOver = (t: Turn, held: string[], after: TurnJournal) => {
+    offering = undefined;
+    if (!t.journal.complete || !after.complete) {
+      // It outgrew what is kept while on offer. AgentRQ has the turn by now, and
+      // gives it up only for a new connection, which then carries the task on.
+      console.error("[acp-gateway] The running turn said more than is kept to hand over; starting it again.");
+      letGo();
+      connectionId = undefined;
+      return reconnectNow();
+    }
+    console.error("[acp-gateway] AgentRQ took the running turn over; the agent carries on.");
+    requestIds.set(t.promptId, TAKEN_PROMPT_ID);
+    const open = (id: string | number) => agentRequests.has(id);
+    replaying = [...(latest.get(t.sessionId)?.values() ?? []), ...held, ...t.journal.lines(open)].map((l) => forServer(l));
+    toServer(CAUGHT_UP);
+    if (t.answer !== undefined) {
+      toServer(JSON.stringify({ ...JSON.parse(t.answer), id: TAKEN_PROMPT_ID }));
+      for (const line of after.lines(open)) toServer(forServer(line));
+      requestIds.delete(t.promptId);
+    }
+    replayOn();
   };
 
   /**
    * Keeps the running agent across a new AgentRQ connection, rather than
-   * restarting it and losing every session it holds. What the old connection
-   * left open is closed here: the agent's unanswered requests are answered as
-   * abandoned, and the turns AgentRQ was running are cancelled.
+   * restarting it and losing every session it holds. A turn AgentRQ can take
+   * over is offered to it and left running; all else the old connection left
+   * open is closed.
    */
   const keepAgent = () => {
     console.error("[acp-gateway] AgentRQ started a new connection; keeping the agent and its sessions.");
+    const after = offering?.after ?? new TurnJournal();
+    offering = takesOver() && turn?.journal.complete ? { turn, held: [], after, from: lastConnectionId } : undefined;
+    replaying = undefined;
+    const announced = offering && promptTasks.has(turn!.promptId) ? promptTasks.get(turn!.promptId) : null;
     ring.reset();
     received = 0;
     unacked = 0;
@@ -647,16 +856,60 @@ export async function runNative(o: NativeOptions): Promise<void> {
     promptTasks.clear();
     clearAuthWatch();
     clearSessionOpenWatch();
+    if (announced !== null) promptTasks.set(turn!.promptId, announced);
+    letGo(offering ? turn : undefined);
+  };
+
+  /**
+   * Closes what the old connection left open: the agent's unanswered requests
+   * are answered as abandoned, and the turns AgentRQ was running are cancelled.
+   * All but those of `kept`, a turn on offer.
+   */
+  const letGo = (kept?: Turn) => {
     const stdin = agent.child.stdin;
-    for (const [id, method] of agentRequests) stdin?.write(abandonedAnswer(id, method) + "\n");
-    agentRequests.clear();
+    for (const [id, method] of agentRequests) {
+      if (kept?.journal.asked(id) || offering?.after.asked(id)) continue;
+      agentRequests.delete(id);
+      stdin?.write(abandonedAnswer(id, method) + "\n");
+    }
     for (const sessionId of sessionsInUse) {
+      if (sessionId === kept?.sessionId) continue;
+      sessionsInUse.delete(sessionId);
       stdin?.write(JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } }) + "\n");
     }
-    sessionsInUse.clear();
-    toAgentSession.clear();
-    toServerSession.clear();
+    for (const agentSide of toServerSession.keys()) if (agentSide !== kept?.sessionId) forgetSession(agentSide);
+    if (!kept) turn = undefined;
   };
+
+  /**
+   * Ends an offer AgentRQ did not take: the turn is cancelled, and only its own
+   * requests closed, since AgentRQ may have been sent others meanwhile.
+   */
+  const dropOffer = (cancel = true) => {
+    const { turn: t, after } = offering!;
+    offering = undefined;
+    const stdin = agent.child.stdin;
+    for (const [id, method] of agentRequests) {
+      if (!t.journal.asked(id) && !after.asked(id)) continue;
+      agentRequests.delete(id);
+      stdin?.write(abandonedAnswer(id, method) + "\n");
+    }
+    if (cancel) {
+      stdin?.write(JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: t.sessionId } }) + "\n");
+    }
+    turn = undefined;
+  };
+
+  /** Forgets the name AgentRQ's earlier connection had for a session. */
+  const forgetSession = (agentSide: string) => {
+    sessionsInUse.delete(agentSide);
+    const serverSide = toServerSession.get(agentSide);
+    if (serverSide === undefined) return;
+    toServerSession.delete(agentSide);
+    toAgentSession.delete(serverSide);
+  };
+
+  const takesOver = () => socket?.protocol === TAKEOVER_SUBPROTOCOL;
 
   const sendAck = () => {
     if (!ready) return;
@@ -687,12 +940,26 @@ export async function runNative(o: NativeOptions): Promise<void> {
         }
       }
     }
+    if (offering && shape?.method !== undefined && shape.id !== undefined) {
+      const opens = SESSION_OPEN_METHODS.has(shape.method);
+      if (opens || shape.method === "session/prompt") {
+        // AgentRQ has gone on without the turn, or it was stopped there: its
+        // answer to the offer was lost with a socket, and is of no more use.
+        // Before the frame's session is looked up, as after a refusal.
+        const { turn: offered } = offering;
+        dropOffer(offered.answer === undefined);
+        if (opens) forgetSession(offered.sessionId);
+      }
+    }
     let closingSession: string | undefined;
     let promptTaskId: string | undefined;
     const isPrompt = shape?.method === "session/prompt";
     const sessionId = shape?.params?.sessionId;
+    let named: ReturnType<typeof takeTurnMeta> | undefined;
     if (typeof sessionId === "string") {
       if (isPrompt) {
+        named = takeTurnMeta(frame);
+        frame = named.frame;
         promptTaskId = taskIdOf(shape!.params!.prompt);
         const kept = promptTaskId === undefined ? undefined : taskSessions.get(promptTaskId);
         if (epoch > 0 && kept !== undefined && kept !== sessionId && !toAgentSession.has(sessionId)) {
@@ -710,13 +977,20 @@ export async function runNative(o: NativeOptions): Promise<void> {
       if (shape!.method === "session/close" || shape!.method === "session/delete") {
         for (const [task, s] of taskSessions) if (s === activeSession) taskSessions.delete(task);
         sessionsInUse.delete(activeSession);
+        sessions.delete(activeSession);
+        latest.delete(activeSession);
         closingSession = activeSession;
       } else {
         sessionsInUse.add(activeSession);
       }
     }
     if (shape?.method === "$/cancel_request" && shape.params?.requestId !== undefined) {
-      const agentReqId = epoch > 0 ? `${epoch}:${shape.params.requestId}` : String(shape.params.requestId);
+      const taken = shape.params.requestId === TAKEN_PROMPT_ID && turn && requestIds.get(turn.promptId) === TAKEN_PROMPT_ID;
+      const agentReqId = taken
+        ? turn!.promptId
+        : epoch > 0
+          ? `${epoch}:${shape.params.requestId}`
+          : String(shape.params.requestId);
       promptTasks.delete(agentReqId);
       if (authRequests.delete(agentReqId) && authRequests.size === 0 && sessionOpenRequests.size === 0) {
         clearAuthWatch();
@@ -729,7 +1003,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
         sendControl({ agentrqBridge: "stderr", lines: [msg] });
         tidySessionOpenWatch();
       }
-      if (epoch > 0) frame = withRequestId(frame, agentReqId);
+      if (epoch > 0) frame = withRequestId(frame, taken ? turn!.agentPromptId : agentReqId);
     }
     if (shape?.method !== undefined && shape.id !== undefined) {
       if (shape.method === "initialize") {
@@ -782,8 +1056,25 @@ export async function runNative(o: NativeOptions): Promise<void> {
         sessionOpenRequests.set(key, entry);
       }
       if (isPrompt) {
+        const active = toAgentSession.get(sessionId as string) ?? (sessionId as string);
+        turn =
+          named?.turn === undefined
+            ? undefined
+            : {
+                id: named.turn,
+                taskId: named.taskId!,
+                sessionId: active,
+                agentPromptId: agentId,
+                promptId: String(agentId),
+                journal: new TurnJournal(),
+              };
         promptTasks.set(String(agentId), promptTaskId);
         announceTask(promptTextOf(shape.params?.prompt), promptTaskId);
+      }
+      if (SESSION_OPEN_METHODS.has(shape.method) || SESSION_SET_METHODS.has(shape.method)) {
+        const params = { ...shape.params };
+        if (typeof sessionId === "string") params.sessionId = toAgentSession.get(sessionId) ?? sessionId;
+        sessionRequests.set(String(agentId), { method: shape.method, params });
       }
       if (closingSession !== undefined) {
         closingSessions.set(String(agentId), closingSession);
@@ -820,15 +1111,26 @@ export async function runNative(o: NativeOptions): Promise<void> {
           keepAgent();
           replay = [];
         }
-        connectionId = c.connectionId;
+        // A resumed connection may not have heard the offer.
+        if (takesOver() && (offering || !c.resumed)) offerTurn();
+        connectionId = lastConnectionId = c.connectionId;
         agentFresh = false;
         ready = true;
         debug(`[native] Connected to AgentRQ (${c.resumed ? "resumed" : "new"} connection ${connectionId})`);
         for (const f of replay) send(f);
-        return;
+        return replayOn();
       }
       case "ack":
-        return ring.ack(c.received ?? 0);
+        ring.ack(c.received ?? 0);
+        return replayOn();
+      case "turn": {
+        if (!offering) return; // answered already; this is the answer to a repeated offer
+        if (c.accepted) return handTurnOver(offering.turn, offering.held, offering.after);
+        console.error("[acp-gateway] AgentRQ did not take the running turn over; cancelling it.");
+        const { sessionId } = offering.turn;
+        dropOffer();
+        return forgetSession(sessionId);
+      }
       case "restart":
         restartAgent(c.reason ?? "AgentRQ asked for it");
         connectionId = undefined;
@@ -874,7 +1176,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
     let welcomed = false;
     let s: BridgeSocket;
     try {
-      s = new Socket(o.endpoint, { protocols: [BRIDGE_SUBPROTOCOL], headers });
+      s = new Socket(o.endpoint, { protocols: BRIDGE_SUBPROTOCOLS, headers });
     } catch (err) {
       console.error(`[acp-gateway] Cannot connect to ${o.endpoint}: ${err instanceof Error ? err.message : err}`);
       return stop(1);
