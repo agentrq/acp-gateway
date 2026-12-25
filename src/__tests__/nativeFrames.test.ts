@@ -23,6 +23,7 @@ import {
   taskIdOf,
   withSessionId,
   withRequestId,
+  takeTurnMeta,
 } from "../nativeFrames.js";
 
 describe("LineSplitter", () => {
@@ -427,5 +428,19 @@ describe("stderrTail", () => {
   it("preserves lines when within line count and byte size limits", () => {
     const lines = ["line 1", "line 2", "line 3"];
     expect(stderrTail(lines)).toEqual(["line 1", "line 2", "line 3"]);
+  });
+});
+
+describe("takeTurnMeta", () => {
+  const of = (params: object) => JSON.stringify({ params });
+  it("takes only AgentRQ's note, and reads only one it understands", () => {
+    const text = of({ prompt: "about agentrq.com/turn" });
+    expect(takeTurnMeta(text)).toEqual({ frame: text });
+    expect(takeTurnMeta(of({ _meta: { "agentrq.com/turn": "x" } }))).toEqual({ frame: of({}) });
+    expect(takeTurnMeta(of({ _meta: { a: 1, "agentrq.com/turn": { taskId: "T", turn: "1.0" } } }))).toEqual({
+      frame: of({ _meta: { a: 1 } }),
+      taskId: "T",
+      turn: "1.0",
+    });
   });
 });

@@ -342,7 +342,9 @@ directory and to keep the agent across a new connection (below).
   replays what the other had not acknowledged, up to 1,024 frames or 8 MiB.
 - **Longer outages keep the agent.** After a server restart, a deploy or an outage past those two minutes, AgentRQ
   starts a new connection, and the same agent process serves it: its `initialize` is answered from the agent's
-  first handshake, the turns that were running are cancelled and the agent's unanswered requests are answered as
+  first handshake. The turn that was running goes on, and the agent notices nothing: the gateway keeps what the agent
+  has said in it (up to 16 MiB), offers it to the new connection, and replays it once AgentRQ takes it over. When it
+  does not, or is a version that cannot, that turn is cancelled and the agent's unanswered requests are answered as
   abandoned. Each task's conversation carries on: a prompt for a task (recognised by the `[Task <id>]` header
   AgentRQ starts it with) goes to the session that task already had, under whatever id the new connection gave it.
   The agent is identified to AgentRQ by `X-AgentRQ-Agent-Instance`, which stays the same for as long as it runs.
