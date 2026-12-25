@@ -278,6 +278,78 @@ describe("a turn taken over by the next connection", () => {
     expect(server().acp().slice(1)).toEqual([says("one "), says("two "), caughtUp, done]);
   });
 
+  it("holds what the agent says after its answer until the turn was told", async () => {
+    await prompted();
+    await moves("B");
+    await agent(says("one "), { jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }, says("late"), asks(7), asks(8));
+    await agent({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 8 } });
+    expect(server().acp()).toEqual([]);
+    toAgent = [];
+    await moves("C"); // which loses none of it
+    expect(toAgent).toEqual([]);
+    server().answers(true);
+    expect(server().acp().slice(1)).toEqual([
+      says("one "),
+      caughtUp,
+      { jsonrpc: "2.0", id: 0, result: { stopReason: "end_turn" } },
+      says("late"),
+      asks(7),
+    ]);
+  });
+
+  it("replays a long turn no faster than AgentRQ takes it, so the connection can still be resumed", async () => {
+    await prompted();
+    const lines = Array.from({ length: 3000 }, (_, i) => says(`${i} `));
+    await agent(...lines);
+    await moves("B");
+    server().answers(true);
+    await agent(says("live"));
+    expect(server().acp()).toHaveLength(512);
+
+    // Dropped halfway, the same connection goes on where AgentRQ got to.
+    server().says({ agentrqBridge: "ack", received: 300 });
+    const first = server().acp();
+    expect(first).toHaveLength(812);
+    server().onclose?.({ code: 1006, reason: "" });
+    vi.advanceTimersByTime(1000);
+    expect(server().init.headers["X-AgentRQ-Resume"]).toBe("B:0");
+    server().welcomes("B", NEW, { resumed: true, received: 700 });
+    const got = [...first.slice(0, 700), ...server().acp()];
+    while (got.length < 3003) {
+      const before = server().acp().length;
+      server().says({ agentrqBridge: "ack", received: got.length });
+      const more = server().acp().slice(before);
+      expect(more.length).toBeGreaterThan(0);
+      got.push(...more);
+    }
+    expect(got.slice(1)).toEqual([...lines, caughtUp, says("live")]);
+  });
+
+  it("drops the rest of a replay with the connection it was for", async () => {
+    await prompted();
+    const lines = Array.from({ length: 600 }, (_, i) => says(`${i} `));
+    await agent(...lines);
+    await moves("B");
+    server().answers(true);
+    await moves("C");
+    server().says({ agentrqBridge: "ack", received: 0 });
+    expect(server().acp()).toEqual([]);
+    server().answers(true);
+    server().says({ agentrqBridge: "ack", received: 512 });
+    expect(server().acp().slice(1)).toEqual([...lines, caughtUp]);
+  });
+
+  it("is told a question about its prompt again, but not one that names nothing", async () => {
+    await prompted();
+    const asksAbout = (id: number, params: object) => ({ jsonrpc: "2.0", id, method: "elicitation/create", params: { mode: "form", message: "Which?", ...params } });
+    await agent(asksAbout(7, { requestId: 3 }), asksAbout(8, {}));
+    toAgent = [];
+    await moves("B");
+    expect(toAgent).toEqual([{ jsonrpc: "2.0", id: 8, result: { action: "cancel" } }]);
+    server().answers(true);
+    expect(server().acp().slice(1)).toEqual([asksAbout(7, { requestId: 0 }), caughtUp]);
+  });
+
   it("leaves out a request the agent took back while the turn was on offer", async () => {
     await prompted();
     await agent(asks(7));
@@ -468,6 +540,25 @@ describe("a turn that is not taken over", () => {
     await moves("B");
     expect(toAgent).toEqual(cancelled.slice(1));
     expect(server().offers()).toEqual([{ agentrqBridge: "turn" }]);
+  });
+
+  it("starts again when it outgrows what is kept while on offer", async () => {
+    await prompted();
+    const long = "x".repeat(9 * 1024 * 1024);
+    await agent(says(long));
+    await moves("B");
+    await agent(asks(7), says(long));
+    toAgent = [];
+    server().answers(true);
+    await flush();
+    expect(server().url).toBeDefined();
+    expect(server().sent).toEqual([]); // a connection of its own, told nothing yet
+    expect(server().init.headers["X-AgentRQ-Resume"]).toBeUndefined();
+    server().welcomes("C");
+    await flush();
+    expect(toAgent).toEqual(cancelled);
+    expect(server().sent).toEqual([{ agentrqBridge: "turn" }]);
+    expect(printed()).toMatch(/said more than is kept to hand over/);
   });
 
   it("is gone with an agent that exits", async () => {

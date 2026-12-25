@@ -274,10 +274,16 @@ export async function runNative(o: NativeOptions): Promise<void> {
   /**
    * Set while AgentRQ has the running turn on offer and has not said whether it
    * takes it. The turn's lines are only journalled meanwhile; `held` has the
-   * mode and config changes, which the offer itself was too early for, and
-   * `from` the connection the turn was on.
+   * mode and config changes, which the offer itself was too early for, `after`
+   * what the agent said once its turn was over, and `from` the connection the
+   * turn was on.
    */
-  let offering: { held: string[]; from?: string } | undefined;
+  let offering: { held: string[]; after: TurnJournal; from?: string } | undefined;
+  /**
+   * What is left of a replay, and all that came since: sent as AgentRQ
+   * acknowledges what went before, so that `ring` can still resume the connection.
+   */
+  let replaying: string[] | undefined;
   /** What each open session of the agent's looks like, by the agent's id for it. */
   const sessions = new Map<string, SessionInfo>();
   /** By session, the last word on what only the last word matters of. */
@@ -434,6 +440,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
     });
     const a: Agent = { child, instance: randomUUID(), replaced: false, ended: false, stderr: [] };
     ring.reset();
+    replaying = undefined;
     received = 0;
     unacked = 0;
     agentFresh = true;
@@ -567,8 +574,18 @@ export async function runNative(o: NativeOptions): Promise<void> {
   const adaptTheirs = (theirs: unknown[]) => bridgeAcpServers(theirs, agentCapabilities());
 
   const toServer = (line: string) => {
+    if (replaying) return void replaying.push(line);
     ring.push(line);
     if (ready) send(line);
+  };
+
+  /** Sends on what a replay still has waiting, as far as there is room. */
+  const replayOn = () => {
+    const lines = replaying ?? [];
+    replaying = undefined;
+    let sent = 0;
+    while (sent < lines.length && ring.hasRoom(lines[sent])) toServer(lines[sent++]);
+    if (sent < lines.length) replaying = lines.slice(sent);
   };
 
   const onAgentLine = (line: string) => {
@@ -597,7 +614,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
       const withdrawn = shape.params.requestId as string | number;
       agentRequests.delete(withdrawn);
       // AgentRQ has not been told of the request, and now will not be.
-      if (offering && turn!.journal.asked(withdrawn)) return;
+      if (offering && (turn!.journal.asked(withdrawn) || offering.after.asked(withdrawn))) return;
     } else if (shape?.method !== undefined && shape.id !== undefined) {
       agentRequests.set(shape.id, shape.method);
       if (shape.method === "session/request_permission") {
@@ -691,8 +708,9 @@ export async function runNative(o: NativeOptions): Promise<void> {
     }
     if (shape?.method && shape.method !== "$/cancel_request" && turn && inTurn(turn, shape)) {
       const kind = updateKind(shape);
+      const over = turn.answer !== undefined;
       if (SESSION_UPDATES.has(kind)) offering?.held.push(raw);
-      else if (!LATEST_UPDATES.has(kind)) turn.journal.push(raw, shape.id);
+      else if (!LATEST_UPDATES.has(kind)) (over ? offering?.after : turn.journal)?.push(raw, shape.id);
       if (offering) return;
     }
     toServer(line);
@@ -742,11 +760,15 @@ export async function runNative(o: NativeOptions): Promise<void> {
     }
   };
 
-  /** Whether a line of the agent's belongs to the turn, by its session or the prompt it names. */
+  /**
+   * Whether a line of the agent's belongs to the turn, by its session or the
+   * prompt it names. A request that names neither is nobody's to find again, so
+   * it is not the turn's.
+   */
   const inTurn = (t: Turn, shape: RpcShape): boolean => {
-    if (t.answer !== undefined) return false;
     const { sessionId, requestId } = shape.params ?? {};
-    return sessionId !== undefined ? sessionId === t.sessionId : requestId === undefined || String(requestId) === t.promptId;
+    if (sessionId !== undefined) return sessionId === t.sessionId;
+    return requestId === undefined ? shape.id === undefined : String(requestId) === t.promptId;
   };
 
   /** Tells AgentRQ of the turn the agent is in the middle of; an empty frame says there is none. */
@@ -766,17 +788,27 @@ export async function runNative(o: NativeOptions): Promise<void> {
    * AgentRQ took the turn over: it is told the turn from its start, as if it
    * had been there, and then what comes next as it comes.
    */
-  const handTurnOver = (t: Turn, held: string[]) => {
-    console.error("[acp-gateway] AgentRQ took the running turn over; the agent carries on.");
+  const handTurnOver = (t: Turn, held: string[], after: TurnJournal) => {
     offering = undefined;
+    if (!t.journal.complete || !after.complete) {
+      // It outgrew what is kept while on offer. AgentRQ has the turn by now, and
+      // gives it up only for a new connection, which then carries the task on.
+      console.error("[acp-gateway] The running turn said more than is kept to hand over; starting it again.");
+      letGo();
+      connectionId = undefined;
+      return reconnectNow();
+    }
+    console.error("[acp-gateway] AgentRQ took the running turn over; the agent carries on.");
     requestIds.set(t.promptId, TAKEN_PROMPT_ID);
-    const replay = [...(latest.get(t.sessionId)?.values() ?? []), ...held, ...t.journal.lines((id) => agentRequests.has(id))];
-    for (const line of replay) toServer(forServer(line));
+    const open = (id: string | number) => agentRequests.has(id);
+    replaying = [...(latest.get(t.sessionId)?.values() ?? []), ...held, ...t.journal.lines(open)].map((l) => forServer(l));
     toServer(CAUGHT_UP);
     if (t.answer !== undefined) {
-      requestIds.delete(t.promptId);
       toServer(JSON.stringify({ ...JSON.parse(t.answer), id: TAKEN_PROMPT_ID }));
+      for (const line of after.lines(open)) toServer(forServer(line));
+      requestIds.delete(t.promptId);
     }
+    replayOn();
   };
 
   /**
@@ -787,7 +819,9 @@ export async function runNative(o: NativeOptions): Promise<void> {
    */
   const keepAgent = () => {
     console.error("[acp-gateway] AgentRQ started a new connection; keeping the agent and its sessions.");
-    offering = takesOver() && turn?.journal.complete ? { held: [], from: lastConnectionId } : undefined;
+    const after = offering?.after ?? new TurnJournal();
+    offering = takesOver() && turn?.journal.complete ? { held: [], after, from: lastConnectionId } : undefined;
+    replaying = undefined;
     const announced = offering && promptTasks.has(turn!.promptId) ? promptTasks.get(turn!.promptId) : null;
     ring.reset();
     received = 0;
@@ -811,7 +845,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
   const letGo = (kept?: Turn) => {
     const stdin = agent.child.stdin;
     for (const [id, method] of agentRequests) {
-      if (kept?.journal.asked(id)) continue;
+      if (kept?.journal.asked(id) || offering?.after.asked(id)) continue;
       agentRequests.delete(id);
       stdin?.write(abandonedAnswer(id, method) + "\n");
     }
@@ -1026,13 +1060,14 @@ export async function runNative(o: NativeOptions): Promise<void> {
         ready = true;
         debug(`[native] Connected to AgentRQ (${c.resumed ? "resumed" : "new"} connection ${connectionId})`);
         for (const f of replay) send(f);
-        return;
+        return replayOn();
       }
       case "ack":
-        return ring.ack(c.received ?? 0);
+        ring.ack(c.received ?? 0);
+        return replayOn();
       case "turn": {
         if (!offering) return; // answered already; this is the answer to a repeated offer
-        if (c.accepted) return handTurnOver(turn!, offering.held);
+        if (c.accepted) return handTurnOver(turn!, offering.held, offering.after);
         console.error("[acp-gateway] AgentRQ did not take the running turn over; cancelling it.");
         offering = undefined;
         return letGo();

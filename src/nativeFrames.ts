@@ -155,6 +155,12 @@ export class ReplayRing {
     }
   }
 
+  /** Whether half the ring is still free with this frame in it, for a sender that can wait. */
+  hasRoom(f: string): boolean {
+    const waiting = this.frames.length - this.head;
+    return waiting === 0 || (waiting < REPLAY_MAX_FRAMES / 2 && this.bytes + Buffer.byteLength(f) <= REPLAY_MAX_BYTES / 2);
+  }
+
   ack(received: number): void {
     if (received > this.total) return;
     while (this.head < this.frames.length && this.first <= received) {
