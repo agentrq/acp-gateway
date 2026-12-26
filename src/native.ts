@@ -79,8 +79,8 @@ const PREFLIGHT_TIMEOUT_MS = 15_000;
 /** How long "no access to this workspace" has to be the answer before it is believed. */
 const NO_ACCESS_GIVE_UP_MS = 10 * 60_000;
 /**
- * The most one gap between two such answers counts towards that: longer than
- * the slowest try, so only a sleeping machine or a clock set forward is cut.
+ * A longer gap between two such answers counts for nothing: it is longer than
+ * the slowest try, so the machine slept or its clock was set forward.
  */
 const NO_ACCESS_MAX_GAP_MS = 2 * 60_000;
 /** How long a socket has to be welcomed in; without this a silent server holds it for minutes. */
@@ -492,8 +492,8 @@ export async function runNative(o: NativeOptions): Promise<void> {
     }
     if (verdict.kind === "unsure") {
       const at = now();
-      const gap = noAccess ? Math.min(Math.max(at - noAccess.at, 0), NO_ACCESS_MAX_GAP_MS) : 0;
-      noAccess = { lasted: (noAccess?.lasted ?? 0) + gap, at };
+      const gap = noAccess ? at - noAccess.at : 0;
+      noAccess = { lasted: (noAccess?.lasted ?? 0) + (gap > 0 && gap <= NO_ACCESS_MAX_GAP_MS ? gap : 0), at };
       if (noAccess.lasted < NO_ACCESS_GIVE_UP_MS) {
         sayOutage(
           "no access",

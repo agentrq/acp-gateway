@@ -357,7 +357,7 @@ export function preflightVerdict(url: string, status: number, authenticate: stri
     return { kind: "never", message: refused, advice: "unarchive the workspace" };
   }
   if (status === 403 && shown.includes("from another region")) {
-    return { kind: "never", message: refused, advice: "point .mcp.json at the URL it names" };
+    return { kind: "never", message: refused, advice: "point .mcp.json (or --acp-url) at the URL it names" };
   }
   if (status === 403 && shown === "no access to this workspace") {
     return {
@@ -372,8 +372,10 @@ export function preflightVerdict(url: string, status: number, authenticate: stri
       message: `${url} answers HTTP 404: this AgentRQ server does not offer ACP v1 (update the server), or a proxy has no server to send to yet`,
     };
   }
-  // A sign-in wall, a locked licence or a rate limit is not about the upgrade.
-  const hint = status < 500 && ![401, 403, 429].includes(status) ? ". A proxy in front of AgentRQ must pass Upgrade for /api/acp/" : "";
+  // A sign-in wall (401, 403, 407 or a redirect), a locked licence or a rate
+  // limit is not about the upgrade.
+  const signIn = (status >= 300 && status < 400) || [401, 403, 407].includes(status);
+  const hint = status < 500 && status !== 429 && !signIn ? ". A proxy in front of AgentRQ must pass Upgrade for /api/acp/" : "";
   return { kind: "later", message: `${url} answers HTTP ${status} instead of offering a WebSocket upgrade${said}${hint}` };
 }
 

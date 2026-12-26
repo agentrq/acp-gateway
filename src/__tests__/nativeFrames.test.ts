@@ -472,7 +472,7 @@ describe("preflightVerdict", () => {
     for (const status of [200, 301, 400, 404, 408, 421, 429, 500, 502, 503, 504]) expect(kind(status)).toBe("later");
   });
 
-  it.each([401, 403, 429])("does not put HTTP %i down to the upgrade", (status) => {
+  it.each([302, 401, 403, 407, 429])("does not put HTTP %i down to the upgrade", (status) => {
     expect(preflightVerdict(url, status, "", "no").message).not.toContain("pass Upgrade");
   });
 

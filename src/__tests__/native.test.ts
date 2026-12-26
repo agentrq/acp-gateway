@@ -979,7 +979,7 @@ describe("runNative", () => {
 
   it.each([
     ["workspace is archived", "unarchive the workspace"],
-    ["wrong region: this token is from another region (eu): use https://eu.example.com", "point .mcp.json at the URL it names"],
+    ["wrong region: this token is from another region (eu): use https://eu.example.com", "point .mcp.json (or --acp-url) at the URL it names"],
   ])("a 403 saying %s is given up on at once", async (body, advice) => {
     const t = await start({ fetchImpl: status(403, body) as any });
     await t.done;
@@ -1975,6 +1975,17 @@ describe("an AgentRQ that is away for a while", () => {
     for (let i = 0; i < 5; i++) await failAndWait();
     vi.setSystemTime(Date.now() + jump);
     for (let i = 0; i < 3; i++) await failAndWait();
+    expect(t.exit).not.toHaveBeenCalled();
+  });
+
+  it("\"no access\" adds nothing for a machine that sleeps again and again", async () => {
+    const noAccess = async () => new Response("no access to this workspace", { status: 403 });
+    const t = await start({ fetchImpl: vi.fn(noAccess) as any });
+    for (let i = 0; i < 5; i++) await failAndWait();
+    for (let i = 0; i < 6; i++) {
+      vi.setSystemTime(Date.now() + 15 * 60_000);
+      await failAndWait();
+    }
     expect(t.exit).not.toHaveBeenCalled();
   });
 
