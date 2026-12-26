@@ -323,6 +323,49 @@ export function backoffMs(attempt: number, random: () => number = Math.random): 
   return Math.round(base * (0.8 + 0.4 * random()));
 }
 
+/**
+ * What the preflight's answer says about trying again.
+ *
+ * `never`: AgentRQ itself refuses this gateway, and will go on refusing it.
+ * `unsure`: AgentRQ says the token has no access to the workspace. A deleted
+ * workspace is answered so, but so is a lookup that failed in a server that is
+ * starting or being upgraded, so it counts only once it has lasted.
+ * `later`: everything else — a server or a proxy that is down, busy, or not
+ * the server at all yet.
+ */
+export interface Verdict {
+  kind: "ok" | "never" | "unsure" | "later";
+  /** What to tell the operator. */
+  message: string;
+}
+
+/** As much of an answer's body as a log line needs: a proxy answers a page. */
+const BODY_SHOWN = 200;
+
+export function preflightVerdict(url: string, status: number, authenticate: string, body: string): Verdict {
+  if (status === 426) return { kind: "ok", message: "" };
+  const shown = body.replace(/\s+/g, " ").trim();
+  const said = shown ? `: ${shown.length > BODY_SHOWN ? `${shown.slice(0, BODY_SHOWN)}…` : shown}` : "";
+  // AgentRQ's own refusals, told by their words: a proxy, a firewall or a
+  // locked licence answers 401 or 403 too, and those pass.
+  const badToken = status === 401 && (authenticate.includes('realm="agentrq"') || shown === "not a workspace access token");
+  const forGood = status === 403 && (shown === "workspace is archived" || shown.includes("from another region"));
+  if (badToken || forGood) {
+    return { kind: "never", message: `AgentRQ refused the workspace token (HTTP ${status})${said}` };
+  }
+  if (status === 403 && shown === "no access to this workspace") {
+    return { kind: "unsure", message: `AgentRQ refused the workspace token (HTTP 403)${said}` };
+  }
+  if (status === 404) {
+    return {
+      kind: "later",
+      message: `${url} answers HTTP 404: this AgentRQ server does not offer ACP v1 (update the server), or a proxy has no server to send to yet`,
+    };
+  }
+  const hint = status < 500 && status !== 429 ? ". A proxy in front of AgentRQ must pass Upgrade for /api/acp/" : "";
+  return { kind: "later", message: `${url} answers HTTP ${status} instead of offering a WebSocket upgrade${said}${hint}` };
+}
+
 /** Respawn delay for an agent that exited: two seconds doubling to a minute. */
 export function respawnDelayMs(exitsInWindow: number): number {
   return Math.min(2000 * 2 ** Math.max(0, exitsInWindow - 1), 60_000);

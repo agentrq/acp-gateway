@@ -24,6 +24,7 @@ import {
   withSessionId,
   withRequestId,
   takeTurnMeta,
+  preflightVerdict,
 } from "../nativeFrames.js";
 
 describe("LineSplitter", () => {
@@ -442,5 +443,40 @@ describe("takeTurnMeta", () => {
       taskId: "T",
       turn: "1.0",
     });
+  });
+});
+
+describe("preflightVerdict", () => {
+  const url = "https://h/api/acp/v1";
+  const kind = (status: number, body = "", authenticate = "") => preflightVerdict(url, status, authenticate, body).kind;
+
+  it("goes ahead on the upgrade AgentRQ asks for", () => {
+    expect(preflightVerdict(url, 426, "", "this endpoint only speaks WebSocket")).toEqual({ kind: "ok", message: "" });
+  });
+
+  it("believes a refusal that is AgentRQ's own and will not change", () => {
+    expect(kind(401, "not a workspace access token\n")).toBe("never");
+    expect(kind(401, "a workspace access token is required", 'Bearer realm="agentrq"')).toBe("never");
+    expect(kind(403, "workspace is archived")).toBe("never");
+    expect(kind(403, "wrong region: this token is from another region (eu): use https://x")).toBe("never");
+  });
+
+  it("is unsure of \"no access\", which a failed lookup answers too", () => {
+    expect(kind(403, "no access to this workspace")).toBe("unsure");
+  });
+
+  it("tries again after anything else, whoever answers", () => {
+    expect(kind(401, "<html>Authorization Required</html>", 'Basic realm="proxy"')).toBe("later");
+    expect(kind(403, '{"error":{"message":"This server\'s license has expired."}}')).toBe("later");
+    expect(kind(400, "workspace is archived")).toBe("later");
+    for (const status of [200, 301, 400, 404, 408, 421, 429, 500, 502, 503, 504]) expect(kind(status)).toBe("later");
+  });
+
+  it("shows no more of a page than a log line needs", () => {
+    const { message } = preflightVerdict(url, 502, "", `<html>\n  <body>${"x".repeat(1000)}</body>`);
+    expect(message).toContain("<html> <body>xxx");
+    expect(message.length).toBeLessThan(300);
+    expect(message).not.toContain("\n");
+    expect(message).not.toContain("pass Upgrade");
   });
 });

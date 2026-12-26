@@ -11,6 +11,7 @@
  */
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import type * as acp from "@agentclientprotocol/sdk";
 import type { McpServerConfig } from "./config.js";
 import { bridgeAcpServers, mapMcpServers } from "./mcpServers.js";
@@ -33,6 +34,7 @@ import {
   encodeControl,
   isControl,
   preflightUrl,
+  preflightVerdict,
   promptTextOf,
   respawnDelayMs,
   prepareSessionRequest,
@@ -71,9 +73,17 @@ const LOGIN_RETRY_MS = 5 * 60_000;
 const ACK_INTERVAL_MS = 1000;
 const RESPAWN_LIMIT = 5;
 const RESPAWN_WINDOW_MS = 5 * 60_000;
-/** Closes in a row without a welcome before the preflight is asked again. */
+/** Closes in a row without a welcome before the preflight is asked before each try. */
 const PREFLIGHT_AFTER_CLOSES = 5;
 const PREFLIGHT_TIMEOUT_MS = 15_000;
+/** How long "no access to this workspace" has to be the answer before it is believed. */
+const NO_ACCESS_GIVE_UP_MS = 10 * 60_000;
+/** How long a socket has to be welcomed in; without this a silent server holds it for minutes. */
+const HANDSHAKE_TIMEOUT_MS = 30_000;
+/** AgentRQ pings every 25 s: after three of those unheard the connection is dead. */
+const SILENCE_MS = 75_000;
+/** Where Node's WebSocket says that a ping arrived. */
+const PING_CHANNEL = "undici:websocket:ping";
 const SESSION_OPEN_WARN_MS = 15_000;
 const HIGH_WATER = 8 * 1024 * 1024;
 const LOW_WATER = 1024 * 1024;
@@ -216,6 +226,20 @@ export async function runNative(o: NativeOptions): Promise<void> {
   let agentFresh = true;
   let attempt = 0;
   let closesWithoutWelcome = 0;
+  /** Since when AgentRQ has answered "no access to this workspace", and nothing else. */
+  let noAccessSince: number | undefined;
+  /** Whether the last preflight passed with the socket already failing. */
+  let getPassed = false;
+  /** What was last said of why AgentRQ cannot be reached, so it is said once. */
+  let outage: string | undefined;
+  /**
+   * Of the current socket: whether it was welcomed, the wait for that, whether
+   * the server has pinged it, and when it was last heard from.
+   */
+  let welcomed = false;
+  let handshake: ReturnType<typeof setTimeout> | undefined;
+  let pinged = false;
+  let heardAt = 0;
   /** The message of a fatal error frame, waiting for the close that follows it. */
   let fatal: string | undefined;
   /** An `auth_required` this terminal can answer, waiting for the close that follows it. */
@@ -359,6 +383,25 @@ export async function runNative(o: NativeOptions): Promise<void> {
       fn();
     }, ms);
     timers.add(t);
+    return t;
+  };
+
+  const cancel = (t: ReturnType<typeof setTimeout>) => {
+    clearTimeout(t);
+    timers.delete(t);
+  };
+
+  const onPing = () => {
+    if (!ready) return;
+    pinged = true;
+    heardAt = now();
+  };
+  subscribe(PING_CHANNEL, onPing);
+
+  const sayOutage = (key: string, message: string) => {
+    if (key === outage) return;
+    outage = key;
+    console.error(`[acp-gateway] ${message}. Trying again until AgentRQ answers.`);
   };
 
   const stop = (code: number) => {
@@ -369,6 +412,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
     for (const t of timers) clearTimeout(t);
     timers.clear();
     clearInterval(ackTimer);
+    unsubscribe(PING_CHANNEL, onPing);
     clearDrainPoll();
     for (const [signal, handler] of signalHandlers) process.off(signal, handler);
     const s = socket;
@@ -397,6 +441,9 @@ export async function runNative(o: NativeOptions): Promise<void> {
 
   // Preflight: a plain GET answers what a failed upgrade cannot tell the
   // built-in WebSocket — whether the endpoint is there and the token good.
+  // False once it has stopped the bridge, which only a refusal that will not
+  // pass does: a server that is down, starting or behind a failing proxy is
+  // the socket's to go on trying.
   const preflight = async (): Promise<boolean> => {
     const url = preflightUrl(o.endpoint);
     let res: Response;
@@ -407,26 +454,47 @@ export async function runNative(o: NativeOptions): Promise<void> {
         signal: AbortSignal.timeout(PREFLIGHT_TIMEOUT_MS),
       });
     } catch (err) {
-      // A server that is down is covered by the socket's own retries.
-      debug(`[native] Preflight to ${url} failed: ${err instanceof Error ? err.message : err}`);
+      noAccessSince = undefined;
+      getPassed = false;
+      const cause = (err as { cause?: { code?: string } }).cause?.code;
+      const why = cause ?? (err instanceof Error ? err.message : String(err));
+      if (!stopped) sayOutage("unreachable", `AgentRQ cannot be reached at ${url} (${why})`);
       return true;
     }
-    if (res.status === 426) return true;
-    const body = (await res.text().catch(() => "")).trim();
-    if (res.status === 404) {
-      console.error(
-        "[acp-gateway] this AgentRQ server does not offer ACP v1 (HTTP 404); update the server",
-      );
-    } else if (res.status === 401 || res.status === 403) {
-      console.error(
-        `[acp-gateway] AgentRQ refused the workspace token (HTTP ${res.status})${body ? `: ${body}` : ""}`,
-      );
-    } else {
-      console.error(
-        `[acp-gateway] ${url} answered HTTP ${res.status} instead of offering a WebSocket upgrade${body ? `: ${body}` : ""}. ` +
-          "A proxy in front of AgentRQ must pass Upgrade for /api/acp/.",
-      );
+    const body = await res.text().catch(() => "");
+    if (stopped) return false;
+    const verdict = preflightVerdict(url, res.status, res.headers?.get("www-authenticate") ?? "", body);
+    if (verdict.kind !== "unsure") noAccessSince = undefined;
+    if (verdict.kind === "ok") {
+      // A socket failed after the last GET passed too: nothing else would say
+      // so. The first pass alone is how an outage that has just ended looks.
+      if (getPassed) {
+        sayOutage(
+          "not accepted",
+          `AgentRQ answers at ${url} but no WebSocket comes up: a proxy may not pass Upgrade for /api/acp/, or the workspace has too many agents connected`,
+        );
+      }
+      getPassed = closesWithoutWelcome >= PREFLIGHT_AFTER_CLOSES;
+      return true;
     }
+    getPassed = false;
+    if (verdict.kind === "later") {
+      sayOutage(`HTTP ${res.status}`, verdict.message);
+      return true;
+    }
+    if (verdict.kind === "unsure") {
+      noAccessSince ??= now();
+      if (now() - noAccessSince < NO_ACCESS_GIVE_UP_MS) {
+        sayOutage(
+          "no access",
+          `${verdict.message}. A server that is starting can say so too, so this is given ${NO_ACCESS_GIVE_UP_MS / 60_000} minutes`,
+        );
+        return true;
+      }
+    }
+    console.error(
+      `[acp-gateway] ${verdict.message}. Giving up: check that the workspace exists and that .mcp.json has its current token, then start acp-gateway again.`,
+    );
     stop(1);
     return false;
   };
@@ -917,6 +985,13 @@ export async function runNative(o: NativeOptions): Promise<void> {
     unacked = 0;
   };
   const ackTimer = setInterval(() => {
+    // A connection that died without a close — the server or a proxy lost
+    // power, or hangs — is otherwise waited on for ever. Only a server whose
+    // pings arrive is judged by them.
+    if (ready && pinged && now() - heardAt > SILENCE_MS) {
+      console.error(`[acp-gateway] Nothing heard from AgentRQ for ${SILENCE_MS / 1000} s; reconnecting.`);
+      return lost(socket!, 1006, "silent");
+    }
     if (unacked > 0) sendAck();
   }, ACK_INTERVAL_MS);
 
@@ -1092,6 +1167,10 @@ export async function runNative(o: NativeOptions): Promise<void> {
       case "welcome": {
         closesWithoutWelcome = 0;
         attempt = 0;
+        noAccessSince = undefined;
+        getPassed = false;
+        if (outage !== undefined) console.error("[acp-gateway] AgentRQ answers again.");
+        outage = undefined;
         let replay: string[] | undefined;
         if (c.resumed) {
           const acked = c.received ?? 0;
@@ -1173,7 +1252,9 @@ export async function runNative(o: NativeOptions): Promise<void> {
     ready = false;
     fatal = undefined;
     loginNeeded = false;
-    let welcomed = false;
+    pinged = false;
+    welcomed = false;
+    let opened = false;
     let s: BridgeSocket;
     try {
       s = new Socket(o.endpoint, { protocols: BRIDGE_SUBPROTOCOLS, headers });
@@ -1182,24 +1263,39 @@ export async function runNative(o: NativeOptions): Promise<void> {
       return stop(1);
     }
     socket = s;
-    s.onopen = () => debug(`[native] Socket open to ${o.endpoint}`);
-    s.onerror = () => {};
+    handshake = later(() => lost(s, 1006, `no welcome in ${HANDSHAKE_TIMEOUT_MS / 1000} s`), HANDSHAKE_TIMEOUT_MS);
+    s.onopen = () => {
+      opened = true;
+      debug(`[native] Socket open to ${o.endpoint}`);
+    };
+    // Some Node 22 releases report a failed upgrade with an error and no close.
+    s.onerror = () => {
+      if (!opened) later(() => lost(s, 1006, ""), 0);
+    };
     s.onmessage = (e) => {
       if (s !== socket) return;
+      heardAt = now();
       if (!welcomed && typeof e.data === "string" && isControl(e.data)) {
         welcomed = decodeControl(e.data)?.agentrqBridge === "welcome";
+        if (welcomed) cancel(handshake!);
       }
       onFrame(e.data);
     };
-    s.onclose = (e) => {
-      if (s !== socket || stopped) return;
-      clearDrainPoll();
-      agent.child.stdout?.resume();
-      socket = undefined;
-      ready = false;
-      if (!welcomed) closesWithoutWelcome++;
-      onClose(e.code, e.reason);
-    };
+    s.onclose = (e) => lost(s, e.code, e.reason);
+  };
+
+  /** A socket is over: closed by the other side, or given up on here. */
+  const lost = (s: BridgeSocket, code: number, reason: string) => {
+    if (s !== socket || stopped) return;
+    cancel(handshake!);
+    clearDrainPoll();
+    agent.child.stdout?.resume();
+    socket = undefined;
+    ready = false;
+    if (!welcomed) closesWithoutWelcome++;
+    // Says nothing to a socket already closed; ends one still waiting.
+    s.close(1000);
+    onClose(code, reason);
   };
 
   /** Drops the current socket on purpose and opens a fresh one straight away. */
@@ -1218,10 +1314,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
     debug(`[native] Reconnecting in ${delay} ms`);
     const gen = generation;
     later(async () => {
-      if (closesWithoutWelcome >= PREFLIGHT_AFTER_CLOSES) {
-        closesWithoutWelcome = 0;
-        if (!(await preflight())) return;
-      }
+      if (closesWithoutWelcome >= PREFLIGHT_AFTER_CLOSES && !(await preflight())) return;
       if (gen === generation) connect(fresh);
     }, delay);
   };

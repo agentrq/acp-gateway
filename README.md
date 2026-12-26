@@ -331,15 +331,22 @@ directory and to keep the agent across a new connection (below).
   directory AgentRQ names in `session/new`, `session/load` or `session/resume` is replaced with it. AgentRQ is told
   the directory in the `X-AgentRQ-Cwd` header, percent-encoded (UTF-8) wherever it is not plain ASCII, since a
   header cannot carry anything else.
-- **Before connecting** it sends a plain `GET` with the token, so a problem is named rather than retried for ever:
-  an old server without the endpoint (404), a bad token (401/403, with the server's reason), or a proxy that does
-  not pass `Upgrade` for `/api/acp/`. Each of these exits 1.
+- **Before connecting** it sends a plain `GET` with the token, so a problem is named: a bad token, a server
+  without the endpoint, or a proxy in between. It asks again once five tries in a row have failed. Only a refusal
+  that no retry can change stops the gateway (see **When it gives up**).
 - **Options travel as headers.** `--agent`, `--model`, `--effort`, `--mode`, `--permission-timeout` and `--auth-method` reach
   AgentRQ in the WebSocket handshake, along with the working directory every session runs in. AgentRQ applies them,
   and can change the model while running.
-- **Dropped connections resume.** The gateway reconnects with backoff (1 s doubling to 60 s), for as long as it
-  takes, and AgentRQ keeps the connection for two minutes. Within that time nothing is lost or repeated: each side
-  replays what the other had not acknowledged, up to 1,024 frames or 8 MiB.
+- **It goes on trying.** A server that is down, starting, answering 429 or 5xx, hanging, or behind a proxy that is,
+  is tried again for as long as the gateway runs: the waits double from 1 s to about a minute. A connection not
+  welcomed within 30 s is given up and tried again, and so is one whose server stops pinging for 75 s. The log
+  says once why AgentRQ cannot be reached, and when it answers again.
+- **When it gives up**, it says why and exits 1. AgentRQ itself has to say it: the token is not valid (401), the
+  workspace is archived or the token is another region's (403), or the two speak different ACP versions. "No access
+  to this workspace" (403), which is what a deleted workspace is answered with, is believed once it has been the
+  only answer for 10 minutes, since a server that is starting or being upgraded can answer it too.
+- **Dropped connections resume.** AgentRQ keeps a lost connection for two minutes. Within that time nothing is lost
+  or repeated: each side replays what the other had not acknowledged, up to 1,024 frames or 8 MiB.
 - **Longer outages keep the agent.** After a server restart, a deploy or an outage past those two minutes, AgentRQ
   starts a new connection, and the same agent process serves it: its `initialize` is answered from the agent's
   first handshake. The turn that was running goes on, and the agent notices nothing: the gateway keeps what the agent
@@ -353,7 +360,6 @@ directory and to keep the agent across a new connection (below).
 - **A login AgentRQ cannot run** (a terminal login) is run here when the gateway has a terminal — a shell, or
   agentrqd's browser terminal: the agent is stopped, logged in, started again, and the gateway reconnects. Without
   a terminal, or when the agent asks again straight after a login, it stops with AgentRQ's instructions.
-- **Errors that a retry cannot fix** (an agent that speaks a different ACP version) are printed and exit 1.
 - `--login`, `--logout`, `--list-models`, `--list-auth-methods` and `--agent-info` talk to the agent locally and
   exit; they never connect to AgentRQ. `--mcp-login` and `--mcp-logout` need no agent at all.
 - **MCP servers that need an OAuth login** get the token saved by `--mcp-login` as an `Authorization` header, which
