@@ -339,8 +339,9 @@ directory and to keep the agent across a new connection (below).
   and can change the model while running.
 - **It goes on trying.** A server that is down, starting, answering 429 or 5xx, hanging, or behind a proxy that is,
   is tried again for as long as the gateway runs: the waits double from 1 s to about a minute. A connection not
-  welcomed within 30 s is given up and tried again, and so is one whose server stops pinging for 75 s. The log
-  says once why AgentRQ cannot be reached, and when it answers again.
+  welcomed within 30 s is given up and tried again, and so is one whose server stops pinging for 75 s, or that
+  is silent for 5 minutes before its first ping. The log says once why AgentRQ cannot be reached, and when it
+  answers again.
 - **When it gives up**, it says why and exits 1. AgentRQ itself has to say it: the token is not valid (401), the
   workspace is archived or the token is another region's (403), or the two speak different ACP versions. "No access
   to this workspace" (403), which is what a deleted workspace is answered with, is believed once it has been the

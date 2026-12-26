@@ -2077,11 +2077,17 @@ describe("an AgentRQ that is away for a while", () => {
     expect(FakeSocket.instances).toHaveLength(2);
   });
 
-  it("a welcomed socket is not given up for being quiet, when its server does not ping", async () => {
+  it("a connection that goes silent before its first ping is given up after 5 minutes", async () => {
     const t = await connected();
-    await vi.advanceTimersByTimeAsync(10 * 60_000);
-    expect(FakeSocket.instances).toHaveLength(1);
-    expect(t.ws().closedWith).toBeUndefined();
+    const dead = t.ws();
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(dead.closedWith).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(printed()).toContain("Nothing heard from AgentRQ for 300 s; reconnecting.");
+    expect(dead.closedWith).toBe(1000);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(FakeSocket.instances).toHaveLength(2);
+    expect(t.ws().init.headers["X-AgentRQ-Resume"]).toBe("AB:0");
   });
 
   it("an upgrade that fails with an error and no close is tried again", async () => {
@@ -2098,7 +2104,7 @@ describe("an AgentRQ that is away for a while", () => {
     ping(); // before the welcome: not this connection's
     t.ws().open();
     t.ws().welcome();
-    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    await vi.advanceTimersByTimeAsync(4 * 60_000);
     expect(FakeSocket.instances).toHaveLength(1);
 
     for (let i = 0; i < 4; i++) {
@@ -2117,10 +2123,10 @@ describe("an AgentRQ that is away for a while", () => {
     expect(FakeSocket.instances).toHaveLength(2);
     expect(t.ws().init.headers["X-AgentRQ-Resume"]).toBe("AB:0");
 
-    // The new one is judged only once it has pinged.
+    // The new one has the longer wait until it has pinged.
     t.ws().open();
     t.ws().welcome({ resumed: true, received: 0 });
-    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    await vi.advanceTimersByTimeAsync(4 * 60_000);
     expect(FakeSocket.instances).toHaveLength(2);
   });
 });

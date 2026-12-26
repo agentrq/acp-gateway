@@ -87,6 +87,11 @@ const NO_ACCESS_MAX_GAP_MS = 2 * 60_000;
 const HANDSHAKE_TIMEOUT_MS = 30_000;
 /** AgentRQ pings every 25 s: after three of those unheard the connection is dead. */
 const SILENCE_MS = 75_000;
+/**
+ * A socket not pinged yet is given longer: a frame too large to arrive in time
+ * is resumed once, and the replay comes ahead of any ping.
+ */
+const UNPINGED_SILENCE_MS = 5 * 60_000;
 /** Where Node's WebSocket says that a ping arrived. */
 const PING_CHANNEL = "undici:websocket:ping";
 const SESSION_OPEN_WARN_MS = 15_000;
@@ -994,11 +999,10 @@ export async function runNative(o: NativeOptions): Promise<void> {
   };
   const ackTimer = setInterval(() => {
     // A connection that died without a close — the server or a proxy lost
-    // power, or hangs — is otherwise waited on for ever. Only a socket that has
-    // been pinged is judged: one carrying a frame too large to arrive in time
-    // is resumed once, and the replay comes ahead of any ping.
-    if (ready && pinged && now() - heardAt > SILENCE_MS) {
-      console.error(`[acp-gateway] Nothing heard from AgentRQ for ${SILENCE_MS / 1000} s; reconnecting.`);
+    // power, or hangs — is otherwise waited on for ever.
+    const quiet = pinged ? SILENCE_MS : UNPINGED_SILENCE_MS;
+    if (ready && now() - heardAt > quiet) {
+      console.error(`[acp-gateway] Nothing heard from AgentRQ for ${quiet / 1000} s; reconnecting.`);
       return lost(socket!, 1006, "silent");
     }
     if (unacked > 0) sendAck();
