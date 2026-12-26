@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { channel } from "node:diagnostics_channel";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { nativeSupported, runNative, type NativeOptions } from "../native.js";
@@ -968,50 +969,51 @@ describe("runNative", () => {
     expect(t.exit).not.toHaveBeenCalled();
   });
 
-  it("an old server without the endpoint is named, not retried for ever", async () => {
-    const t = await start({ fetchImpl: status(404) as any });
+  it("a bad token is reported with the server's reason, and given up on at once", async () => {
+    const t = await start({ fetchImpl: status(401, "not a workspace access token\n") as any });
     await t.done;
-    expect(printed()).toContain(
-      "this AgentRQ server does not offer ACP v1 (HTTP 404); update the server",
-    );
+    expect(printed()).toContain("AgentRQ refused the workspace token (HTTP 401): not a workspace access token. Giving up");
     expect(t.exit).toHaveBeenCalledWith(1);
-    expect(FakeSocket.instances).toHaveLength(0);
     expect(t.spawnImpl).not.toHaveBeenCalled();
   });
 
-  it("a bad token is reported with the server's reason", async () => {
-    const t = await start({ fetchImpl: status(401, "not a workspace access token\n") as any });
+  it.each([
+    ["workspace is archived", "unarchive the workspace"],
+    ["wrong region: this token is from another region (eu): use https://eu.example.com", "point .mcp.json (or --acp-url) at the URL it names"],
+  ])("a 403 saying %s is given up on at once", async (body, advice) => {
+    const t = await start({ fetchImpl: status(403, body) as any });
     await t.done;
-    expect(printed()).toContain("AgentRQ refused the workspace token (HTTP 401): not a workspace access token");
+    expect(printed()).toContain(`(HTTP 403): ${body}. Giving up: ${advice}, then start acp-gateway again.`);
     expect(t.exit).toHaveBeenCalledWith(1);
   });
 
-  it("a forbidden workspace is reported even without a body", async () => {
-    const t = await start({ fetchImpl: status(403) as any });
-    await t.done;
-    expect(printed()).toMatch(/refused the workspace token \(HTTP 403\)$/m);
-  });
-
-  it("a proxy that does not pass the upgrade is reported", async () => {
-    const t = await start({ fetchImpl: status(400, "Bad Request") as any });
-    await t.done;
-    expect(printed()).toContain("https://h/api/acp/v1 answered HTTP 400 instead of offering a WebSocket upgrade: Bad Request");
-    expect(printed()).toContain("must pass Upgrade for /api/acp/");
-    expect(t.exit).toHaveBeenCalledWith(1);
-
-    const bare = await start({ fetchImpl: status(502) as any });
-    await bare.done;
-    expect(printed()).toContain("answered HTTP 502 instead of offering a WebSocket upgrade. A proxy");
+  it.each([
+    [404, "404 page not found", "does not offer ACP v1 (update the server), or a proxy has no server to send to yet"],
+    [503, "Service Unavailable", "answers HTTP 503"],
+    [502, "<html><h1>502 Bad Gateway</h1></html>", "answers HTTP 502"],
+    [500, "", "answers HTTP 500"],
+    [429, "ip ratelimited", "answers HTTP 429"],
+    [400, "Bad Request", "Bad Request. A proxy in front of AgentRQ must pass Upgrade for /api/acp/"],
+    [401, "Authorization Required", "answers HTTP 401"],
+    [403, "license has expired", "answers HTTP 403"],
+    [403, "", "answers HTTP 403"],
+  ])("HTTP %i (%s) is said, and tried again", async (code, body, said) => {
+    const t = await start({ fetchImpl: status(code, body) as any });
+    expect(printed()).toContain(said);
+    expect(printed()).toContain("Trying again until AgentRQ answers.");
+    expect(FakeSocket.instances).toHaveLength(1);
+    expect(t.children).toHaveLength(1);
+    expect(t.exit).not.toHaveBeenCalled();
   });
 
   it("a body that cannot be read is treated as empty", async () => {
-    const res = { status: 401, text: () => Promise.reject(new Error("aborted")) };
+    const res = { status: 503, text: () => Promise.reject(new Error("aborted")) };
     const t = await start({ fetchImpl: vi.fn(async () => res) as any });
-    await t.done;
-    expect(printed()).toMatch(/\(HTTP 401\)$/m);
+    expect(printed()).toContain("answers HTTP 503 instead of offering a WebSocket upgrade. Trying again");
+    expect(t.exit).not.toHaveBeenCalled();
   });
 
-  it("five reconnects without a welcome run the preflight again", async () => {
+  it("five reconnects without a welcome run the preflight again, and before every try after", async () => {
     const fetchImpl = status(426);
     const t = await start({ fetchImpl: fetchImpl as any });
     for (let i = 0; i < 4; i++) {
@@ -1020,13 +1022,15 @@ describe("runNative", () => {
     }
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     t.ws().drop(1006);
-    fetchImpl.mockImplementation(async () => new Response(null, { status: 404 }));
     await vi.advanceTimersByTimeAsync(16_000);
-    await t.done;
     expect(fetchImpl).toHaveBeenCalledTimes(2);
-    expect(printed()).toContain("does not offer ACP v1 (HTTP 404)");
+    t.ws().drop(1006);
+    fetchImpl.mockImplementation(async () => new Response("not a workspace access token", { status: 401 }));
+    await vi.advanceTimersByTimeAsync(32_000);
+    await t.done;
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
     expect(t.exit).toHaveBeenCalledWith(1);
-    expect(FakeSocket.instances).toHaveLength(5);
+    expect(FakeSocket.instances).toHaveLength(6);
   });
 
   it("a preflight that passes goes on to reconnect", async () => {
@@ -1911,3 +1915,218 @@ describe("runNative", () => {
 });
 
 
+
+describe("an AgentRQ that is away for a while", () => {
+  /** Fails whatever socket is open, then waits for the next one; the wait it took, in ms. */
+  const failAndWait = async () => {
+    const before = FakeSocket.instances.length;
+    FakeSocket.instances[before - 1].drop(1006);
+    let waited = 0;
+    while (FakeSocket.instances.length === before && waited < 300_000) {
+      await vi.advanceTimersByTimeAsync(500);
+      waited += 500;
+    }
+    return waited;
+  };
+
+  it("is tried for as long as it takes, with waits growing to a minute, and connected to again", async () => {
+    const fetchImpl = status(503, "Service Unavailable");
+    const t = await connected();
+    t.ws().drop(1001, "server shutting down");
+    await vi.advanceTimersByTimeAsync(1000);
+    t.fetchImpl.mockImplementation(fetchImpl);
+    const waits: number[] = [];
+    for (let i = 0; i < 30; i++) waits.push(await failAndWait());
+    expect(waits.slice(0, 5)).toEqual([2000, 4000, 8000, 16_000, 32_000]);
+    expect(Math.max(...waits)).toBe(60_000);
+    expect(t.exit).not.toHaveBeenCalled();
+    // Said once, not at every try.
+    expect(printed().match(/answers HTTP 503/g)).toHaveLength(1);
+
+    t.ws().open();
+    t.ws().welcome({ resumed: true, received: 0 });
+    expect(printed()).toContain("AgentRQ answers again.");
+    expect(t.children).toHaveLength(1);
+  });
+
+  it("names why it cannot be reached, once for as long as the reason holds", async () => {
+    const refused = Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } });
+    const t = await start({ fetchImpl: vi.fn(async () => Promise.reject(refused)) as any });
+    for (let i = 0; i < 8; i++) await failAndWait();
+    expect(printed().match(/cannot be reached at https:\/\/h\/api\/acp\/v1 \(ECONNREFUSED\)/g)).toHaveLength(1);
+    expect(t.exit).not.toHaveBeenCalled();
+  });
+
+  it("says the new reason when why it cannot be reached changes", async () => {
+    const failing = (code: string) => async () => Promise.reject(Object.assign(new TypeError("fetch failed"), { cause: { code } }));
+    const t = await start({ fetchImpl: vi.fn(failing("ECONNREFUSED")) as any });
+    t.fetchImpl.mockImplementation(failing("CERT_HAS_EXPIRED"));
+    for (let i = 0; i < 6; i++) await failAndWait();
+    expect(printed()).toContain("(ECONNREFUSED)");
+    expect(printed()).toContain("(CERT_HAS_EXPIRED)");
+  });
+
+  it.each([
+    ["the machine slept", 60 * 60_000],
+    ["the clock was set back", -60 * 60_000],
+  ])("\"no access\" does not count the time %s", async (_, jump) => {
+    const noAccess = async () => new Response("no access to this workspace", { status: 403 });
+    const t = await start({ fetchImpl: vi.fn(noAccess) as any });
+    for (let i = 0; i < 5; i++) await failAndWait();
+    vi.setSystemTime(Date.now() + jump);
+    for (let i = 0; i < 3; i++) await failAndWait();
+    expect(t.exit).not.toHaveBeenCalled();
+  });
+
+  it("\"no access\" adds nothing for a machine that sleeps again and again", async () => {
+    const noAccess = async () => new Response("no access to this workspace", { status: 403 });
+    const t = await start({ fetchImpl: vi.fn(noAccess) as any });
+    for (let i = 0; i < 5; i++) await failAndWait();
+    for (let i = 0; i < 6; i++) {
+      vi.setSystemTime(Date.now() + 15 * 60_000);
+      await failAndWait();
+    }
+    expect(t.exit).not.toHaveBeenCalled();
+  });
+
+  it("names a failure that has no code, and one that is no Error", async () => {
+    await start({ fetchImpl: vi.fn(async () => Promise.reject(new Error("The operation timed out"))) as any });
+    expect(printed()).toContain("(The operation timed out)");
+    process.emit("SIGTERM");
+    await start({ fetchImpl: vi.fn(async () => Promise.reject("boom")) as any });
+    expect(printed()).toContain("(boom)");
+  });
+
+  it("\"no access\" is believed once it has been the answer for ten minutes", async () => {
+    const t = await start({ fetchImpl: status(403, "no access to this workspace\n") as any });
+    expect(printed()).toContain("A server that is starting can say so too, so this is given 10 minutes");
+    const began = Date.now();
+    let ended = 0;
+    t.exit.mockImplementation(() => (ended = Date.now() - began));
+    while (!t.isDone() && Date.now() - began < 20 * 60_000) await failAndWait();
+    expect(ended).toBeGreaterThanOrEqual(10 * 60_000);
+    expect(ended).toBeLessThan(12 * 60_000);
+    expect(printed()).toContain("no access to this workspace. Giving up: check that the workspace exists");
+    expect(t.exit).toHaveBeenCalledWith(1);
+  });
+
+  it.each([
+    ["another answer", async () => new Response(null, { status: 503 })],
+    ["no answer", async () => Promise.reject(new Error("ECONNRESET"))],
+  ])("\"no access\" is counted afresh after %s", async (_, between) => {
+    const noAccess = async () => new Response("no access to this workspace", { status: 403 });
+    const t = await start({ fetchImpl: vi.fn(noAccess) as any });
+    const run = async (ms: number) => {
+      const began = Date.now();
+      while (Date.now() - began < ms) await failAndWait();
+    };
+    await run(9 * 60_000);
+    t.fetchImpl.mockImplementation(between as any);
+    await run(2 * 60_000);
+    t.fetchImpl.mockImplementation(noAccess);
+    await run(9 * 60_000);
+    expect(t.exit).not.toHaveBeenCalled();
+  });
+
+  it("\"no access\" is counted afresh after a welcome", async () => {
+    const t = await start({ fetchImpl: status(403, "no access to this workspace") as any });
+    const run = async (ms: number) => {
+      const began = Date.now();
+      while (Date.now() - began < ms) await failAndWait();
+    };
+    await run(9 * 60_000);
+    t.ws().open();
+    t.ws().welcome();
+    await run(9 * 60_000);
+    expect(t.exit).not.toHaveBeenCalled();
+  });
+
+  it("says so when the GET passes and the socket still never comes up", async () => {
+    await start();
+    for (let i = 0; i < 5; i++) await failAndWait();
+    // One passing GET with a failing socket is also how an outage that has just ended looks.
+    expect(printed()).not.toContain("no WebSocket comes up");
+    for (let i = 0; i < 3; i++) await failAndWait();
+    expect(printed().match(/no WebSocket comes up/g)).toHaveLength(1);
+  });
+
+  it("does not say the socket never comes up of an outage that has just ended", async () => {
+    const t = await start({ fetchImpl: status(503) as any });
+    for (let i = 0; i < 8; i++) await failAndWait();
+    t.fetchImpl.mockImplementation(async () => new Response(null, { status: 426 }));
+    await failAndWait();
+    t.ws().open();
+    t.ws().welcome();
+    expect(printed()).not.toContain("no WebSocket comes up");
+    expect(printed()).toContain("AgentRQ answers again.");
+  });
+
+  it("a socket never welcomed is given up after 30 s and tried again", async () => {
+    const t = await start();
+    const hung = t.ws();
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(hung.closedWith).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(hung.closedWith).toBe(1000);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(FakeSocket.instances).toHaveLength(2);
+    // What the old one says afterwards is nobody's.
+    hung.welcome();
+    hung.drop(1006);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(FakeSocket.instances).toHaveLength(2);
+  });
+
+  it("a connection that goes silent before its first ping is given up after 5 minutes", async () => {
+    const t = await connected();
+    const dead = t.ws();
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(dead.closedWith).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(printed()).toContain("Nothing heard from AgentRQ for 300 s; reconnecting.");
+    expect(dead.closedWith).toBe(1000);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(FakeSocket.instances).toHaveLength(2);
+    expect(t.ws().init.headers["X-AgentRQ-Resume"]).toBe("AB:0");
+  });
+
+  it("an upgrade that fails with an error and no close is tried again", async () => {
+    const t = await start();
+    t.ws().onerror?.({});
+    await vi.advanceTimersByTimeAsync(1001);
+    expect(FakeSocket.instances).toHaveLength(2);
+    expect(t.exit).not.toHaveBeenCalled();
+  });
+
+  it("a connection whose pings stop is given up, and resumed on a new one", async () => {
+    const ping = () => channel("undici:websocket:ping").publish({});
+    const t = await start();
+    ping(); // before the welcome: not this connection's
+    t.ws().open();
+    t.ws().welcome();
+    await vi.advanceTimersByTimeAsync(4 * 60_000);
+    expect(FakeSocket.instances).toHaveLength(1);
+
+    for (let i = 0; i < 4; i++) {
+      ping();
+      await vi.advanceTimersByTimeAsync(60_000);
+    }
+    t.ws().receive(JSON.stringify({ agentrqBridge: "ack", received: 0 }));
+    await vi.advanceTimersByTimeAsync(75_000);
+    expect(FakeSocket.instances).toHaveLength(1);
+
+    const dead = t.ws();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(printed()).toContain("Nothing heard from AgentRQ for 75 s; reconnecting.");
+    expect(dead.closedWith).toBe(1000);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(FakeSocket.instances).toHaveLength(2);
+    expect(t.ws().init.headers["X-AgentRQ-Resume"]).toBe("AB:0");
+
+    // The new one has the longer wait until it has pinged.
+    t.ws().open();
+    t.ws().welcome({ resumed: true, received: 0 });
+    await vi.advanceTimersByTimeAsync(4 * 60_000);
+    expect(FakeSocket.instances).toHaveLength(2);
+  });
+});
