@@ -472,6 +472,10 @@ describe("preflightVerdict", () => {
     for (const status of [200, 301, 400, 404, 408, 421, 429, 500, 502, 503, 504]) expect(kind(status)).toBe("later");
   });
 
+  it.each([401, 403, 429])("does not put HTTP %i down to the upgrade", (status) => {
+    expect(preflightVerdict(url, status, "", "no").message).not.toContain("pass Upgrade");
+  });
+
   it("shows no more of a page than a log line needs", () => {
     const { message } = preflightVerdict(url, 502, "", `<html>\n  <body>${"x".repeat(1000)}</body>`);
     expect(message).toContain("<html> <body>xxx");

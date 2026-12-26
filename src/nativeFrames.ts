@@ -337,6 +337,8 @@ export interface Verdict {
   kind: "ok" | "never" | "unsure" | "later";
   /** What to tell the operator. */
   message: string;
+  /** What the operator can do about a refusal. */
+  advice?: string;
 }
 
 /** As much of an answer's body as a log line needs: a proxy answers a page. */
@@ -349,12 +351,20 @@ export function preflightVerdict(url: string, status: number, authenticate: stri
   // AgentRQ's own refusals, told by their words: a proxy, a firewall or a
   // locked licence answers 401 or 403 too, and those pass.
   const badToken = status === 401 && (authenticate.includes('realm="agentrq"') || shown === "not a workspace access token");
-  const forGood = status === 403 && (shown === "workspace is archived" || shown.includes("from another region"));
-  if (badToken || forGood) {
-    return { kind: "never", message: `AgentRQ refused the workspace token (HTTP ${status})${said}` };
+  const refused = `AgentRQ refused the workspace token (HTTP ${status})${said}`;
+  if (badToken) return { kind: "never", message: refused, advice: "put the workspace's current token in .mcp.json" };
+  if (status === 403 && shown === "workspace is archived") {
+    return { kind: "never", message: refused, advice: "unarchive the workspace" };
+  }
+  if (status === 403 && shown.includes("from another region")) {
+    return { kind: "never", message: refused, advice: "point .mcp.json at the URL it names" };
   }
   if (status === 403 && shown === "no access to this workspace") {
-    return { kind: "unsure", message: `AgentRQ refused the workspace token (HTTP 403)${said}` };
+    return {
+      kind: "unsure",
+      message: refused,
+      advice: "check that the workspace exists and that .mcp.json has its current token",
+    };
   }
   if (status === 404) {
     return {
@@ -362,7 +372,8 @@ export function preflightVerdict(url: string, status: number, authenticate: stri
       message: `${url} answers HTTP 404: this AgentRQ server does not offer ACP v1 (update the server), or a proxy has no server to send to yet`,
     };
   }
-  const hint = status < 500 && status !== 429 ? ". A proxy in front of AgentRQ must pass Upgrade for /api/acp/" : "";
+  // A sign-in wall, a locked licence or a rate limit is not about the upgrade.
+  const hint = status < 500 && ![401, 403, 429].includes(status) ? ". A proxy in front of AgentRQ must pass Upgrade for /api/acp/" : "";
   return { kind: "later", message: `${url} answers HTTP ${status} instead of offering a WebSocket upgrade${said}${hint}` };
 }
 

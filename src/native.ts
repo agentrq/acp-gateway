@@ -78,6 +78,11 @@ const PREFLIGHT_AFTER_CLOSES = 5;
 const PREFLIGHT_TIMEOUT_MS = 15_000;
 /** How long "no access to this workspace" has to be the answer before it is believed. */
 const NO_ACCESS_GIVE_UP_MS = 10 * 60_000;
+/**
+ * The most one gap between two such answers counts towards that: longer than
+ * the slowest try, so only a sleeping machine or a clock set forward is cut.
+ */
+const NO_ACCESS_MAX_GAP_MS = 2 * 60_000;
 /** How long a socket has to be welcomed in; without this a silent server holds it for minutes. */
 const HANDSHAKE_TIMEOUT_MS = 30_000;
 /** AgentRQ pings every 25 s: after three of those unheard the connection is dead. */
@@ -226,8 +231,11 @@ export async function runNative(o: NativeOptions): Promise<void> {
   let agentFresh = true;
   let attempt = 0;
   let closesWithoutWelcome = 0;
-  /** Since when AgentRQ has answered "no access to this workspace", and nothing else. */
-  let noAccessSince: number | undefined;
+  /**
+   * How long AgentRQ has answered "no access to this workspace" and nothing
+   * else, and when it last did.
+   */
+  let noAccess: { lasted: number; at: number } | undefined;
   /** Whether the last preflight passed with the socket already failing. */
   let getPassed = false;
   /** What was last said of why AgentRQ cannot be reached, so it is said once. */
@@ -454,17 +462,17 @@ export async function runNative(o: NativeOptions): Promise<void> {
         signal: AbortSignal.timeout(PREFLIGHT_TIMEOUT_MS),
       });
     } catch (err) {
-      noAccessSince = undefined;
+      noAccess = undefined;
       getPassed = false;
       const cause = (err as { cause?: { code?: string } }).cause?.code;
       const why = cause ?? (err instanceof Error ? err.message : String(err));
-      if (!stopped) sayOutage("unreachable", `AgentRQ cannot be reached at ${url} (${why})`);
+      if (!stopped) sayOutage(`unreachable ${why}`, `AgentRQ cannot be reached at ${url} (${why})`);
       return true;
     }
     const body = await res.text().catch(() => "");
     if (stopped) return false;
     const verdict = preflightVerdict(url, res.status, res.headers?.get("www-authenticate") ?? "", body);
-    if (verdict.kind !== "unsure") noAccessSince = undefined;
+    if (verdict.kind !== "unsure") noAccess = undefined;
     if (verdict.kind === "ok") {
       // A socket failed after the last GET passed too: nothing else would say
       // so. The first pass alone is how an outage that has just ended looks.
@@ -483,8 +491,10 @@ export async function runNative(o: NativeOptions): Promise<void> {
       return true;
     }
     if (verdict.kind === "unsure") {
-      noAccessSince ??= now();
-      if (now() - noAccessSince < NO_ACCESS_GIVE_UP_MS) {
+      const at = now();
+      const gap = noAccess ? Math.min(Math.max(at - noAccess.at, 0), NO_ACCESS_MAX_GAP_MS) : 0;
+      noAccess = { lasted: (noAccess?.lasted ?? 0) + gap, at };
+      if (noAccess.lasted < NO_ACCESS_GIVE_UP_MS) {
         sayOutage(
           "no access",
           `${verdict.message}. A server that is starting can say so too, so this is given ${NO_ACCESS_GIVE_UP_MS / 60_000} minutes`,
@@ -492,9 +502,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
         return true;
       }
     }
-    console.error(
-      `[acp-gateway] ${verdict.message}. Giving up: check that the workspace exists and that .mcp.json has its current token, then start acp-gateway again.`,
-    );
+    console.error(`[acp-gateway] ${verdict.message}. Giving up: ${verdict.advice}, then start acp-gateway again.`);
     stop(1);
     return false;
   };
@@ -986,8 +994,9 @@ export async function runNative(o: NativeOptions): Promise<void> {
   };
   const ackTimer = setInterval(() => {
     // A connection that died without a close — the server or a proxy lost
-    // power, or hangs — is otherwise waited on for ever. Only a server whose
-    // pings arrive is judged by them.
+    // power, or hangs — is otherwise waited on for ever. Only a socket that has
+    // been pinged is judged: one carrying a frame too large to arrive in time
+    // is resumed once, and the replay comes ahead of any ping.
     if (ready && pinged && now() - heardAt > SILENCE_MS) {
       console.error(`[acp-gateway] Nothing heard from AgentRQ for ${SILENCE_MS / 1000} s; reconnecting.`);
       return lost(socket!, 1006, "silent");
@@ -1167,7 +1176,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
       case "welcome": {
         closesWithoutWelcome = 0;
         attempt = 0;
-        noAccessSince = undefined;
+        noAccess = undefined;
         getPassed = false;
         if (outage !== undefined) console.error("[acp-gateway] AgentRQ answers again.");
         outage = undefined;

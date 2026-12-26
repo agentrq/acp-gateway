@@ -978,12 +978,12 @@ describe("runNative", () => {
   });
 
   it.each([
-    ["workspace is archived"],
-    ["wrong region: this token is from another region (eu): use https://eu.example.com"],
-  ])("a 403 saying %s is given up on at once", async (body) => {
+    ["workspace is archived", "unarchive the workspace"],
+    ["wrong region: this token is from another region (eu): use https://eu.example.com", "point .mcp.json at the URL it names"],
+  ])("a 403 saying %s is given up on at once", async (body, advice) => {
     const t = await start({ fetchImpl: status(403, body) as any });
     await t.done;
-    expect(printed()).toContain(`(HTTP 403): ${body}`);
+    expect(printed()).toContain(`(HTTP 403): ${body}. Giving up: ${advice}, then start acp-gateway again.`);
     expect(t.exit).toHaveBeenCalledWith(1);
   });
 
@@ -1954,6 +1954,27 @@ describe("an AgentRQ that is away for a while", () => {
     const t = await start({ fetchImpl: vi.fn(async () => Promise.reject(refused)) as any });
     for (let i = 0; i < 8; i++) await failAndWait();
     expect(printed().match(/cannot be reached at https:\/\/h\/api\/acp\/v1 \(ECONNREFUSED\)/g)).toHaveLength(1);
+    expect(t.exit).not.toHaveBeenCalled();
+  });
+
+  it("says the new reason when why it cannot be reached changes", async () => {
+    const failing = (code: string) => async () => Promise.reject(Object.assign(new TypeError("fetch failed"), { cause: { code } }));
+    const t = await start({ fetchImpl: vi.fn(failing("ECONNREFUSED")) as any });
+    t.fetchImpl.mockImplementation(failing("CERT_HAS_EXPIRED"));
+    for (let i = 0; i < 6; i++) await failAndWait();
+    expect(printed()).toContain("(ECONNREFUSED)");
+    expect(printed()).toContain("(CERT_HAS_EXPIRED)");
+  });
+
+  it.each([
+    ["the machine slept", 60 * 60_000],
+    ["the clock was set back", -60 * 60_000],
+  ])("\"no access\" does not count the time %s", async (_, jump) => {
+    const noAccess = async () => new Response("no access to this workspace", { status: 403 });
+    const t = await start({ fetchImpl: vi.fn(noAccess) as any });
+    for (let i = 0; i < 5; i++) await failAndWait();
+    vi.setSystemTime(Date.now() + jump);
+    for (let i = 0; i < 3; i++) await failAndWait();
     expect(t.exit).not.toHaveBeenCalled();
   });
 
