@@ -338,7 +338,7 @@ directory and to keep the agent across a new connection (below).
   AgentRQ in the WebSocket handshake, along with the working directory every session runs in. AgentRQ applies them,
   and can change the model while running.
 - **It goes on trying.** A server that is down, starting, answering 429 or 5xx, hanging, or behind a proxy that is,
-  is tried again for as long as the gateway runs: the waits double from 1 s to about a minute. A connection not
+  is tried again for as long as the gateway runs: the waits double from 1 s to about half a minute. A connection not
   welcomed within 30 s is given up and tried again, and so is one whose server stops pinging for 75 s, or that
   is silent for 5 minutes before its first ping. The log says once why AgentRQ cannot be reached, and when it
   answers again.

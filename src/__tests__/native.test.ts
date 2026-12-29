@@ -1969,7 +1969,7 @@ describe("an AgentRQ that is away for a while", () => {
     return waited;
   };
 
-  it("is tried for as long as it takes, with waits growing to a minute, and connected to again", async () => {
+  it("is tried for as long as it takes, with waits growing to half a minute, and connected to again", async () => {
     const fetchImpl = status(503, "Service Unavailable");
     const t = await connected();
     t.ws().drop(1001, "server shutting down");
@@ -1977,8 +1977,8 @@ describe("an AgentRQ that is away for a while", () => {
     t.fetchImpl.mockImplementation(fetchImpl);
     const waits: number[] = [];
     for (let i = 0; i < 30; i++) waits.push(await failAndWait());
-    expect(waits.slice(0, 5)).toEqual([2000, 4000, 8000, 16_000, 32_000]);
-    expect(Math.max(...waits)).toBe(60_000);
+    expect(waits.slice(0, 5)).toEqual([2000, 4000, 8000, 16_000, 30_000]);
+    expect(Math.max(...waits)).toBe(30_000);
     expect(t.exit).not.toHaveBeenCalled();
     // Said once, not at every try.
     expect(printed().match(/answers HTTP 503/g)).toHaveLength(1);
