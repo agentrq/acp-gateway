@@ -357,6 +357,9 @@ directory and to keep the agent across a new connection (below).
   AgentRQ starts it with) goes to the session that task already had, under whatever id the new connection gave it.
   The agent is identified to AgentRQ by `X-AgentRQ-Agent-Instance`, which stays the same for as long as it runs.
   A gateway started by `agentrqd` also sends its session there, as `X-AgentRQ-Machine-Session`, from `AGENTRQ_MACHINE_SESSION`, which the agent does not inherit.
+- **A command Stop left running is named.** codex-acp can lose sight of a command that still runs, and Stop then ends
+  the turn but not the command. The gateway adds a line with that command to the stopped turn's reply. It ends
+  nothing itself: it cannot tell the command's process from those of other sessions.
 - **A dead agent is restarted** after 2 s, doubling to a minute. After five exits within five minutes the gateway
   gives up and exits 1 with the agent's last output.
 - **A login AgentRQ cannot run** (a terminal login) is run here when the gateway has a terminal — a shell, or
