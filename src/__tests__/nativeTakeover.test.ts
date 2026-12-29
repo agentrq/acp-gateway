@@ -730,7 +730,7 @@ describe("a command Stop left running", () => {
     await promptedTo(CODEX);
     await agent(runs("a"), runs("b", "make test"), ends("b", "completed"), stopped);
     expect(texts()).toEqual([
-      "\n\n⚠️ The turn was stopped, but this command was not ended and may still be running on the machine:\n\n```\nsleep 60\n```",
+      "\n\n⚠️ The turn was stopped, but the agent did not say that this command ended. It may still be running on the machine:\n\n```\nsleep 60\n```",
     ]);
     expect(server().acp().at(-1)).toEqual(stopped);
   });
@@ -739,6 +739,26 @@ describe("a command Stop left running", () => {
     await promptedTo(CODEX);
     await agent(runs("a"), ends("a"), stopped);
     expect(texts()).toEqual([]);
+  });
+
+  it("is known by its approval request when the agent shows it as a search", async () => {
+    await promptedTo(CODEX);
+    const search = (id: string) =>
+      update("S1", "tool_call", { toolCallId: id, kind: "search", title: `Search for '${id}'`, status: "in_progress" });
+    const approval = (id: number, call: string, sessionId = "S1") => ({
+      jsonrpc: "2.0",
+      id,
+      method: "session/request_permission",
+      params: {
+        sessionId,
+        toolCall: { toolCallId: call, title: `Search for '${call}'`, rawInput: { command: `rg ${call} /` }, kind: "execute", status: "pending" },
+      },
+    });
+    await agent(search("a"), approval(7, "a"), search("b"), approval(8, "b"), ends("b"), approval(9, "c", "S9"), stopped);
+    expect(texts()).toHaveLength(1);
+    expect(texts()[0]).toContain("```\nSearch for 'a'\n```");
+    expect(texts()[0]).not.toContain("'b'");
+    expect(texts()[0]).not.toContain("'c'");
   });
 
   it("is told of commands only, and only of this turn's session", async () => {

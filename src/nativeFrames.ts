@@ -332,10 +332,13 @@ export function noteCommand(commands: Map<string, string>, update: Record<string
   if (typeof update.toolCallId !== "string") return;
   if (update.status === "completed" || update.status === "failed") {
     commands.delete(update.toolCallId);
-  } else if (update.kind === "execute" && update.status === "in_progress") {
+  } else if (update.status === "in_progress") {
     const command = (update.rawInput as { command?: unknown } | null | undefined)?.command;
-    if (typeof command !== "string" || !command) return;
-    commands.set(update.toolCallId, typeof update.title === "string" && update.title ? update.title : command);
+    const ran = update.kind === "execute" && typeof command === "string" ? command : "";
+    // A command that reads or searches is shown as that, without the command itself.
+    if (!ran && update.name !== "exec_command") return;
+    const shown = (typeof update.title === "string" && update.title) || ran;
+    if (shown) commands.set(update.toolCallId, shown);
   }
 }
 
@@ -349,8 +352,9 @@ export function commandsLeftNote(result: unknown, commands: ReadonlyMap<string, 
     return `${fence}\n${text}\n${fence}`;
   });
   const more = commands.size - shown.length;
-  const what = commands.size === 1 ? "this command was" : "these commands were";
-  return `\n\n⚠️ The turn was stopped, but ${what} not ended and may still be running on the machine:\n\n${shown.join("\n\n")}${more > 0 ? `\n\nand ${more} more` : ""}`;
+  // Only that no end was reported is known: one that ended just as the turn did may be told of too.
+  const what = commands.size === 1 ? "this command ended. It" : "these commands ended. They";
+  return `\n\n⚠️ The turn was stopped, but the agent did not say that ${what} may still be running on the machine:\n\n${shown.join("\n\n")}${more > 0 ? `\n\nand ${more} more` : ""}`;
 }
 
 /** Reconnect delay: one second doubling to a minute, with ±20% jitter so many bridges do not reconnect in step. */

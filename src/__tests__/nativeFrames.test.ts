@@ -506,6 +506,15 @@ describe("commands a stopped turn left running", () => {
     expect([...commands.keys()]).toEqual(["b"]);
   });
 
+  it("keeps a command shown as a read or a search, but no other such call", () => {
+    const commands = new Map<string, string>();
+    const search = { sessionUpdate: "tool_call", kind: "search", status: "in_progress", title: "Search for 'foo' in /" };
+    noteCommand(commands, { ...search, toolCallId: "a", name: "exec_command" });
+    noteCommand(commands, { ...search, toolCallId: "b" });
+    noteCommand(commands, { ...search, toolCallId: "c", name: "exec_command", title: undefined });
+    expect([...commands]).toEqual([["a", "Search for 'foo' in /"]]);
+  });
+
   it("says nothing without a stop or without a command", () => {
     expect(commandsLeftNote(cancelled, new Map())).toBeUndefined();
     expect(commandsLeftNote({ stopReason: "end_turn" }, new Map([["a", "ls"]]))).toBeUndefined();
@@ -514,7 +523,7 @@ describe("commands a stopped turn left running", () => {
 
   it("shows a few, shortened, in fences the command cannot close", () => {
     const note = commandsLeftNote(cancelled, new Map(["echo ```x```", "y".repeat(400), "3", "4", "5", "6", "7"].map((c, i) => [String(i), c])))!;
-    expect(note).toContain("these commands were not ended");
+    expect(note).toContain("did not say that these commands ended. They may still be running");
     expect(note).toContain("````\necho ```x```\n````");
     expect(note).toContain(`${"y".repeat(300)}…\n`);
     expect(note.endsWith("```\n5\n```\n\nand 2 more")).toBe(true);

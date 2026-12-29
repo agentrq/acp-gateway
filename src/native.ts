@@ -734,6 +734,10 @@ export async function runNative(o: NativeOptions): Promise<void> {
       if (shape.method === "session/request_permission") {
         const tc = shape.params?.toolCall as { toolCallId?: string; title?: string; name?: string } | undefined;
         const toolCallId = typeof tc?.toolCallId === "string" ? tc.toolCallId : undefined;
+        // Codex may show a command as a search and name the command itself only here.
+        if (tc && turn && turn.answer === undefined && shape.params?.sessionId === turn.sessionId) {
+          noteCommand(turn.commands, { ...tc, sessionUpdate: "tool_call", status: "in_progress" });
+        }
         const rawTitle =
           (typeof tc?.title === "string" && tc.title) ||
           (typeof tc?.name === "string" && tc.name) ||
