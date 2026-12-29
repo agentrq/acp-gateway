@@ -357,9 +357,9 @@ export function commandsLeftNote(result: unknown, commands: ReadonlyMap<string, 
   return `\n\n⚠️ The turn was stopped, but the agent did not say that ${what} may still be running on the machine:\n\n${shown.join("\n\n")}${more > 0 ? `\n\nand ${more} more` : ""}`;
 }
 
-/** Reconnect delay: one second doubling to a minute, with ±20% jitter so many bridges do not reconnect in step. */
+/** Reconnect delay: one second doubling to half a minute, with ±20% jitter so many bridges do not reconnect in step. */
 export function backoffMs(attempt: number, random: () => number = Math.random): number {
-  const base = Math.min(1000 * 2 ** attempt, 60_000);
+  const base = Math.min(1000 * 2 ** attempt, 30_000);
   return Math.round(base * (0.8 + 0.4 * random()));
 }
 
