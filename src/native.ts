@@ -772,11 +772,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
       const closedSession = closingSessions.get(idKey);
       if (closedSession !== undefined) {
         closingSessions.delete(idKey);
-        const srv = toServerSession.get(closedSession);
-        if (srv !== undefined) {
-          toServerSession.delete(closedSession);
-          toAgentSession.delete(srv);
-        }
+        dropNames(closedSession);
       }
       if (shape.id === initRequestId) {
         if (shape.result !== undefined) {
@@ -981,13 +977,19 @@ export async function runNative(o: NativeOptions): Promise<void> {
     turn = undefined;
   };
 
-  /** Forgets the name AgentRQ's earlier connection had for a session. */
+  /**
+   * Drops every name AgentRQ has had for a session: a connection that opened
+   * two for one task gave it both, and `toServerSession` holds only the last.
+   */
+  const dropNames = (agentSide: string) => {
+    toServerSession.delete(agentSide);
+    for (const [serverSide, s] of toAgentSession) if (s === agentSide) toAgentSession.delete(serverSide);
+  };
+
+  /** Forgets the names AgentRQ's earlier connection had for a session. */
   const forgetSession = (agentSide: string) => {
     sessionsInUse.delete(agentSide);
-    const serverSide = toServerSession.get(agentSide);
-    if (serverSide === undefined) return;
-    toServerSession.delete(agentSide);
-    toAgentSession.delete(serverSide);
+    dropNames(agentSide);
   };
 
   const takesOver = () => socket?.protocol === TAKEOVER_SUBPROTOCOL;

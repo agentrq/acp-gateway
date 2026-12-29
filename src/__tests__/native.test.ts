@@ -522,6 +522,35 @@ describe("runNative", () => {
     expect(sent().map((m) => m.params.sessionId)).toEqual(["S3", "S5"]);
   });
 
+  it("forgets every name an earlier connection had for a session", async () => {
+    const t = await connected();
+    const prompt = (id: number, sessionId: string) =>
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id,
+        method: "session/prompt",
+        params: { sessionId, prompt: [{ type: "text", text: "[Task T1] go on" }] },
+      });
+    t.ws().receive(prompt(1, "S1"));
+    await flush();
+    freshReconnect(t);
+    // One connection opens two sessions for the task, one after the other.
+    t.ws().receive(prompt(2, "S2"));
+    t.ws().receive(prompt(3, "S3"));
+    await flush();
+    freshReconnect(t);
+    await flush();
+    t.children[0].written.length = 0;
+
+    // The next one goes on in the older of the two.
+    t.ws().receive(prompt(4, "S2"));
+    t.children[0].stdout.write('{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"S1","update":{}}}\n');
+    t.children[0].stdout.write('{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"sessionId":"S1"}}\n');
+    await flush();
+    expect(t.children[0].written.map((l) => JSON.parse(l).params.sessionId)).toEqual(["S1"]);
+    expect(t.ws().data().map((f) => JSON.parse(f).params.sessionId)).toEqual(["S2", "S2"]);
+  });
+
   it("forgets the agent's requests AgentRQ has answered or the agent has cancelled", async () => {
     const t = await initialized();
     t.ws().receive('{"jsonrpc":"2.0","id":7,"result":{"outcome":{"outcome":"selected","optionId":"allow"}}}');
