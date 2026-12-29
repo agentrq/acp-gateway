@@ -233,8 +233,10 @@ describe("upgradeHeaders", () => {
       authMethodId: "chatgpt",
       resume: { connectionId: "AB", received: 7 },
       agentInstance: "i-1",
+      machineSession: "9",
     });
     expect(headers).toMatchObject({
+      "X-AgentRQ-Machine-Session": "9",
       "X-AgentRQ-Agent-Instance": "i-1",
       "X-AgentRQ-Agent": "codex-acp",
       "X-AgentRQ-Agent-Model": "m",

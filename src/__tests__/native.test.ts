@@ -322,6 +322,17 @@ describe("runNative", () => {
     t.ws().welcome({ resumed: false, connectionId: "CD" });
   }
 
+  it("says which session agentrqd started it as, and keeps that from the agent", async () => {
+    vi.stubEnv("AGENTRQ_MACHINE_SESSION", "9");
+    try {
+      const t = await initialized();
+      expect(t.ws().init.headers["X-AgentRQ-Machine-Session"]).toBe("9");
+      expect((t.spawnImpl.mock.calls as any)[0][2].env.AGENTRQ_MACHINE_SESSION).toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("a fresh welcome on a reconnect keeps the agent and its sessions", async () => {
     const t = await initialized();
     const instance = t.ws().init.headers["X-AgentRQ-Agent-Instance"];

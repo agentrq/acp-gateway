@@ -45,6 +45,7 @@ import {
   withRequestId,
   withSessionId,
   upgradeHeaders,
+  MACHINE_SESSION_ENV,
   type Control,
   type RpcShape,
   type SessionInfo,
@@ -518,7 +519,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
     debug(`[native] Spawning agent: ${target} ${args.join(" ")}`);
     const child = spawn(...spawnArgsFor(target, args), {
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, ...o.env },
+      env: { ...process.env, ...o.env, [MACHINE_SESSION_ENV]: undefined },
       shell: needsShell(target),
       cwd: o.cwd,
     });
@@ -1263,6 +1264,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
       authMethodId: o.authMethodId,
       resume,
       agentInstance: agent.instance,
+      machineSession: process.env[MACHINE_SESSION_ENV],
     });
     ready = false;
     fatal = undefined;
