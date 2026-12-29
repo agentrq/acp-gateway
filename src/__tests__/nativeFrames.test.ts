@@ -395,9 +395,9 @@ describe("withSessionId and withRequestId", () => {
 });
 
 describe("delays", () => {
-  it("backs off from one second to a minute", () => {
+  it("backs off from one second to half a minute", () => {
     const half = () => 0.5;
-    expect([0, 1, 6, 20].map((a) => backoffMs(a, half))).toEqual([1000, 2000, 60000, 60000]);
+    expect([0, 1, 4, 5, 20].map((a) => backoffMs(a, half))).toEqual([1000, 2000, 16000, 30000, 30000]);
   });
 
   it("jitters by a fifth either way", () => {

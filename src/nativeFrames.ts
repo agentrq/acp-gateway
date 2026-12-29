@@ -323,9 +323,9 @@ export function upgradeHeaders(o: NativeHeaderOptions): Record<string, string> {
   return h;
 }
 
-/** Reconnect delay: one second doubling to a minute, with ±20% jitter so many bridges do not reconnect in step. */
+/** Reconnect delay: one second doubling to half a minute, with ±20% jitter so many bridges do not reconnect in step. */
 export function backoffMs(attempt: number, random: () => number = Math.random): number {
-  const base = Math.min(1000 * 2 ** attempt, 60_000);
+  const base = Math.min(1000 * 2 ** attempt, 30_000);
   return Math.round(base * (0.8 + 0.4 * random()));
 }
 
