@@ -19,6 +19,9 @@ export const CAUGHT_UP = '{"jsonrpc":"2.0","method":"agentrq/caughtUp"}';
 /** AgentRQ knows the prompt of a turn it took over by this id. */
 export const TAKEN_PROMPT_ID = 0;
 export const JOURNAL_MAX_BYTES = 16 * 1024 * 1024;
+/** How many commands left running are named, and how much of each is shown. */
+const MAX_COMMANDS_TOLD = 5;
+const MAX_COMMAND_SHOWN = 300;
 /** What may wait behind a replay: a turn's journal, and as much again said since. */
 export const REPLAY_BACKLOG_MAX_BYTES = 2 * JOURNAL_MAX_BYTES;
 export const CONTROL_PREFIX = '{"agentrqBridge":';
@@ -321,6 +324,37 @@ export function upgradeHeaders(o: NativeHeaderOptions): Record<string, string> {
   if (o.machineSession) h["X-AgentRQ-Machine-Session"] = o.machineSession;
   if (o.resume) h["X-AgentRQ-Resume"] = `${o.resume.connectionId}:${o.resume.received}`;
   return h;
+}
+
+/** Keeps `commands`, by tool call id, as a session update tells of a command's start or end. */
+export function noteCommand(commands: Map<string, string>, update: Record<string, unknown>): void {
+  if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return;
+  if (typeof update.toolCallId !== "string") return;
+  if (update.status === "completed" || update.status === "failed") {
+    commands.delete(update.toolCallId);
+  } else if (update.status === "in_progress") {
+    const command = (update.rawInput as { command?: unknown } | null | undefined)?.command;
+    const ran = update.kind === "execute" && typeof command === "string" ? command : "";
+    // A command that reads or searches is shown as that, without the command itself.
+    if (!ran && update.name !== "exec_command") return;
+    const shown = (typeof update.title === "string" && update.title) || ran;
+    if (shown) commands.set(update.toolCallId, shown);
+  }
+}
+
+/** What the person is told of commands a stopped turn left running, undefined when there is nothing to tell. */
+export function commandsLeftNote(result: unknown, commands: ReadonlyMap<string, string>): string | undefined {
+  if ((result as { stopReason?: unknown } | undefined)?.stopReason !== "cancelled" || commands.size === 0) return undefined;
+  const shown = [...commands.values()].slice(0, MAX_COMMANDS_TOLD).map((c) => {
+    const text = c.length > MAX_COMMAND_SHOWN ? `${c.slice(0, MAX_COMMAND_SHOWN)}…` : c;
+    // A fence longer than any run of backticks in the command, so that it cannot end the block.
+    const fence = "`".repeat(Math.max(3, ...[...text.matchAll(/`+/g)].map((m) => m[0].length + 1)));
+    return `${fence}\n${text}\n${fence}`;
+  });
+  const more = commands.size - shown.length;
+  // Only that no end was reported is known: one that ended just as the turn did may be told of too.
+  const what = commands.size === 1 ? "this command ended. It" : "these commands ended. They";
+  return `\n\n⚠️ The turn was stopped, but the agent did not say that ${what} may still be running on the machine:\n\n${shown.join("\n\n")}${more > 0 ? `\n\nand ${more} more` : ""}`;
 }
 
 /** Reconnect delay: one second doubling to half a minute, with ±20% jitter so many bridges do not reconnect in step. */

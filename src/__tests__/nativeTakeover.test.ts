@@ -91,7 +91,7 @@ async function agent(...lines: unknown[]) {
 }
 
 /** Starts the bridge and has AgentRQ open S1, with a mode and an option, on connection A. */
-async function started(protocol = NEW) {
+async function started(protocol = NEW, agentInfo?: { name: string }) {
   void runNative({
     acpCmdArgs: ["agent"],
     endpoint: "wss://h/api/acp/v1",
@@ -119,7 +119,7 @@ async function started(protocol = NEW) {
   server().says({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
   server().says({ jsonrpc: "2.0", id: 2, method: "session/new", params: { mcpServers: [] } });
   await agent(
-    { jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } },
+    { jsonrpc: "2.0", id: 1, result: { protocolVersion: 1, ...(agentInfo ? { agentInfo } : {}) } },
     { jsonrpc: "2.0", id: 2, result: { sessionId: "S1", modes: { currentModeId: "ask", availableModes: [] }, configOptions: ["o1"] } },
     update("S1", "available_commands_update", { availableCommands: ["old"] }),
     update("S1", "available_commands_update", { availableCommands: ["compact"] }),
@@ -702,5 +702,98 @@ describe("a turn that is not taken over", () => {
     await moves("B");
     server().answers(false);
     expect(server().acp()).toEqual([]);
+  });
+});
+
+describe("a command Stop left running", () => {
+  const CODEX = { name: "@agentclientprotocol/codex-acp" };
+  // As codex-acp 2.18.0 reports them.
+  const runs = (id: string, title = "sleep 60", sessionId = "S1") =>
+    update(sessionId, "tool_call", {
+      toolCallId: id,
+      kind: "execute",
+      title,
+      status: "in_progress",
+      rawInput: { command: `/bin/bash -lc '${title}'`, cwd: "/work" },
+    });
+  const ends = (id: string, status = "failed") => update("S1", "tool_call_update", { toolCallId: id, status });
+  const stopped = { jsonrpc: "2.0", id: 3, result: { stopReason: "cancelled" } };
+  const promptedTo = async (agentInfo?: { name: string }) => {
+    await started(NEW, agentInfo);
+    server().says(prompt(3, "100.0"));
+    await flush();
+    server().sent = [];
+  };
+  const texts = () => server().acp().map((m) => m.params?.update?.content?.text).filter(Boolean);
+
+  it("is named in the turn's answer, before the turn ends", async () => {
+    await promptedTo(CODEX);
+    await agent(runs("a"), runs("b", "make test"), ends("b", "completed"), stopped);
+    expect(texts()).toEqual([
+      "\n\n⚠️ The turn was stopped, but the agent did not say that this command ended. It may still be running on the machine:\n\n```\nsleep 60\n```",
+    ]);
+    expect(server().acp().at(-1)).toEqual(stopped);
+  });
+
+  it("is not told of one that ended, was denied or never ran: codex-acp closes those", async () => {
+    await promptedTo(CODEX);
+    await agent(runs("a"), ends("a"), stopped);
+    expect(texts()).toEqual([]);
+  });
+
+  it("is known by its approval request when the agent shows it as a search", async () => {
+    await promptedTo(CODEX);
+    const search = (id: string) =>
+      update("S1", "tool_call", { toolCallId: id, kind: "search", title: `Search for '${id}'`, status: "in_progress" });
+    const approval = (id: number, call: string, sessionId = "S1") => ({
+      jsonrpc: "2.0",
+      id,
+      method: "session/request_permission",
+      params: {
+        sessionId,
+        toolCall: { toolCallId: call, title: `Search for '${call}'`, rawInput: { command: `rg ${call} /` }, kind: "execute", status: "pending" },
+      },
+    });
+    await agent(search("a"), approval(7, "a"), search("b"), approval(8, "b"), ends("b"), approval(9, "c", "S9"), stopped);
+    expect(texts()).toHaveLength(1);
+    expect(texts()[0]).toContain("```\nSearch for 'a'\n```");
+    expect(texts()[0]).not.toContain("'b'");
+    expect(texts()[0]).not.toContain("'c'");
+  });
+
+  it("is told of commands only, and only of this turn's session", async () => {
+    await promptedTo(CODEX);
+    await agent(
+      update("S1", "tool_call", { toolCallId: "m", kind: "execute", title: "task", status: "in_progress", rawInput: { server: "x" } }),
+      update("S1", "tool_call", { toolCallId: "r", kind: "read", title: "read", status: "in_progress", rawInput: { command: "x" } }),
+      runs("o", "sleep 9", "S9"),
+      stopped,
+    );
+    expect(texts()).toEqual([]);
+  });
+
+  it("is not told when the turn ended by itself, or of an agent that may leave any call open", async () => {
+    await promptedTo(CODEX);
+    await agent(runs("a"), { jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } });
+    expect(texts()).toEqual([]);
+    process.emit("SIGTERM");
+    for (const other of [undefined, { name: "another-agent" }]) {
+      await promptedTo(other);
+      await agent(runs("a"), stopped);
+      expect(texts()).toEqual([]);
+      process.emit("SIGTERM");
+    }
+  });
+
+  it("is told once, on the connection that took the turn over", async () => {
+    await promptedTo(CODEX);
+    await agent(runs("a"));
+    await moves("B");
+    await agent(stopped);
+    expect(texts()).toEqual([]);
+    server().answers(true);
+    await flush();
+    expect(texts()).toHaveLength(1);
+    expect(server().acp().at(-1)).toMatchObject({ result: { stopReason: "cancelled" } });
   });
 });

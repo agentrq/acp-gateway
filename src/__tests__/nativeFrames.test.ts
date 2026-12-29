@@ -25,6 +25,8 @@ import {
   withRequestId,
   takeTurnMeta,
   preflightVerdict,
+  noteCommand,
+  commandsLeftNote,
 } from "../nativeFrames.js";
 
 describe("LineSplitter", () => {
@@ -484,5 +486,46 @@ describe("preflightVerdict", () => {
     expect(message.length).toBeLessThan(300);
     expect(message).not.toContain("\n");
     expect(message).not.toContain("pass Upgrade");
+  });
+});
+
+describe("commands a stopped turn left running", () => {
+  const cancelled = { stopReason: "cancelled" };
+
+  it("keeps those that started, by the agent's title or else the command itself", () => {
+    const commands = new Map<string, string>();
+    const start = { sessionUpdate: "tool_call", kind: "execute", status: "in_progress", rawInput: { command: "ls" } };
+    noteCommand(commands, { ...start, toolCallId: "a", title: "list" });
+    noteCommand(commands, { ...start, toolCallId: "b" });
+    noteCommand(commands, { ...start, toolCallId: 5 });
+    noteCommand(commands, { ...start, toolCallId: "c", rawInput: null });
+    noteCommand(commands, { ...start, toolCallId: "d", status: "pending" });
+    noteCommand(commands, { ...start, toolCallId: "e", sessionUpdate: "plan" });
+    expect([...commands]).toEqual([["a", "list"], ["b", "ls"]]);
+    noteCommand(commands, { sessionUpdate: "tool_call_update", toolCallId: "a", status: "completed" });
+    expect([...commands.keys()]).toEqual(["b"]);
+  });
+
+  it("keeps a command shown as a read or a search, but no other such call", () => {
+    const commands = new Map<string, string>();
+    const search = { sessionUpdate: "tool_call", kind: "search", status: "in_progress", title: "Search for 'foo' in /" };
+    noteCommand(commands, { ...search, toolCallId: "a", name: "exec_command" });
+    noteCommand(commands, { ...search, toolCallId: "b" });
+    noteCommand(commands, { ...search, toolCallId: "c", name: "exec_command", title: undefined });
+    expect([...commands]).toEqual([["a", "Search for 'foo' in /"]]);
+  });
+
+  it("says nothing without a stop or without a command", () => {
+    expect(commandsLeftNote(cancelled, new Map())).toBeUndefined();
+    expect(commandsLeftNote({ stopReason: "end_turn" }, new Map([["a", "ls"]]))).toBeUndefined();
+    expect(commandsLeftNote(undefined, new Map([["a", "ls"]]))).toBeUndefined();
+  });
+
+  it("shows a few, shortened, in fences the command cannot close", () => {
+    const note = commandsLeftNote(cancelled, new Map(["echo ```x```", "y".repeat(400), "3", "4", "5", "6", "7"].map((c, i) => [String(i), c])))!;
+    expect(note).toContain("did not say that these commands ended. They may still be running");
+    expect(note).toContain("````\necho ```x```\n````");
+    expect(note).toContain(`${"y".repeat(300)}…\n`);
+    expect(note.endsWith("```\n5\n```\n\nand 2 more")).toBe(true);
   });
 });

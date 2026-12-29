@@ -30,9 +30,11 @@ import {
   REPLAY_BACKLOG_MAX_BYTES,
   abandonedAnswer,
   backoffMs,
+  commandsLeftNote,
   decodeControl,
   encodeControl,
   isControl,
+  noteCommand,
   preflightUrl,
   preflightVerdict,
   promptTextOf,
@@ -105,6 +107,12 @@ const MAX_TOOL_CALL_TITLES = 1024;
 const LATEST_UPDATES: ReadonlySet<string> = new Set(["available_commands_update", "usage_update"]);
 /** Session updates an offer describes the outcome of, so a journal has no use for them. */
 const SESSION_UPDATES: ReadonlySet<string> = new Set(["current_mode_update", "config_option_update"]);
+/**
+ * How codex-acp names itself. It closes every command it ends with the turn, and
+ * leaves open only one it lost sight of, which then runs on. Other agents may leave
+ * any call open when they are stopped, so of them an open one says nothing.
+ */
+const CODEX_ACP = "@agentclientprotocol/codex-acp";
 const SESSION_SET_METHODS: ReadonlySet<string> = new Set(["session/set_mode", "session/set_config_option"]);
 
 /** Which `session/update` a frame is, "" for any other frame. */
@@ -178,6 +186,8 @@ interface Turn {
   journal: TurnJournal;
   /** The agent's answer to the prompt, as it sent it. */
   answer?: string;
+  /** Codex's commands that have started and not ended, by tool call id: how each is shown. */
+  commands: Map<string, string>;
 }
 
 interface Agent {
@@ -653,6 +663,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
   /** .mcp.json's servers, as far as the agent's own answer to `initialize` lets it take them. */
   const agentCapabilities = () =>
     (agent.initResult as { agentCapabilities?: acp.AgentCapabilities } | undefined)?.agentCapabilities;
+  const agentName = () => (agent.initResult as { agentInfo?: { name?: unknown } } | undefined)?.agentInfo?.name;
   const sessionMcpServers = () =>
     mapMcpServers(o.mcpServers ?? [], agentCapabilities(), { tokenStore: tokenStorePath() });
   /** AgentRQ's own servers in a session request, under the same transport rule. */
@@ -709,6 +720,9 @@ export async function runNative(o: NativeOptions): Promise<void> {
           toolCallTitles.delete(toolCallTitles.keys().next().value!);
         }
       }
+      if (update && turn && turn.answer === undefined && shape.params?.sessionId === turn.sessionId) {
+        noteCommand(turn.commands, update);
+      }
     }
     if (shape?.method === "$/cancel_request" && shape.params?.requestId !== undefined) {
       const withdrawn = shape.params.requestId as string | number;
@@ -720,6 +734,10 @@ export async function runNative(o: NativeOptions): Promise<void> {
       if (shape.method === "session/request_permission") {
         const tc = shape.params?.toolCall as { toolCallId?: string; title?: string; name?: string } | undefined;
         const toolCallId = typeof tc?.toolCallId === "string" ? tc.toolCallId : undefined;
+        // Codex may show a command as a search and name the command itself only here.
+        if (tc && turn && turn.answer === undefined && shape.params?.sessionId === turn.sessionId) {
+          noteCommand(turn.commands, { ...tc, sessionUpdate: "tool_call", status: "in_progress" });
+        }
         const rawTitle =
           (typeof tc?.title === "string" && tc.title) ||
           (typeof tc?.name === "string" && tc.name) ||
@@ -791,6 +809,21 @@ export async function runNative(o: NativeOptions): Promise<void> {
         }
       }
       if (turn?.promptId === idKey) {
+        const left = agentName() === CODEX_ACP ? commandsLeftNote(shape.result, turn.commands) : undefined;
+        turn.commands.clear();
+        // Before the answer, which ends the turn: what comes after it is in no reply.
+        if (left !== undefined) {
+          onAgentLine(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: turn.sessionId,
+                update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: left } },
+              },
+            }),
+          );
+        }
         turn.answer = raw;
         if (offering) return;
       }
@@ -1158,6 +1191,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
                 agentPromptId: agentId,
                 promptId: String(agentId),
                 journal: new TurnJournal(),
+                commands: new Map(),
               };
         promptTasks.set(String(agentId), promptTaskId);
         announceTask(promptTextOf(shape.params?.prompt), promptTaskId);
