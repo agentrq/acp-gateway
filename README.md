@@ -356,6 +356,7 @@ directory and to keep the agent across a new connection (below).
   abandoned. Each task's conversation carries on: a prompt for a task (recognised by the `[Task <id>]` header
   AgentRQ starts it with) goes to the session that task already had, under whatever id the new connection gave it.
   The agent is identified to AgentRQ by `X-AgentRQ-Agent-Instance`, which stays the same for as long as it runs.
+  A gateway started by `agentrqd` also sends its session there, as `X-AgentRQ-Machine-Session`, from `AGENTRQ_MACHINE_SESSION`, which the agent does not inherit.
 - **A dead agent is restarted** after 2 s, doubling to a minute. After five exits within five minutes the gateway
   gives up and exits 1 with the agent's last output.
 - **A login AgentRQ cannot run** (a terminal login) is run here when the gateway has a terminal — a shell, or

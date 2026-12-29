@@ -283,7 +283,12 @@ export interface NativeHeaderOptions {
   resume?: { connectionId: string; received: number };
   /** Stable for the life of one agent process, so AgentRQ can tell a kept agent from a new one. */
   agentInstance?: string;
+  /** The session agentrqd started this gateway as: AgentRQ ends the connection when agentrqd says the session has. */
+  machineSession?: string;
 }
+
+/** Where agentrqd names that session. The agent does not inherit it: a gateway it starts is not that session. */
+export const MACHINE_SESSION_ENV = "AGENTRQ_MACHINE_SESSION";
 
 /**
  * The working directory as a header can carry it.
@@ -313,6 +318,7 @@ export function upgradeHeaders(o: NativeHeaderOptions): Record<string, string> {
   if (o.permissionTimeoutMinutes !== undefined) h["X-AgentRQ-Permission-Timeout"] = String(o.permissionTimeoutMinutes);
   if (o.authMethodId) h["X-AgentRQ-Auth-Method"] = o.authMethodId;
   if (o.agentInstance) h["X-AgentRQ-Agent-Instance"] = o.agentInstance;
+  if (o.machineSession) h["X-AgentRQ-Machine-Session"] = o.machineSession;
   if (o.resume) h["X-AgentRQ-Resume"] = `${o.resume.connectionId}:${o.resume.received}`;
   return h;
 }
