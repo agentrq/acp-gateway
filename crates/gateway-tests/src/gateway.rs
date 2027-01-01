@@ -259,6 +259,17 @@ impl Gateway {
         modes.contains(LocalModes::ICANON | LocalModes::ECHO | LocalModes::ISIG)
     }
 
+    /// Has its terminal hand over keys as they are pressed, as a program that
+    /// runs there may.
+    #[cfg(unix)]
+    pub fn take_keys(&self) {
+        use rustix::termios::{OptionalActions, tcgetattr, tcsetattr};
+        let terminal = self.keys.as_ref().expect("it has a terminal");
+        let mut modes = tcgetattr(terminal).unwrap();
+        modes.make_raw();
+        tcsetattr(terminal, OptionalActions::Now, &modes).unwrap();
+    }
+
     /// Runs the gateway with these variables besides its usual ones.
     pub async fn start_with(workspace: &Workspace, args: &[&str], env: &[(&str, &str)]) -> Self {
         Self::spawn(workspace, args, env, Stdio::null(), Stdio::piped()).await

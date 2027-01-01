@@ -447,7 +447,7 @@ async fn at_terminal(name: &str, launch: &Launch) -> Result<(), String> {
         "[auth] Running terminal login: {}\n[auth] Complete the login in your terminal; the gateway resumes when it exits.",
         launch.command.join(" ")
     ));
-    prompt::hand_over().await;
+    let _as_it_was = prompt::hand_over().await;
     let ended = launch.at_terminal().await;
     let status =
         ended.map_err(|error| format!("Terminal login \"{name}\" failed to start: {error}"))?;

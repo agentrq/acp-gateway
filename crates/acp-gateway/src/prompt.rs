@@ -24,8 +24,10 @@ pub async fn ask(question: &str) -> Option<String> {
 }
 
 /// Makes sure that nothing here reads the terminal, for a program that will.
-pub async fn hand_over() {
-    lines::LINES.lock().await.hand_over().await;
+/// The terminal is put back as it was once the result is dropped: a program
+/// that is ended while it reads keys leaves it that way.
+pub async fn hand_over() -> Option<impl Drop> {
+    lines::LINES.lock().await.hand_over().await
 }
 
 fn show(bytes: &[u8]) {
@@ -66,8 +68,14 @@ mod lines {
 
     impl Lines {
         /// A question that is over reads no more.
-        #[allow(clippy::unused_async, clippy::unused_self)] // As on Windows.
-        pub(super) async fn hand_over(&mut self) {}
+        #[allow(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            clippy::unused_self
+        )] // As on Windows.
+        pub(super) async fn hand_over(&mut self) -> Option<Keys> {
+            tcgetattr(std::io::stdin()).ok().map(Keys)
+        }
 
         /// Has the terminal hand over keys for as long as this is kept.
         #[expect(clippy::unused_self, reason = "only one question may do it")]
@@ -100,7 +108,8 @@ mod lines {
         }
     }
 
-    /// The terminal handing over every key as it is pressed, until this is dropped.
+    /// How the terminal was before it handed over every key as it is pressed,
+    /// and is again once this is dropped.
     pub(super) struct Keys(Termios);
 
     impl Keys {
@@ -204,6 +213,14 @@ mod lines {
         })
     });
 
+    /// Each program has settings of its own for a console, so there is nothing
+    /// to put back.
+    pub(super) enum Keys {}
+
+    impl Drop for Keys {
+        fn drop(&mut self) {}
+    }
+
     pub(super) struct Lines {
         reading: bool,
         read: UnboundedSender<Option<String>>,
@@ -217,11 +234,12 @@ mod lines {
         }
 
         /// A question nobody answered is still being read. Only a line ends that.
-        pub(super) async fn hand_over(&mut self) {
+        pub(super) async fn hand_over(&mut self) -> Option<Keys> {
             if self.reading {
                 super::show(b"[auth] Press Enter to go on: ");
                 self.next(&()).await;
             }
+            None
         }
 
         pub(super) async fn next(&mut self, (): &()) -> Option<String> {

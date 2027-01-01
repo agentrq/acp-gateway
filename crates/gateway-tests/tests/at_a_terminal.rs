@@ -397,9 +397,11 @@ async fn a_sign_in_program_ends_with_the_gateway() {
     let methods = json!([{ "id": "tty", "name": "Terminal", "type": "terminal" }]);
     let (mut gateway, mut agent) = start(&["--login"], methods).await;
     let mut login = gateway.agent().await;
+    gateway.take_keys();
     gateway.terminate().await;
     login.gone().await;
     agent.gone().await;
+    takes_lines(&gateway, true).await;
     assert_eq!(gateway.finish().await.code, None);
 }
 
@@ -482,9 +484,11 @@ async fn a_bridge_told_to_end_ends_its_sign_in() {
     let methods = json!([{ "id": "tty", "name": "Terminal", "type": "terminal" }]);
     let mut agent = greet(&mut gateway, methods).await;
     let mut login = gateway.agent().await;
+    gateway.take_keys();
     gateway.terminate().await;
     login.gone().await;
     agent.gone().await;
+    takes_lines(&gateway, true).await;
     assert_eq!(gateway.finish().await.code, Some(0));
 }
 
