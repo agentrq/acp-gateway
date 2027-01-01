@@ -93,6 +93,7 @@ describe("config", () => {
     });
 
     it("should keep looking when a candidate file cannot be read or parsed", () => {
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
       vi.mocked(resolve).mockImplementation((...args: string[]) => args.join("/"));
       vi.mocked(readFileSync)
         .mockImplementationOnce(() => { throw new Error("ENOENT"); })
@@ -102,6 +103,11 @@ describe("config", () => {
         }) as any);
 
       expect(loadMcpConfig("/dummy")[0].name).toBe("agentrq");
+      // The missing file is nothing to mention; the broken one is.
+      expect(errorSpy.mock.calls.flat()).toEqual([
+        expect.stringMatching(/^\[config\] Passing over \/dummy\/\.\.\/\.mcp\.json, which is not valid JSON: /),
+      ]);
+      errorSpy.mockRestore();
     });
 
     it("should handle missing mcpServers in JSON", () => {
