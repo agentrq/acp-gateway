@@ -143,6 +143,10 @@ describe("index", () => {
       expect(child.kill).not.toHaveBeenCalled();
       terminateAgentNow(child, "win32", run as any);
       expect(child.kill).toHaveBeenCalledTimes(1);
+      for (const gone of [{ exitCode: 0 }, { exitCode: null, signalCode: "SIGKILL" }]) {
+        terminateAgentNow({ ...child, ...gone }, "win32", run as any);
+      }
+      expect(run).toHaveBeenCalledTimes(2);
     });
 
     it("ends an agent that refuses the handshake", async () => {
@@ -164,7 +168,13 @@ describe("index", () => {
       await open("second");
       const [first, second] = spawnedAgents.slice(-2);
       const listener = process.listeners("SIGTERM").at(-1) as (signal: string) => void;
+      // The terminal may be gone by now.
+      const stdin = process.stdin as any;
+      const { setRawMode } = stdin;
+      stdin.setRawMode = vi.fn(() => { throw new Error("setRawMode EIO"); });
       listener("SIGTERM");
+      expect(stdin.setRawMode).toHaveBeenCalledWith(false);
+      stdin.setRawMode = setRawMode;
       expect(first.kill).toHaveBeenCalled();
       expect(second.kill).toHaveBeenCalled();
       // It dies of the signal itself, which nobody listens to any more.

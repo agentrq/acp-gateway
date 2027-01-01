@@ -188,10 +188,12 @@ export function terminateAgentProcess(
  * agent would be left.
  */
 export function terminateAgentNow(
-  child: { pid?: number; kill: () => unknown },
+  child: { pid?: number; exitCode?: number | null; signalCode?: string | null; kill: () => unknown },
   platform: string = process.platform,
   run?: typeof spawnSync,
 ): void {
+  // Once it has exited its pid may be another program's.
+  if ((child.exitCode ?? child.signalCode ?? null) !== null) return;
   if (platform === "win32" && child.pid !== undefined) {
     const args = ["/pid", String(child.pid), "/T", "/F"];
     const { error } = (run ?? spawnSync)("taskkill", args, { stdio: "ignore", timeout: 5000 });
@@ -387,7 +389,11 @@ function endAgentsAndExit(signal: NodeJS.Signals): void {
   stopListening();
   // A question may have the terminal take keys rather than lines. Only a
   // terminal has this, and nothing else puts it back from here on.
-  process.stdin.setRawMode?.(false);
+  try {
+    process.stdin.setRawMode?.(false);
+  } catch {
+    // The terminal is gone, which may be what the signal says.
+  }
   // Ended by the signal itself: a shell script goes on after a command that
   // only exits with a code of its own.
   process.kill(process.pid, signal);
