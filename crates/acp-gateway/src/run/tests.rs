@@ -309,6 +309,8 @@ mod process {
             let event = soon(process.next(false)).await;
             let over = matches!(event, Event::Exited(..));
             events.push(match event {
+                // It comes before or after its last words on stderr.
+                Event::Silent => continue,
                 Event::Stderr(bytes) => format!("Stderr {:?}", String::from_utf8(bytes).unwrap()),
                 event => format!("{event:?}"),
             });

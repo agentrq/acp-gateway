@@ -250,6 +250,15 @@ impl Gateway {
         terminal.write_all(keys.as_bytes()).unwrap();
     }
 
+    /// Whether its terminal takes whole lines and shows them, as a shell leaves it.
+    #[cfg(unix)]
+    pub fn takes_lines(&self) -> bool {
+        use rustix::termios::LocalModes;
+        let terminal = self.keys.as_ref().expect("it has a terminal");
+        let modes = rustix::termios::tcgetattr(terminal).unwrap().local_modes;
+        modes.contains(LocalModes::ICANON | LocalModes::ECHO | LocalModes::ISIG)
+    }
+
     /// Runs the gateway with these variables besides its usual ones.
     pub async fn start_with(workspace: &Workspace, args: &[&str], env: &[(&str, &str)]) -> Self {
         Self::spawn(workspace, args, env, Stdio::null(), Stdio::piped()).await

@@ -1,11 +1,11 @@
 //! The signals that tell the gateway to end.
 
 #[cfg(unix)]
-pub(super) struct Signals(Vec<(&'static str, tokio::signal::unix::Signal)>);
+pub(crate) struct Signals(Vec<(&'static str, tokio::signal::unix::Signal)>);
 
 #[cfg(unix)]
 impl Signals {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         use tokio::signal::unix::{SignalKind, signal};
         let kinds = [
             ("SIGINT", SignalKind::interrupt()),
@@ -17,7 +17,7 @@ impl Signals {
         Self(kinds.into_iter().filter_map(listen).collect())
     }
 
-    pub(super) async fn next(&mut self) -> &'static str {
+    pub(crate) async fn next(&mut self) -> &'static str {
         std::future::poll_fn(|context| {
             for (name, signal) in &mut self.0 {
                 if let std::task::Poll::Ready(Some(())) = signal.poll_recv(context) {
@@ -31,14 +31,14 @@ impl Signals {
 }
 
 #[cfg(windows)]
-pub(super) struct Signals {
+pub(crate) struct Signals {
     interrupt: Option<tokio::signal::windows::CtrlC>,
     close: Option<tokio::signal::windows::CtrlClose>,
 }
 
 #[cfg(windows)]
 impl Signals {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             interrupt: tokio::signal::windows::ctrl_c().ok(),
             close: tokio::signal::windows::ctrl_close().ok(),
@@ -46,7 +46,7 @@ impl Signals {
     }
 
     /// By the names Node gives them.
-    pub(super) async fn next(&mut self) -> &'static str {
+    pub(crate) async fn next(&mut self) -> &'static str {
         std::future::poll_fn(|context| {
             use std::task::Poll;
             if let Some(signal) = &mut self.interrupt

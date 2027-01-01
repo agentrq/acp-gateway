@@ -542,3 +542,41 @@ async fn cursor_is_told_to_trust_only_the_empty_folder() {
     second.answer(&request, json!({ "sessionId": "s" })).await;
     assert_eq!(end(gateway, second).await.code, Some(0));
 }
+
+#[tokio::test]
+async fn an_agent_beside_it_runs_in_the_empty_folder_too() {
+    let workspace = Workspace::empty();
+    let name = format!("my-agent{}", std::env::consts::EXE_SUFFIX);
+    std::fs::copy(fake_agent(), workspace.dir.join(&name)).unwrap();
+    let agent = format!("./{name}");
+    let args = ["--list-models", "--json", "--", &agent];
+    let mut gateway = Gateway::start(&workspace, &args).await;
+    let mut agent = gateway.agent().await;
+    assert!(agent.cwd.contains("acp-gateway-list-models-"));
+    let request = agent.expect("initialize").await;
+    agent
+        .answer(&request, json!({ "protocolVersion": 1 }))
+        .await;
+    let request = agent.expect("session/new").await;
+    agent.answer(&request, json!({ "sessionId": "s" })).await;
+    let finished = end(gateway, agent).await;
+    let expected = json!({ "agent": format!("./{name}"), "models": [] });
+    assert_eq!(finished.stdout, format!("{expected}\n"));
+}
+
+#[tokio::test]
+async fn an_agent_that_refuses_its_greeting_is_ended() {
+    let mut gateway = Gateway::bridge(&Workspace::empty(), &["--agent-info"]).await;
+    let mut agent = gateway.agent().await;
+    let request = agent.expect("initialize").await;
+    agent
+        .say(json!({ "jsonrpc": "2.0", "id": request["id"], "error": { "code": -32603, "message": "No licence" } }))
+        .await;
+    let finished = end(gateway, agent).await;
+    assert_eq!(finished.code, Some(1));
+    assert!(
+        finished.stderr.contains("[acp-gateway] No licence"),
+        "{}",
+        finished.stderr
+    );
+}

@@ -26,6 +26,7 @@ pub mod replay;
 pub mod rpc;
 pub mod run;
 pub mod servers;
+mod signals;
 
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -123,7 +124,7 @@ async fn carry_out(options: &Options, folder: &Path) -> Result<u8, String> {
             env: Vec::new(),
             folder: folder.to_owned(),
         };
-        return ask::run(options, &launch).await.map(|()| 0);
+        return ask::run(options, &launch).await;
     }
     let servers = config::load(folder, options.mcp_json.as_deref())?;
     let workspace = config::workspace(&servers)?;

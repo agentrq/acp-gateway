@@ -13,11 +13,12 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::bridge::Event;
 use crate::launch::Launch;
 use crate::process::Process;
-use crate::{log, prompt};
+use crate::{json, log, prompt};
 
 /// How much of an agent's stderr is kept to explain a failure, in bytes.
 const TAIL: usize = 8 * 1024;
@@ -25,6 +26,8 @@ const TAIL: usize = 8 * 1024;
 const AUTH_REQUIRED: i64 = -32000;
 /// How long an agent may take to go once it was asked to.
 const PARTING: Duration = Duration::from_secs(2);
+/// How long an agent that will write no more may take to exit, which says more.
+const SILENCE: Duration = Duration::from_secs(1);
 
 /// Why an agent did not do what it was asked.
 #[derive(Clone, Debug, PartialEq)]
@@ -161,6 +164,7 @@ impl Agent {
             Ok(said) => agent.said = said,
             Err(failure) => {
                 agent.ears.explain();
+                agent.end().await;
                 return Err(failure.into());
             }
         }
@@ -274,19 +278,25 @@ async fn run(
     ears: Arc<Ears>,
     mut leave: oneshot::Receiver<()>,
 ) {
-    loop {
+    let mut silent = None;
+    let end = loop {
+        let over = silent.unwrap_or_else(Instant::now);
         tokio::select! {
-            _dropped = &mut leave => {
-                let _gone = process.end().await;
-                return;
+            _dropped = &mut leave => break process.end(),
+            () = tokio::time::sleep_until(over), if silent.is_some() => {
+                log::say(&format!("[acp] Agent process for {label} closed its output."));
+                ears.explain();
+                break process.end();
             }
             Some(line) = outgoing.recv() => process.tell(line.into()),
             event = process.next(false) => match event {
-                // Anything else an agent prints is not meant for us.
-                Event::Line(line) if line.trim_start().starts_with('{') => {
-                    let _gone = incoming.send(Ok(line));
-                }
-                Event::Line(line) => log::debug(|| format!("[acp] Not a message: {line}")),
+                Event::Line(line) => match message(line) {
+                    Ok(line) => {
+                        let _gone = incoming.send(Ok(line));
+                    }
+                    Err(line) => log::debug(|| format!("[acp] Not a message: {line}")),
+                },
+                Event::Silent => silent = Some(Instant::now() + SILENCE),
                 Event::Stderr(bytes) => ears.hear(bytes),
                 Event::Exited(code, signal) => {
                     let ended = exit(label, code, signal.as_deref());
@@ -299,10 +309,30 @@ async fn run(
                     }
                     return;
                 }
-                _ => log::say("[acp] Dropped a message of the agent that is too long."),
+                // It may have been the answer, which would be waited for in vain.
+                _ => {
+                    log::say("[acp] The agent wrote a message of over 16 MiB.");
+                    break process.end();
+                }
             }
         }
+    };
+    // Whoever waits for an answer need not wait for the process.
+    drop(incoming);
+    let _gone = end.await;
+}
+
+/// A line as the library can read it, which is stricter than JavaScript: or the
+/// line as it was, when it is no message at all.
+fn message(line: String) -> Result<String, String> {
+    if !line.trim_start().starts_with('{') {
+        return Err(line);
     }
+    if serde_json::from_str::<Value>(&line).is_ok() {
+        return Ok(line);
+    }
+    let read = json::read::<Value>(&line).map(|message| message.to_string());
+    read.ok_or(line)
 }
 
 /// How an agent ended: an error when that was not a clean exit, or one of the
@@ -513,14 +543,15 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn what_is_not_a_message_is_passed_over() {
-        // A word, a line too long to take, and then the answer.
-        let script = r#"read line; id=${line#*\"id\":\"}; id=${id%%\"*}
+        // A word, and then an answer that JavaScript can read.
+        let greet = r#"read line; id=${line#*\"id\":\"}; id=${id%%\"*}
             echo "Welcome!"
-            head -c 17000000 /dev/zero | tr '\0' x; echo
-            echo "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"result\":{\"protocolVersion\":1}}"
-            read line; echo "$line" >&2; exit 1"#;
-        let launch = Launch {
-            command: ["sh", "-c", script].map(str::to_owned).into(),
+            echo "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"result\":{\"protocolVersion\":1,\"cut\":\"\ud83d\"}}"
+            "#;
+        let launch = |then: &str| Launch {
+            command: ["sh", "-c", &format!("{greet}{then}")]
+                .map(str::to_owned)
+                .into(),
             folder: std::env::temp_dir(),
             ..Launch::default()
         };
@@ -528,10 +559,21 @@ mod tests {
             interactive: false,
             offered: false,
         };
-        let agent = Agent::start(&launch, "test", terminal).await.unwrap();
-        assert_eq!(agent.said["protocolVersion"], 1);
-        assert_eq!(agent.ask("x", json!({})).await, Err(Failure::Closed));
-        agent.end().await;
+        // None of these goes on waiting for an answer that cannot come.
+        for then in [
+            "read line; echo why >&2; exit 1",
+            "read line; exec >&-; exec sleep 20",
+            "read line; head -c 17000000 /dev/zero | tr '\\0' x; echo; exec sleep 20",
+        ] {
+            let agent = Agent::start(&launch(then), "test", terminal).await.unwrap();
+            assert_eq!(agent.said["cut"], "\u{fffd}");
+            assert_eq!(
+                agent.ask("x", json!({})).await,
+                Err(Failure::Closed),
+                "{then}"
+            );
+            agent.end().await;
+        }
         assert!(
             Agent::start(&Launch::default(), "test", terminal)
                 .await

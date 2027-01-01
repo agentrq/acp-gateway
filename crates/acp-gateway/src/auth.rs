@@ -385,6 +385,13 @@ impl EmptyFolder {
     /// the person's to give.
     pub fn launch(&self, launch: &Launch) -> Launch {
         let mut launch = launch.clone();
+        // A path to the program goes from the folder it is started in.
+        if let Some(program) = launch.command.first_mut()
+            && Path::new(program).components().count() > 1
+        {
+            let from_here = launch.folder.join(&*program);
+            *program = from_here.to_string_lossy().into_owned();
+        }
         launch.folder.clone_from(&self.0);
         let program = launch.command.first().map(|command| {
             // The registry's command for Windows has backslashes.
@@ -409,14 +416,16 @@ impl Drop for EmptyFolder {
     }
 }
 
+#[cfg(unix)]
 fn make_private(folder: &Path) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        builder.mode(0o700);
-    }
-    builder.create(folder)
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new().mode(0o700).create(folder)
+}
+
+/// A person's temporary folder is their own on Windows.
+#[cfg(not(unix))]
+fn make_private(folder: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(folder)
 }
 
 /// Runs the agent's program for the person to sign in with, at their terminal.
@@ -425,6 +434,7 @@ async fn at_terminal(name: &str, launch: &Launch) -> Result<(), String> {
         "[auth] Running terminal login: {}\n[auth] Complete the login in your terminal; the gateway resumes when it exits.",
         launch.command.join(" ")
     ));
+    prompt::hand_over().await;
     let ended = launch.at_terminal().await;
     let status =
         ended.map_err(|error| format!("Terminal login \"{name}\" failed to start: {error}"))?;
@@ -741,9 +751,14 @@ mod tests {
         ] {
             let launch = Launch {
                 command: words(command),
+                folder: "/here".into(),
                 ..Launch::default()
             };
             let launch = folder.launch(&launch);
+            let run = run.replace(
+                "./",
+                &format!("{}", Path::new("/here").join("./").display()),
+            );
             assert_eq!(launch.command.join(" "), run);
             assert_eq!(launch.folder, folder.path());
         }

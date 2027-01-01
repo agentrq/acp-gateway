@@ -125,7 +125,7 @@ pub fn end(child: &mut Child) {
     }
     #[cfg(windows)]
     if let Some(id) = child.id() {
-        let ended = Command::new("taskkill")
+        let ended = std::process::Command::new("taskkill")
             .args(["/pid", &id.to_string(), "/T", "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

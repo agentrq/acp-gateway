@@ -23,6 +23,11 @@ pub async fn ask(question: &str) -> Option<String> {
     answer
 }
 
+/// Makes sure that nothing here reads the terminal, for a program that will.
+pub async fn hand_over() {
+    lines::LINES.lock().await.hand_over().await;
+}
+
 fn show(bytes: &[u8]) {
     let mut stderr = std::io::stderr();
     let _gone = stderr.write_all(bytes).and_then(|()| stderr.flush());
@@ -60,6 +65,10 @@ mod lines {
     pub(super) struct Lines;
 
     impl Lines {
+        /// A question that is over reads no more.
+        #[expect(clippy::unused_self, reason = "as on Windows")]
+        pub(super) async fn hand_over(&mut self) {}
+
         /// Has the terminal hand over keys for as long as this is kept.
         #[expect(clippy::unused_self, reason = "only one question may do it")]
         pub(super) fn ready(&mut self) -> Option<Keys> {
@@ -205,6 +214,14 @@ mod lines {
         #[expect(clippy::unused_self, reason = "as where keys are read")]
         pub(super) fn ready(&mut self) -> Option<()> {
             Some(())
+        }
+
+        /// A question nobody answered is still being read. Only a line ends that.
+        pub(super) async fn hand_over(&mut self) {
+            if self.reading {
+                super::show(b"[auth] Press Enter to go on: ");
+                self.next(&()).await;
+            }
         }
 
         pub(super) async fn next(&mut self, (): &()) -> Option<String> {

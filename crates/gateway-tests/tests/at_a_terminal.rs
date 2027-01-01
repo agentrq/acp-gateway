@@ -347,3 +347,29 @@ async fn listing_models_signs_in_where_that_is_needed() {
         assert!(finished.stderr.contains(said), "{}", finished.stderr);
     }
 }
+
+#[tokio::test]
+async fn being_stopped_at_a_question_gives_the_terminal_back() {
+    let (mut gateway, mut agent) = start(&["--login"], browser()).await;
+    let request = agent.expect("authenticate").await;
+    let params = json!({ "mode": "url", "message": "m", "url": "https://sign.in", "elicitationId": "e", "requestId": request["id"] });
+    agent
+        .say(json!({ "jsonrpc": "2.0", "id": 1, "method": "elicitation/create", "params": params }))
+        .await;
+    gateway.says(PROMPT).await;
+    within("the question", async {
+        while gateway.takes_lines() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    gateway.terminate().await;
+    agent.gone().await;
+    within("the terminal", async {
+        while !gateway.takes_lines() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_ne!(gateway.finish().await.code, Some(0));
+}

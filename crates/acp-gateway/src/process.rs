@@ -22,7 +22,7 @@ const READ_AT_ONCE: usize = 64 * 1024;
 
 /// An agent process and its streams.
 pub(crate) struct Process {
-    child: Child,
+    child: Owned,
     stdin: UnboundedSender<Utf8Bytes>,
     stdout: Reader<ChildStdout>,
     stderr: Reader<ChildStderr>,
@@ -30,6 +30,28 @@ pub(crate) struct Process {
     ready: VecDeque<Event>,
     /// How it ended, and until when its last words are waited for.
     ended: Option<(ExitStatus, Instant)>,
+}
+
+/// A child that is asked to end when nobody needs it any more, however that
+/// comes about: one that ignores its closed stdin would go on for ever.
+struct Owned {
+    child: Child,
+    asked: bool,
+}
+
+impl Owned {
+    fn end(&mut self) {
+        // Once only: some agents take a second time for "at once".
+        if !std::mem::replace(&mut self.asked, true) {
+            launch::end(&mut self.child);
+        }
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        self.end();
+    }
 }
 
 /// A stream that is read until it ends.
@@ -88,7 +110,10 @@ impl Process {
             stdin,
             stdout: Reader::new(child.stdout.take()),
             stderr: Reader::new(child.stderr.take()),
-            child,
+            child: Owned {
+                child,
+                asked: false,
+            },
             lines: LineSplitter::new(MAX_LINE_BYTES),
             ready: VecDeque::new(),
             ended: None,
@@ -103,7 +128,7 @@ impl Process {
     /// Asks it to end. What it still says is read and dropped: writing to
     /// nobody could end it before it has tidied up. Done once it is gone.
     pub(crate) fn end(mut self) -> JoinHandle<()> {
-        launch::end(&mut self.child);
+        self.child.end();
         drop(self.stdin);
         tokio::spawn(async move {
             let unheard = async {
@@ -111,7 +136,7 @@ impl Process {
                 std::future::pending::<()>().await;
             };
             tokio::select! {
-                _gone = self.child.wait() => {}
+                _gone = self.child.child.wait() => {}
                 () = unheard => {}
             }
         })
@@ -138,7 +163,7 @@ impl Process {
                     self.stdout.stream = None;
                     self.stderr.stream = None;
                 }
-                status = self.child.wait(), if self.ended.is_none() => match status {
+                status = self.child.child.wait(), if self.ended.is_none() => match status {
                     Ok(status) => self.ended = Some((status, Instant::now() + LAST_WORDS)),
                     Err(error) => return Event::NotStarted(error.to_string()),
                 },
@@ -153,6 +178,9 @@ impl Process {
                         Line::Text(text) => Event::Line(text),
                         Line::Oversize => Event::Oversize,
                     }));
+                    if self.stdout.stream.is_none() {
+                        events.push_back(Event::Silent);
+                    }
                 }
             }
         }
