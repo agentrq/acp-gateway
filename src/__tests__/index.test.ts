@@ -62,7 +62,8 @@ vi.mock("node:child_process", async () => {
   const { EventEmitter } = await import("node:events");
   const { Writable, Readable, PassThrough } = await import("node:stream");
   return {
-    spawn: vi.fn(() => {
+    spawnSync: vi.fn(),
+  spawn: vi.fn(() => {
       const child: any = new EventEmitter();
       child.stdin = new Writable({ write(chunk, encoding, callback) { callback(); } });
       child.stdout = new Readable({ read() { this.push(null); } });

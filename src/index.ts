@@ -365,18 +365,19 @@ export function spawnArgsFor(
 }
 
 /** The agents and sign-in programs of one-shot commands that are running now. */
-const runningAgents = new Set<ReturnType<typeof spawn>>();
+const runningAgents = new Map<ReturnType<typeof spawn>, (() => void) | undefined>();
 
 /**
  * Ends `child` when the gateway itself is told to end, which would otherwise
- * leave behind an agent that does not mind its stdin being closed.
+ * leave behind an agent that does not mind its stdin being closed. `after` is
+ * called then, once it has been told to end.
  */
-export function endWithGateway(child: ReturnType<typeof spawn>): void {
+export function endWithGateway(child: ReturnType<typeof spawn>, after?: () => void): void {
   if (runningAgents.size === 0) {
     // Ahead of a running bridge's listener, which exits at once.
     for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const) process.prependListener(signal, endAgentsAndExit);
   }
-  runningAgents.add(child);
+  runningAgents.set(child, after);
   const gone = () => {
     runningAgents.delete(child);
     if (runningAgents.size === 0) stopListening();
@@ -386,7 +387,10 @@ export function endWithGateway(child: ReturnType<typeof spawn>): void {
 }
 
 function endAgentsAndExit(signal: NodeJS.Signals): void {
-  for (const child of runningAgents) terminateAgentNow(child);
+  for (const [child, after] of runningAgents) {
+    terminateAgentNow(child);
+    after?.();
+  }
   stopListening();
   // A question may have the terminal take keys rather than lines. Only a
   // terminal has this, and nothing else puts it back from here on.
