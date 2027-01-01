@@ -47,17 +47,24 @@ fn extra_certificates(file: &Path) -> Vec<CertificateDer<'static>> {
         .collect()
 }
 
-/// A client that, like Node's own, uses no proxy and gives up on a server that
-/// does not answer.
+/// A client that gives up on a server that does not answer. Like Node's own it
+/// uses the environment's proxy only when told to.
 pub fn client() -> Result<reqwest::Client, String> {
-    client_with(Duration::from_secs(10), Duration::from_secs(60))
+    let proxied = std::env::var_os("NODE_USE_ENV_PROXY").is_some_and(|value| value == "1");
+    client_with(proxied, Duration::from_secs(10), Duration::from_secs(60))
 }
 
 /// A client that waits this long to connect, and this long for more to arrive.
-fn client_with(connect: Duration, read: Duration) -> Result<reqwest::Client, String> {
+fn client_with(
+    proxied: bool,
+    connect: Duration,
+    read: Duration,
+) -> Result<reqwest::Client, String> {
     let tls = ClientConfig::clone(&*tls()?);
-    let client = reqwest::Client::builder()
-        .no_proxy()
+    let builder = reqwest::Client::builder();
+    let builder = if proxied { builder } else { builder.no_proxy() };
+    let client = builder
+        .user_agent(format!("acp-gateway/{}", crate::version()))
         .connect_timeout(connect)
         .read_timeout(read)
         .tls_backend_preconfigured(tls)
@@ -99,9 +106,17 @@ mod tests {
     async fn a_server_that_does_not_answer_is_given_up_on() {
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", silent.local_addr().unwrap());
-        let client = client_with(Duration::from_secs(5), Duration::from_millis(50)).unwrap();
+        let client = client_with(true, Duration::from_secs(5), Duration::from_millis(50)).unwrap();
         let answer = tokio::time::timeout(Duration::from_secs(5), client.get(url).send());
         assert!(answer.await.unwrap().unwrap_err().is_timeout());
+    }
+
+    #[tokio::test]
+    async fn it_says_which_program_asks() {
+        let (url, request) = crate::registry::tests::serve_and_tell("200 OK", "");
+        client().unwrap().get(url).send().await.unwrap();
+        let agent = format!("user-agent: acp-gateway/{}", crate::version());
+        assert!(request.join().unwrap().to_lowercase().contains(&agent));
     }
 
     #[tokio::test]

@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::config::plain;
 use crate::endpoint::node_platform;
 use crate::http;
+use crate::json;
 use crate::log::debug;
 
 /// The index the ACP project publishes.
@@ -115,7 +116,9 @@ impl Registry {
     /// Reads an index. What makes no sense in it is left out by itself: an odd
     /// build for one machine does not hide the agent from the others.
     pub fn read(text: &str) -> Option<Self> {
-        let index: Value = serde_json::from_str(text).ok()?;
+        // Some editors put a byte order mark in front.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let index: Value = json::read(text)?;
         let agents = index.get("agents")?.as_array()?;
         Some(Self {
             version: index
@@ -329,6 +332,8 @@ pub(crate) mod tests {
             Registry::read(r#"{"agents":[]}"#).unwrap().version,
             "unknown"
         );
+        let odd = "\u{feff}{\"agents\":[{\"id\":\"a\",\"description\":\"\\ud83d\"}]}";
+        assert!(Registry::read(odd).unwrap().find("a").is_some());
         for other in ["<html>", "{}", r#"{"agents":{}}"#, "null"] {
             assert!(Registry::read(other).is_none());
         }
@@ -384,20 +389,30 @@ pub(crate) mod tests {
 
     /// Answers one request with `head` and `body`, and returns where.
     pub(crate) fn serve(head: &'static str, body: &'static str) -> String {
+        serve_and_tell(head, body).0
+    }
+
+    /// The same, and what was asked.
+    pub(crate) fn serve_and_tell(
+        head: &'static str,
+        body: &'static str,
+    ) -> (String, std::thread::JoinHandle<String>) {
         use std::io::{Read as _, Write as _};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/r.json", listener.local_addr().unwrap());
-        std::thread::spawn(move || {
+        let served = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            let _request = socket.read(&mut [0; 4096]).unwrap();
+            let mut request = [0; 4096];
+            let length = socket.read(&mut request).unwrap();
             write!(
                 socket,
                 "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             )
             .unwrap();
+            String::from_utf8_lossy(&request[..length]).into_owned()
         });
-        url
+        (url, served)
     }
 
     #[tokio::test]

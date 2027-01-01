@@ -1,9 +1,10 @@
 //! The little the bridge reads of ACP messages, and the few it changes.
 
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 use serde::{Serialize, Serializer};
-use serde_json::value::RawValue;
+use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Value, json};
 
 use crate::json::{self, Object};
@@ -26,8 +27,9 @@ pub fn opens_session(method: &str) -> bool {
     SESSION_OPENERS.contains(&method)
 }
 
-/// The id of a request.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// The id of a request. Numbers are the same however they are written: an agent
+/// may answer `1` with `1.0`.
+#[derive(Clone, Debug)]
 pub enum Id {
     /// A number, as it was written.
     Number(String),
@@ -43,6 +45,42 @@ impl Id {
             b'-' | b'0'..=b'9' => Some(Self::Number(text.to_owned())),
             _ => None,
         }
+    }
+}
+
+/// What two ids have in common that are the same.
+#[derive(PartialEq, Eq, Hash)]
+enum Key<'a> {
+    Whole(i128),
+    Number(&'a str),
+    Text(&'a str),
+}
+
+impl Id {
+    fn key(&self) -> Key<'_> {
+        let number = match self {
+            Self::Text(text) => return Key::Text(text),
+            Self::Number(number) => number,
+        };
+        let whole = number.parse().ok().or_else(|| {
+            let value: f64 = number.parse().ok()?;
+            (value.fract() == 0.0).then(|| format!("{value:.0}").parse().ok())?
+        });
+        whole.map_or(Key::Number(number), Key::Whole)
+    }
+}
+
+impl PartialEq for Id {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for Id {}
+
+impl Hash for Id {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
     }
 }
 
@@ -135,12 +173,13 @@ impl<'a> Message<'a> {
 /// The working directory is this process's own, as the agent runs here. The MCP
 /// servers are the ones of `.mcp.json`, ahead of AgentRQ's. One of AgentRQ's
 /// with the name of one of them is left out, so that the agent is not handed a
-/// workspace twice; the others go through `adapt`.
+/// workspace twice; the others go through `adapt`, which may leave one out.
+/// What it does not change stays as it was written.
 pub fn prepare_session(
     message: &Message<'_>,
     cwd: &str,
     servers: &[Value],
-    adapt: impl Fn(Value) -> Value,
+    adapt: impl Fn(Value) -> Option<Value>,
 ) -> Option<String> {
     message
         .method
@@ -148,23 +187,32 @@ pub fn prepare_session(
         .filter(|method| opens_session(method))?;
     let mut params = message.params()?;
     params.set("cwd", &cwd);
-    let given: Vec<Value> = params
-        .get("mcpServers")
-        .and_then(json::read)
-        .unwrap_or_default();
-    let ours = |server: &Value| {
-        servers
-            .iter()
-            .any(|own| own.get("name") == server.get("name"))
-    };
-    let theirs: Vec<Value> = given
-        .iter()
-        .filter(|server| !ours(server))
-        .cloned()
-        .map(adapt)
-        .collect();
-    if !servers.is_empty() || theirs != given {
-        params.set("mcpServers", &[servers, &theirs].concat());
+    let given = params.get("mcpServers").unwrap_or("[]").to_owned();
+    let given: Vec<&RawValue> = serde_json::from_str(&given).unwrap_or_default();
+    let mut theirs = Vec::new();
+    let mut changed = !servers.is_empty();
+    for written in given {
+        // One that cannot be read is for the agent to judge.
+        let Some(server) = json::read::<Value>(written.get()) else {
+            theirs.push(written.to_owned());
+            continue;
+        };
+        let name = server.get("name");
+        let adapted = if servers.iter().any(|own| own.get("name") == name) {
+            None
+        } else {
+            adapt(server.clone())
+        };
+        if adapted.as_ref() == Some(&server) {
+            theirs.push(written.to_owned());
+            continue;
+        }
+        changed = true;
+        theirs.extend(adapted.and_then(|server| to_raw_value(&server).ok()));
+    }
+    if changed {
+        let ours = servers.iter().filter_map(|own| to_raw_value(own).ok());
+        params.set("mcpServers", &ours.chain(theirs).collect::<Vec<_>>());
     }
     Some(message.with_params(&params))
 }
@@ -231,11 +279,9 @@ pub struct Ask {
 impl Ask {
     /// Reads the prompt among a `session/prompt`'s params.
     pub fn read(params: &Object<'_>) -> Self {
-        let prompt: Vec<Value> = params
-            .get("prompt")
-            .and_then(json::read)
-            .unwrap_or_default();
-        let text = |block: &Value| block.get("text").and_then(Value::as_str).map(str::to_owned);
+        let prompt = params.get("prompt").unwrap_or("[]");
+        let prompt: Vec<&RawValue> = serde_json::from_str(prompt).unwrap_or_default();
+        let text = |block: &&RawValue| Object::parse(block.get())?.text("text");
         // Only a header at the very start names a task, so a text that merely
         // mentions one is never taken for its message.
         let first = prompt.first().and_then(text).unwrap_or_default();
@@ -302,16 +348,42 @@ mod tests {
     }
 
     #[test]
+    fn a_number_is_the_same_id_however_it_is_written() {
+        let number = |text: &str| Id::read(text).unwrap();
+        for same in ["1.0", "1e0", "10e-1"] {
+            assert_eq!(number("1"), number(same));
+            assert!(std::collections::HashSet::from([number("1")]).contains(&number(same)));
+        }
+        for other in ["2", "1.5", "\"1\"", "1e400"] {
+            assert_ne!(number("1"), number(other));
+        }
+        assert_ne!(number("9007199254740993"), number("9007199254740992"));
+        assert_eq!(number("1.5"), number("1.5"));
+    }
+
+    #[test]
+    fn odd_numbers_lose_no_server_and_stay_as_written() {
+        let odd = r#"{"name":"a","n":1e400}"#;
+        let long = r#"{"name":"b", "n":12345678901234567890123}"#;
+        let frame =
+            format!(r#"{{"method":"session/new","params":{{"mcpServers":[{odd},{long}]}}}}"#);
+        let ours = [json!({ "name": "ours" })];
+        let prepared = prepare_session(&message(&frame), "/mine", &ours, Some).unwrap();
+        let expected = format!(r#""mcpServers":[{{"name":"ours"}},{odd},{long}]"#);
+        assert!(prepared.contains(&expected), "{prepared}");
+        let params = Object::parse(r#"{"prompt":[{"text":"[Task t] hi","n":1e400}]}"#).unwrap();
+        assert_eq!(Ask::read(&params).task.as_deref(), Some("t"));
+    }
+
+    #[test]
     fn half_an_emoji_loses_no_server_and_no_prompt() {
         let opens = message(
             r#"{"method":"session/new","params":{"mcpServers":[{"name":"a\ud83d"},{"name":"b"}]}}"#,
         );
         let ours = [json!({ "name": "ours" })];
-        let prepared = prepare_session(&opens, "/mine", &ours, |server| server).unwrap();
-        assert_eq!(
-            parse(&prepared)["params"]["mcpServers"],
-            json!([{ "name": "ours" }, { "name": "a\u{fffd}" }, { "name": "b" }])
-        );
+        let prepared = prepare_session(&opens, "/mine", &ours, Some).unwrap();
+        let expected = r#""mcpServers":[{"name":"ours"},{"name":"a\ud83d"},{"name":"b"}]"#;
+        assert!(prepared.contains(expected), "{prepared}");
         let params = Object::parse(r#"{"prompt":[{"text":"[Task t] hi \ud83d"}]}"#).unwrap();
         assert_eq!(Ask::read(&params).task.as_deref(), Some("t"));
     }
@@ -381,7 +453,7 @@ mod tests {
     }
 
     fn prepared(frame: &str, servers: &[Value]) -> Option<Value> {
-        prepare_session(&message(frame), "/mine", servers, |server| server)
+        prepare_session(&message(frame), "/mine", servers, Some)
             .map(|text| parse(&text)["params"].clone())
     }
 
@@ -425,12 +497,9 @@ mod tests {
             Some(json!({ "cwd": "/mine", "mcpServers": [{ "name": "files" }] }))
         );
 
-        let adapted = prepare_session(
-            &message(frame),
-            "/",
-            &[],
-            |server| json!({ "was": server["name"] }),
-        )
+        let adapted = prepare_session(&message(frame), "/", &[], |server| {
+            Some(json!({ "was": server["name"] }))
+        })
         .unwrap();
         assert_eq!(
             parse(&adapted)["params"]["mcpServers"],

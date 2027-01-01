@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 use serde::de::{Deserialize, DeserializeOwned, Deserializer, MapAccess, Visitor};
-use serde::ser::{Serialize, SerializeMap as _, Serializer};
+use serde::ser::{Serialize, Serializer};
 use serde_json::value::{RawValue, to_raw_value};
 
 /// Reads JSON as JavaScript does: a string may hold half of a surrogate pair,
@@ -43,9 +43,18 @@ fn without_halves(text: &str) -> String {
     whole
 }
 
-/// An object whose members are still JSON text.
+/// An object whose members are still JSON text. Of a name that is there more
+/// than once the last one counts, as in JavaScript.
 #[derive(Clone, Debug, Default)]
-pub struct Object<'a>(Vec<(String, Cow<'a, RawValue>)>);
+pub struct Object<'a>(Vec<Member<'a>>);
+
+#[derive(Clone, Debug)]
+struct Member<'a> {
+    name: String,
+    /// The name as it was written.
+    written: Cow<'a, RawValue>,
+    value: Cow<'a, RawValue>,
+}
 
 impl<'a> Object<'a> {
     /// Reads an object, or nothing when `text` is anything else.
@@ -57,8 +66,8 @@ impl<'a> Object<'a> {
     pub fn get(&self, name: &str) -> Option<&str> {
         self.0
             .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value.get())
+            .rfind(|member| member.name == name)
+            .map(|member| member.value.get())
     }
 
     /// A member that is an object.
@@ -74,26 +83,27 @@ impl<'a> Object<'a> {
     /// Sets a member, where it was or at the end.
     pub fn set(&mut self, name: &str, value: &impl Serialize) {
         // Only a map whose names are not strings cannot be written.
-        if let Ok(value) = to_raw_value(value) {
-            self.put(name.to_owned(), Cow::Owned(value));
-        }
+        let (Ok(written), Ok(value)) = (to_raw_value(name), to_raw_value(value)) else {
+            return;
+        };
+        let member = Member {
+            name: name.to_owned(),
+            written: Cow::Owned(written),
+            value: Cow::Owned(value),
+        };
+        let place = self.0.iter().position(|member| member.name == name);
+        self.remove(name);
+        self.0.insert(place.unwrap_or(self.0.len()), member);
     }
 
     /// Takes a member out.
     pub fn remove(&mut self, name: &str) {
-        self.0.retain(|(key, _)| key != name);
+        self.0.retain(|member| member.name != name);
     }
 
     /// Whether it has no members.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
-    }
-
-    fn put(&mut self, name: String, value: Cow<'a, RawValue>) {
-        match self.0.iter_mut().find(|(key, _)| *key == name) {
-            Some((_, old)) => *old = value,
-            None => self.0.push((name, value)),
-        }
     }
 }
 
@@ -109,8 +119,12 @@ impl<'de: 'a, 'a> Deserialize<'de> for Object<'a> {
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Object<'de>, A::Error> {
                 let mut object = Object::default();
-                while let Some((name, value)) = map.next_entry::<String, &'de RawValue>()? {
-                    object.put(name, Cow::Borrowed(value));
+                while let Some((written, value)) = map.next_entry::<&RawValue, &RawValue>()? {
+                    object.0.push(Member {
+                        name: read(written.get()).unwrap_or_default(),
+                        written: Cow::Borrowed(written),
+                        value: Cow::Borrowed(value),
+                    });
                 }
                 Ok(object)
             }
@@ -121,17 +135,19 @@ impl<'de: 'a, 'a> Deserialize<'de> for Object<'a> {
 
 impl Serialize for Object<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(self.0.len()))?;
-        for (name, value) in &self.0 {
-            map.serialize_entry(name, value)?;
-        }
-        map.end()
+        let text = RawValue::from_string(self.to_string());
+        text.map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
     }
 }
 
 impl fmt::Display for Object<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&serde_json::to_string(self).map_err(|_| fmt::Error)?)
+        for (index, member) in self.0.iter().enumerate() {
+            f.write_str(if index == 0 { "{" } else { "," })?;
+            write!(f, "{}:{}", member.written.get(), member.value.get())?;
+        }
+        f.write_str(if self.is_empty() { "{}" } else { "}" })
     }
 }
 
@@ -185,9 +201,32 @@ mod tests {
         let object = Object::parse(cut).unwrap();
         assert_eq!(object.text("title").as_deref(), Some("\u{fffd}"));
         assert_eq!(object.to_string(), cut, "it goes on as it came");
+        let named = r#"{"\ud83d":1,"\u0061":2}"#;
+        let object = Object::parse(named).unwrap();
+        assert_eq!(
+            (object.get("a"), object.to_string().as_str()),
+            (Some("2"), named)
+        );
         for broken in [r#""\"#, r#""\é"#, r#""\u12"#, "{"] {
             assert_eq!(read::<String>(broken), None, "{broken}");
         }
+    }
+
+    #[test]
+    fn a_member_written_twice_is_set_once() {
+        let mut object = Object::parse(r#"{"a":1,"b":2,"a":3}"#).unwrap();
+        assert_eq!(object.get("a"), Some("3"));
+        object.set("a", &4);
+        assert_eq!(object.to_string(), r#"{"a":4,"b":2}"#);
+    }
+
+    #[test]
+    fn an_object_with_very_many_members_is_read_at_once() {
+        let members: Vec<_> = (0..200_000).map(|n| format!("\"{n}\":{n}")).collect();
+        let text = format!("{{{}}}", members.join(","));
+        let started = std::time::Instant::now();
+        assert_eq!(Object::parse(&text).unwrap().get("199999"), Some("199999"));
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
     }
 
     #[test]
