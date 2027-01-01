@@ -408,6 +408,7 @@ async fn a_terminal_shows_how_far_a_download_is() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_download_that_is_stopped_leaves_nothing() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -427,8 +428,5 @@ async fn a_download_that_is_stopped_leaves_nothing() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     gateway.terminate().await;
     gateway.finish().await;
-    if cfg!(unix) {
-        // Windows ends it without a word.
-        assert_eq!(all(&workspace.home()), Vec::<PathBuf>::new());
-    }
+    assert_eq!(all(&workspace.home()), Vec::<PathBuf>::new());
 }

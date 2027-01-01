@@ -126,7 +126,7 @@ async fn carry_out(options: &Options, folder: &Path) -> Result<Exit, String> {
     }
     if options.command.needs_no_workspace() {
         return match launch(options, folder, Vec::new()).await? {
-            Ok(launch) => ask::run(options, &launch).await,
+            Ok((launch, signals)) => ask::run(options, &launch, signals).await,
             Err(exit) => Ok(exit),
         };
     }
@@ -142,21 +142,23 @@ async fn carry_out(options: &Options, folder: &Path) -> Result<Exit, String> {
             given.unwrap_or(url)
         )
     })?;
-    let launch = match launch(options, folder, workspace.env.clone()).await? {
-        Ok(launch) => launch,
+    let (launch, signals) = match launch(options, folder, workspace.env.clone()).await? {
+        Ok(ready) => ready,
         Err(exit) => return Ok(exit),
     };
     let settings = settings(options, folder, endpoint, token, &servers);
-    Ok(Exit::Code(run::run(settings, launch).await))
+    Ok(Exit::Code(run::run(settings, launch, signals).await))
 }
 
 /// How the agent is started, once it is known that it can run, or how to exit
-/// instead. `env` is what `.mcp.json` gives it.
+/// instead. `env` is what `.mcp.json` gives it. The signals are listened to from
+/// here on: one that came between two listeners would be lost.
 async fn launch(
     options: &Options,
     folder: &Path,
     mut env: Vec<(String, String)>,
-) -> Result<Result<Launch, Exit>, String> {
+) -> Result<Result<(Launch, Signals), Exit>, String> {
+    let mut signals = None;
     let command = if let Some(id) = &options.agent {
         let url = options.registry_url.as_deref();
         let registry = Registry::fetch(url.unwrap_or(registry::DEFAULT_URL)).await?;
@@ -168,7 +170,7 @@ async fn launch(
             // name must not download hundreds of megabytes.
             install: options.command != Command::ListModels || !options.json,
         };
-        let mut signals = Signals::new();
+        let signals = signals.insert(Signals::new());
         let found = tokio::select! {
             found = install::find(&registry, id, &terms) => found?,
             // What was downloaded so far goes with this.
@@ -187,11 +189,12 @@ async fn launch(
     };
     let program = command.first().map_or("", String::as_str);
     launch::check(program, options.agent.is_some())?;
-    Ok(Ok(Launch {
+    let launch = Launch {
         command,
         env,
         folder: folder.to_owned(),
-    }))
+    };
+    Ok(Ok((launch, signals.unwrap_or_else(Signals::new))))
 }
 
 /// What the bridge runs with.

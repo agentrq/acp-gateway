@@ -111,25 +111,68 @@ async fn a_machine_without_a_build_is_named() {
     assert!(why.ends_with("(it publishes: nothing)."), "{why}");
 }
 
-#[test]
-fn the_first_to_install_wins() {
+#[tokio::test]
+async fn the_first_to_install_wins() {
     let temp = tempfile::TempDir::new().unwrap();
-    let (ready, folder) = (temp.path().join("ready"), temp.path().join("folder"));
-    let program = folder.join("a");
-    let prepare = |text: &str| {
-        std::fs::create_dir(&ready).unwrap();
-        std::fs::write(ready.join("a"), text).unwrap();
-    };
+    let in_temp = |name: &str| temp.path().join(name);
+    let (ready, folder, aside) = (in_temp("ready"), in_temp("folder"), in_temp("aside"));
     // What another gateway left half done is replaced, what it finished is not.
     std::fs::create_dir(&folder).unwrap();
     std::fs::write(folder.join("half"), "").unwrap();
     for text in ["first", "second"] {
-        prepare(text);
-        put(&ready, &folder, &program).unwrap();
-        assert_eq!(std::fs::read_to_string(&program).unwrap(), "first");
+        std::fs::create_dir(&ready).unwrap();
+        std::fs::write(ready.join("a"), text).unwrap();
+        put(&ready, &folder, "a", &aside).await.unwrap();
+        assert_eq!(std::fs::read_to_string(folder.join("a")).unwrap(), "first");
         assert!(!folder.join("half").exists());
+        assert!(aside.join("half").exists());
         let _gone = std::fs::remove_dir_all(&ready);
     }
+}
+
+#[tokio::test]
+async fn many_gateways_install_at_once() {
+    for _ in 0..50 {
+        let temp = tempfile::TempDir::new().unwrap();
+        let folder = temp.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("half"), "").unwrap();
+        let start = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let gateways = ["1", "2", "3", "4"].map(|name| {
+            let (own, folder) = (temp.path().join(name), folder.clone());
+            let start = std::sync::Arc::clone(&start);
+            std::thread::spawn(move || {
+                let ready = own.join("ready");
+                std::fs::create_dir_all(&ready).unwrap();
+                std::fs::write(ready.join("a"), "").unwrap();
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .unwrap();
+                start.wait();
+                runtime.block_on(async { put(&ready, &folder, "a", &own.join("aside")).await })
+            })
+        });
+        for gateway in gateways {
+            gateway.join().unwrap().unwrap();
+        }
+        assert!(folder.join("a").exists());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_tool_that_is_stopped_writes_nothing_more() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let busy = ["-c", "trap '' TERM; while :; do echo >> busy; done"];
+    let run = run_tool(Path::new("sh"), &busy, temp.path());
+    let stopped = tokio::time::timeout(Duration::from_millis(300), run).await;
+    assert!(stopped.is_err());
+    let length = || std::fs::metadata(temp.path().join("busy")).unwrap().len();
+    let before = length();
+    assert!(before > 0);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(length(), before);
 }
 
 #[tokio::test]

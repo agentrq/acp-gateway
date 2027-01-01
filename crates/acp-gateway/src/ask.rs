@@ -17,8 +17,11 @@ const CLOSING: Duration = Duration::from_secs(2);
 
 /// Carries out the command that `options` name with the agent of `launch`, and
 /// returns how to exit.
-pub async fn run(options: &Options, launch: &Launch) -> Result<Exit, String> {
-    let mut signals = Signals::new();
+pub(crate) async fn run(
+    options: &Options,
+    launch: &Launch,
+    mut signals: Signals,
+) -> Result<Exit, String> {
     tokio::select! {
         done = carry_out(options, launch) => done.map(|()| Exit::Code(0)),
         // What was under way is dropped, which ends the agent and gives the

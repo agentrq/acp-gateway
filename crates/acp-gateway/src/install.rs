@@ -7,16 +7,20 @@
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest;
 
 use crate::endpoint::node_platform;
 use crate::http;
-use crate::launch::Owned;
 use crate::log::{debug, say};
 use crate::npx;
 use crate::progress::Progress;
 use crate::registry::{Agent, Binary, Package, Registry};
+
+/// How long the folders may be in use: by another gateway that installs the
+/// same, and on Windows by a virus scanner that reads a file in one.
+const IN_USE: Duration = Duration::from_secs(if cfg!(windows) { 20 } else { 1 });
 
 /// How an agent of the registry is started.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -221,7 +225,9 @@ async fn download(
         ));
     }
     make_runnable(&staged).map_err(|why| cannot_write(&staged, &why))?;
-    put(&unpacked, &folder, &program).map_err(|why| cannot_write(&folder, &why))?;
+    put(&unpacked, &folder, &build.cmd, &staging.0.join("aside"))
+        .await
+        .map_err(|why| cannot_write(&folder, &why))?;
     say(&format!(
         "[registry] Installed {id} {version} to {}",
         folder.display()
@@ -269,7 +275,13 @@ impl Staging {
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        let _gone = std::fs::remove_dir_all(&self.0);
+        // Windows may need a moment until nothing in it is open.
+        for _ in 0..20 {
+            if std::fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
@@ -370,6 +382,22 @@ fn tar() -> PathBuf {
         .unwrap_or_else(|| "tar".into())
 }
 
+/// A tool that is gone when this is, so that it puts nothing more into the
+/// folder that is taken away next.
+struct Unpacking(tokio::process::Child);
+
+impl Drop for Unpacking {
+    fn drop(&mut self) {
+        let _gone = self.0.start_kill();
+        for _ in 0..200 {
+            if !matches!(self.0.try_wait(), Ok(None)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 async fn run_tool(tool: &Path, args: &[&str], folder: &Path) -> Result<(), String> {
     let name = tool.file_stem().unwrap_or_default().to_string_lossy();
     let cannot = |why: std::io::Error| {
@@ -386,14 +414,13 @@ async fn run_tool(tool: &Path, args: &[&str], folder: &Path) -> Result<(), Strin
         .spawn()
         .map_err(cannot)?;
     let stderr = child.stderr.take();
-    // Ended with this, before the folder it unpacks into is taken away.
-    let mut child = Owned::new(child);
+    let mut child = Unpacking(child);
     let mut said = Vec::new();
     if let Some(mut stderr) = stderr {
         use tokio::io::AsyncReadExt as _;
         let _length = stderr.read_to_end(&mut said).await;
     }
-    let status = child.wait().await.map_err(cannot)?;
+    let status = child.0.wait().await.map_err(cannot)?;
     if status.success() {
         return Ok(());
     }
@@ -421,13 +448,33 @@ fn make_runnable(_program: &Path) -> std::io::Result<()> {
 }
 
 /// Puts what is ready in its place. Another gateway may have been faster, and
-/// its agent may run already: that one stays. What has no program is no agent.
-fn put(ready: &Path, folder: &Path, program: &Path) -> std::io::Result<()> {
-    if std::fs::rename(ready, folder).is_ok() || program.exists() {
-        return Ok(());
+/// its agent may run already: that one stays. What has no program is no agent,
+/// and goes to `aside`.
+async fn put(ready: &Path, folder: &Path, cmd: &str, aside: &Path) -> std::io::Result<()> {
+    let has_program = |folder: &Path| inside(folder, cmd).is_some_and(|program| program.exists());
+    let until = Instant::now() + IN_USE;
+    loop {
+        let Err(why) = std::fs::rename(ready, folder) else {
+            return Ok(());
+        };
+        if has_program(folder) {
+            return Ok(());
+        }
+        // Moved and looked at again, not deleted where it is: the other gateway
+        // may have put its agent there just now.
+        if std::fs::rename(folder, aside).is_ok() {
+            if has_program(aside) && std::fs::rename(aside, folder).is_ok() {
+                return Ok(());
+            }
+            if std::fs::rename(ready, folder).is_ok() || has_program(folder) {
+                return Ok(());
+            }
+        }
+        if Instant::now() >= until {
+            return Err(why);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let _cleared = std::fs::remove_dir_all(folder);
-    std::fs::rename(ready, folder)
 }
 
 #[cfg(test)]

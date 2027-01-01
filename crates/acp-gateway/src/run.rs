@@ -55,7 +55,7 @@ struct World {
 }
 
 /// Bridges the agent until told to end, and returns the code to exit with.
-pub async fn run(settings: Settings, launch: Launch) -> u8 {
+pub(crate) async fn run(settings: Settings, launch: Launch, signals: Signals) -> u8 {
     let mut world = World {
         launch,
         endpoint: settings.endpoint.clone(),
@@ -70,7 +70,7 @@ pub async fn run(settings: Settings, launch: Launch) -> u8 {
         relaying: None,
         failed: VecDeque::new(),
         held: false,
-        signals: Signals::new(),
+        signals,
     };
     let mut bridge = Bridge::new(settings, is_verbose(), random, Now::get());
     let mut actions = bridge.start();
