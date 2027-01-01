@@ -25,6 +25,7 @@ import {
   cliLoginCommand,
   describeAuthMethods,
   errorText,
+  inForeground,
   isAuthRequiredError,
   listAuthMethods,
   login,
@@ -1389,6 +1390,7 @@ export function nativeOptionsFor(
     login: interactive
       ? () => runAgentCommand("login", acpCmdArgs, agentrqConfig.env, options.authMethodId)
       : undefined,
+    inForeground,
   };
 }
 

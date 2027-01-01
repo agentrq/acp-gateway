@@ -74,6 +74,8 @@ const FATAL_ERRORS: ReadonlySet<string> = new Set([
 const ACK_EVERY = 64;
 /** An agent that asks for a login again within this long of one is not logged in again. */
 const LOGIN_RETRY_MS = 5 * 60_000;
+/** How long an agent may take to go before its login starts all the same. */
+const PARTING_MS = 2000;
 const ACK_INTERVAL_MS = 1000;
 const RESPAWN_LIMIT = 5;
 const RESPAWN_WINDOW_MS = 5 * 60_000;
@@ -166,6 +168,8 @@ export interface NativeOptions {
   login?: () => Promise<void>;
   /** Reads a line at the terminal until aborted, for relaying a loopback OAuth redirect. */
   askUntil?: AbortableAsker;
+  /** Whether the terminal can be used right now; without it, it can. */
+  inForeground?: () => boolean;
   /** The servers from .mcp.json, handed to every session the agent opens. */
   mcpServers?: McpServerConfig[];
   /** `process.versions.node`, for the Node 22 check. */
@@ -298,10 +302,15 @@ export async function runNative(o: NativeOptions): Promise<void> {
     string,
     { method: string; startedAt: number; stalled: boolean; sawStderr: boolean; timer: ReturnType<typeof setTimeout> }
   >();
-  let authAbort: AbortController | undefined;
-  let authRelaying: Promise<void> | undefined;
+  /** The line the agent has not finished on stderr, which may name a sign-in. */
   let authStderrBuf = "";
-  let authPromptDetected = false;
+  /**
+   * A browser sign-in the agent waits for, with the requests that were open
+   * meanwhile: it is over with the last of them. AgentRQ may have forgotten
+   * them, with the connection they came on. `asking` ends the question for the
+   * browser's address; once that is `over`, a page shown again is asked about again.
+   */
+  let browser: { redirect: string; requests: Set<string>; asking?: AbortController; over?: boolean } | undefined;
   let sessionStderrBuf = "";
   let sessionStderrStreaming = false;
   /** Tool call id → human-readable title remembered from `session/update` notifications. */
@@ -349,11 +358,48 @@ export async function runNative(o: NativeOptions): Promise<void> {
   const clearAuthWatch = () => {
     authRequests.clear();
     authStderrBuf = "";
-    authRelaying = undefined;
-    authPromptDetected = false;
-    if (authAbort) {
-      authAbort.abort();
-      authAbort = undefined;
+  };
+
+  const stopRelaying = () => {
+    browser?.asking?.abort();
+    browser = undefined;
+  };
+
+  /** This request is over, and with the last of them the browser's sign-in. */
+  const browserDone = (key: string) => {
+    if (browser?.requests.delete(key) && browser.requests.size === 0) stopRelaying();
+  };
+
+  /** Looks for a browser sign-in in what the agent says while it signs in or opens a session. */
+  const watchForBrowser = (chunk: string) => {
+    if (authRequests.size === 0 && sessionOpenRequests.size === 0 && !browser) return;
+    const lines = (authStderrBuf + chunk).split("\n");
+    authStderrBuf = lines.pop()!.slice(-AGENT_STDERR_TAIL_LENGTH);
+    // The latest is the one that is waited for.
+    const redirect = lines.reverse().map(findLoopbackRedirect).find(Boolean);
+    if (!redirect) return;
+    const known = redirect.href === browser?.redirect && !browser.over;
+    if (!known) {
+      const requests = browser?.requests ?? new Set([...authRequests.keys(), ...sessionOpenRequests.keys()]);
+      stopRelaying();
+      const atTerminal = (o.login !== undefined || o.askUntil !== undefined) && (o.inForeground?.() ?? true);
+      browser = { redirect: redirect.href, requests, asking: atTerminal ? new AbortController() : undefined };
+    }
+    const current = browser!;
+    // A page that goes back to the same place may still be a new one.
+    if (authRequests.size === 0 && !(known && (isVerbose() || sessionStderrStreaming))) {
+      if (!isVerbose() && !sessionStderrStreaming) {
+        sessionStderrStreaming = sessionOpenRequests.size > 0;
+        flushSessionStderr();
+      }
+      const hint = current.asking
+        ? "[auth] The agent started browser sign-in during session setup; waiting for sign-in..."
+        : "[auth] The agent started browser sign-in during session setup, but no interactive terminal is attached; run `acp-gateway --login` to re-authenticate.";
+      console.error(hint);
+      sendControl({ agentrqBridge: "stderr", lines: [hint] });
+    }
+    if (!known && current.asking) {
+      void relayLoopbackRedirect(redirect, current.asking.signal, o.askUntil).then(() => (current.over = true));
     }
   };
 
@@ -432,6 +478,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
   const stop = (code: number) => {
     if (stopped) return;
     stopped = true;
+    stopRelaying();
     clearAuthWatch();
     clearSessionOpenWatch();
     for (const t of timers) clearTimeout(t);
@@ -540,6 +587,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
     received = 0;
     unacked = 0;
     agentFresh = true;
+    stopRelaying();
     epoch = 0;
     requestIds.clear();
     initRequestId = undefined;
@@ -572,32 +620,13 @@ export async function runNative(o: NativeOptions): Promise<void> {
       if (a.replaced) return;
       if (isVerbose() || authRequests.size > 0 || sessionStderrStreaming) {
         process.stderr.write(chunk);
-      } else if (sessionOpenRequests.size > 0) {
-        sessionStderrBuf = (sessionStderrBuf + chunk).slice(-AGENT_STDERR_TAIL_LENGTH);
+      } else if (sessionOpenRequests.size > 0 || browser) {
+        sessionStderrBuf += chunk;
       }
       for (const entry of sessionOpenRequests.values()) entry.sawStderr = true;
-      if ((authRequests.size > 0 || sessionOpenRequests.size > 0) && !authPromptDetected) {
-        authStderrBuf = (authStderrBuf + chunk).slice(-AGENT_STDERR_TAIL_LENGTH);
-        const redirect = findLoopbackRedirect(authStderrBuf.slice(0, authStderrBuf.lastIndexOf("\n") + 1));
-        if (redirect) {
-          authPromptDetected = true;
-          if (authRequests.size === 0) {
-            if (!isVerbose() && !sessionStderrStreaming) {
-              sessionStderrStreaming = true;
-              flushSessionStderr();
-            }
-            const hint =
-              o.login !== undefined || o.askUntil !== undefined
-                ? "[auth] The agent started browser sign-in during session setup; waiting for sign-in..."
-                : "[auth] The agent started browser sign-in during session setup, but no interactive terminal is attached; run `acp-gateway --login` to re-authenticate.";
-            console.error(hint);
-            sendControl({ agentrqBridge: "stderr", lines: [hint] });
-          }
-          if ((o.login !== undefined || o.askUntil !== undefined) && authAbort) {
-            authRelaying = relayLoopbackRedirect(redirect, authAbort.signal, o.askUntil);
-          }
-        }
-      }
+      // It shows all that was kept, so only the rest is cut.
+      watchForBrowser(chunk);
+      sessionStderrBuf = sessionStderrBuf.slice(-AGENT_STDERR_TAIL_LENGTH);
       const parts = (partial + chunk).split("\n");
       partial = parts.pop() ?? "";
       a.stderr.push(...parts.map((l) => l.replace(/\r$/, "")));
@@ -753,6 +782,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
       }
     } else if (shape?.isResponse) {
       const idKey = String(shape.id);
+      browserDone(idKey);
       if (authRequests.has(idKey)) {
         const methodId = authRequests.get(idKey);
         authRequests.delete(idKey);
@@ -762,6 +792,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
             `[auth] Authentication failed (${methodId}): ${shape.error.message ?? shape.error.code ?? "unknown"}`,
           );
         } else {
+          stopRelaying();
           console.error(`[auth] Logged in with "${methodId}".`);
         }
       }
@@ -1117,6 +1148,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
           ? `${epoch}:${shape.params.requestId}`
           : String(shape.params.requestId);
       promptTasks.delete(agentReqId);
+      browserDone(agentReqId);
       if (authRequests.delete(agentReqId) && authRequests.size === 0 && sessionOpenRequests.size === 0) {
         clearAuthWatch();
       }
@@ -1146,13 +1178,13 @@ export async function runNative(o: NativeOptions): Promise<void> {
       const agentId = epoch > 0 ? `${epoch}:${shape.id}` : shape.id;
       if (shape.method === "authenticate") {
         const methodId = typeof shape.params?.methodId === "string" && shape.params.methodId ? shape.params.methodId : "default";
-        if (!authAbort) authAbort = new AbortController();
         authRequests.set(String(agentId), methodId);
+        browser?.requests.add(String(agentId));
         console.error(`[auth] The agent requires authentication (${methodId}); waiting for sign-in...`);
       } else if (SESSION_OPEN_METHODS.has(shape.method)) {
         const key = String(agentId);
         const method = shape.method;
-        if (!authAbort) authAbort = new AbortController();
+        browser?.requests.add(key);
         const entry = {
           method,
           startedAt: now(),
@@ -1168,7 +1200,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
           const elapsedSec = Math.max(1, Math.round((now() - entry.startedAt) / 1000));
           const msg =
             `[acp-gateway] ${entry.method} is still waiting on the agent after ${elapsedSec} s` +
-            (authPromptDetected
+            (browser
               ? " (waiting for browser sign-in)."
               : entry.sawStderr
                 ? "."
@@ -1376,19 +1408,29 @@ export async function runNative(o: NativeOptions): Promise<void> {
    * is a terminal to do it at, and it was not tried a moment ago — an agent
    * still refusing straight after a login will not be helped by another.
    */
-  const canLogInHere = () => o.login !== undefined && (lastLogin === undefined || now() - lastLogin > LOGIN_RETRY_MS);
+  const canLogInHere = () =>
+    o.login !== undefined &&
+    (lastLogin === undefined || now() - lastLogin > LOGIN_RETRY_MS) &&
+    (o.inForeground?.() ?? true);
 
   /** Logs the agent in at this terminal, then starts it again on a new connection. */
   const logInAndRestart = async () => {
     console.error("[acp-gateway] The agent needs a login AgentRQ cannot run; logging it in at this terminal.");
     lastLogin = now();
     generation++;
-    // Still running: an agent that exits takes the socket down with it, so its
-    // close never reaches here.
-    agent.replaced = true;
-    terminateAgentProcess(agent.child);
+    stopRelaying();
     clearAuthWatch();
     clearSessionOpenWatch();
+    if (!agent.ended) {
+      agent.replaced = true;
+      // It may hold what the login needs, such as a port.
+      await new Promise<void>((resolve) => {
+        agent.child.once("exit", () => resolve());
+        setTimeout(resolve, PARTING_MS).unref();
+        terminateAgentProcess(agent.child);
+      });
+      if (stopped) return;
+    }
     try {
       await o.login!();
     } catch (err) {
@@ -1427,6 +1469,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
   const onAgentExit = (a: Agent, code: number | null, signal: string | null) => {
     generation++;
     clearDrainPoll();
+    stopRelaying();
     clearAuthWatch();
     clearSessionOpenWatch();
     console.error(`[acp-gateway] The agent exited (code=${code}, signal=${signal}).`);
@@ -1442,6 +1485,12 @@ export async function runNative(o: NativeOptions): Promise<void> {
     }
     for (const t of timers) clearTimeout(t);
     timers.clear();
+    if (loginNeeded) {
+      // It did not wait for AgentRQ to hang up.
+      loginNeeded = false;
+      void logInAndRestart();
+      return;
+    }
 
     const t = now();
     exits.push(t);
