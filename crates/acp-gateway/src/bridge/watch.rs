@@ -176,29 +176,33 @@ impl Bridge {
         let Some(redirect) = lines.lines().rev().find_map(loopback_redirect) else {
             return;
         };
-        let requests = match watch.browser.take() {
-            Some(known) if known.redirect == redirect && known.question != Question::Over => {
-                watch.browser = Some(known);
-                return;
-            }
-            Some(earlier) => earlier.requests,
-            None => {
+        let known = watch
+            .browser
+            .as_ref()
+            .filter(|browser| browser.redirect == redirect && browser.question != Question::Over);
+        let question = known.map(|browser| browser.question);
+        let here =
+            question.map_or_else(self.settings.interactive, |known| known == Question::Asked);
+        if question.is_none() {
+            let earlier = watch.browser.take().map(|browser| browser.requests);
+            let requests = earlier.unwrap_or_else(|| {
                 let signing_in = watch.signing_in.iter().map(|(id, _)| id);
                 let opening = watch.opening.iter().map(|opening| &opening.id);
                 signing_in.chain(opening).cloned().collect()
-            }
-        };
-        let here = (self.settings.interactive)();
-        watch.browser = Some(Browser {
-            redirect: redirect.clone(),
-            requests,
-            question: if here {
-                Question::Asked
-            } else {
-                Question::Impossible
-            },
-        });
-        if !asked_to {
+            });
+            watch.browser = Some(Browser {
+                redirect: redirect.clone(),
+                requests,
+                question: if here {
+                    Question::Asked
+                } else {
+                    Question::Impossible
+                },
+            });
+        }
+        // A page that goes back to the same place may still be a new one.
+        let seen = question.is_some() && (self.verbose || watch.showing);
+        if !asked_to && !seen {
             // AgentRQ did not ask for it, so nobody knows yet.
             watch.showing = !watch.opening.is_empty();
             self.show_kept();
@@ -208,7 +212,7 @@ impl Bridge {
                 "[auth] The agent started browser sign-in during session setup, but no interactive terminal is attached; run `acp-gateway --login` to re-authenticate."
             }.into());
         }
-        if here {
+        if here && question.is_none() {
             self.actions.push(Action::Relay(redirect));
         }
     }
