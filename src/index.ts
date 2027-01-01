@@ -385,6 +385,9 @@ function endWithGateway(child: ReturnType<typeof spawn>): void {
 function endAgentsAndExit(signal: NodeJS.Signals): void {
   for (const child of runningAgents) terminateAgentNow(child);
   stopListening();
+  // A question may have the terminal take keys rather than lines. Only a
+  // terminal has this, and nothing else puts it back from here on.
+  process.stdin.setRawMode?.(false);
   // Ended by the signal itself: a shell script goes on after a command that
   // only exits with a code of its own.
   process.kill(process.pid, signal);
