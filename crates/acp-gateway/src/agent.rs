@@ -182,7 +182,12 @@ impl Agent {
             params,
         };
         let sent = self.connection.send_request(request);
-        Ok(sent.block_task().await?)
+        let answer = sent.block_task().await.map_err(Failure::from);
+        if answer == Err(Failure::Closed) {
+            // Even one that exits as if all were well may have said why.
+            self.ears.explain();
+        }
+        answer
     }
 
     /// Asks the agent for a session in `folder`.
@@ -328,11 +333,37 @@ fn message(line: String) -> Result<String, String> {
     if !line.trim_start().starts_with('{') {
         return Err(line);
     }
-    if serde_json::from_str::<Value>(&line).is_ok() {
-        return Ok(line);
+    let Some(Value::Object(mut message)) = json::read(&line) else {
+        return Err(line);
+    };
+    if !message.contains_key("method") {
+        mend_answer(&mut message);
     }
-    let read = json::read::<Value>(&line).map(|message| message.to_string());
-    read.ok_or(line)
+    message.insert("jsonrpc".into(), "2.0".into());
+    Ok(Value::Object(message).to_string())
+}
+
+/// Makes an answer one the library takes. It passes over any other in silence,
+/// and whoever asked would wait for ever.
+fn mend_answer(answer: &mut serde_json::Map<String, Value>) {
+    let error = answer.remove("error").unwrap_or_default();
+    if error.is_null() {
+        answer.entry("result").or_insert(Value::Null);
+        return;
+    }
+    answer.remove("result");
+    let code = error["code"]
+        .as_i64()
+        .and_then(|code| i32::try_from(code).ok());
+    let message = error["message"].as_str().map(str::to_owned);
+    let mut mended = json!({
+        "code": code.unwrap_or(-32603),
+        "message": message.unwrap_or_else(|| text(&error)),
+    });
+    if let Some(data) = error.get("data") {
+        mended["data"] = data.clone();
+    }
+    answer.insert("error".into(), mended);
 }
 
 /// How an agent ended: an error when that was not a clean exit, or one of the
@@ -513,6 +544,37 @@ mod tests {
         let other = sdk::Error::new(-32603, "Authentication required");
         assert!(!Failure::from(other).wants_sign_in());
         assert!(!Failure::Closed.wants_sign_in());
+    }
+
+    #[test]
+    fn an_answer_is_mended_rather_than_waited_for() {
+        for (said, read) in [
+            (
+                r#"{"id":1,"result":2,"error":null}"#,
+                json!({ "id": 1, "result": 2 }),
+            ),
+            (r#"{"id":1}"#, json!({ "id": 1, "result": null })),
+            (
+                r#"{"id":1,"result":null,"error":{"code":-32000,"message":"m","data":[1]}}"#,
+                json!({ "id": 1, "error": { "code": -32000, "message": "m", "data": [1] } }),
+            ),
+            (
+                r#"{"id":1,"error":"no"}"#,
+                json!({ "id": 1, "error": { "code": -32603, "message": "no" } }),
+            ),
+            (
+                r#"{"method":"m","error":0}"#,
+                json!({ "method": "m", "error": 0 }),
+            ),
+        ] {
+            let mut read = read;
+            read["jsonrpc"] = "2.0".into();
+            let message = message(said.into()).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&message).unwrap(), read);
+        }
+        for said in ["word", "{", "[]"] {
+            assert_eq!(message(said.into()), Err(said.into()));
+        }
     }
 
     #[test]

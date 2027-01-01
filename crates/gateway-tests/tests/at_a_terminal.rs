@@ -208,13 +208,15 @@ async fn a_browser_here_needs_no_help() {
     let request = agent.expect("authenticate").await;
     agent.complain(&line).await;
     gateway.says(PASTE).await;
-    gateway.type_(&format!("http://{address}/back?code=1\r"));
+    gateway.type_(&format!("http://{address}/back?code=secret\r"));
     gateway
         .says(&format!("[auth] Could not reach the agent at {address} ("))
         .await;
     agent.answer(&request, json!({})).await;
     agent.gone().await;
-    accept(gateway).await;
+    let finished = accept(gateway).await;
+    let after = finished.stderr.split("Could not reach").nth(1).unwrap();
+    assert!(!after.contains("secret"), "{after}");
 }
 
 #[tokio::test]
@@ -372,5 +374,16 @@ async fn being_stopped_at_a_question_gives_the_terminal_back() {
     })
     .await;
     // By the signal itself, or a shell script would go on with what comes next.
+    assert_eq!(gateway.finish().await.code, None);
+}
+
+#[tokio::test]
+async fn a_sign_in_program_ends_with_the_gateway() {
+    let methods = json!([{ "id": "tty", "name": "Terminal", "type": "terminal" }]);
+    let (mut gateway, mut agent) = start(&["--login"], methods).await;
+    let mut login = gateway.agent().await;
+    gateway.terminate().await;
+    login.gone().await;
+    agent.gone().await;
     assert_eq!(gateway.finish().await.code, None);
 }

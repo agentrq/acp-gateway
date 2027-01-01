@@ -5,14 +5,14 @@ use std::process::ExitStatus;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::process::{Child, ChildStderr, ChildStdout};
+use tokio::process::{ChildStderr, ChildStdout};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Utf8Bytes;
 
 use crate::bridge::Event;
-use crate::launch::{self, Launch};
+use crate::launch::{Launch, Owned};
 use crate::lines::{Line, LineSplitter, MAX_LINE_BYTES};
 
 /// How long what an agent said last may take to arrive once it is gone. A
@@ -30,28 +30,6 @@ pub(crate) struct Process {
     ready: VecDeque<Event>,
     /// How it ended, and until when its last words are waited for.
     ended: Option<(ExitStatus, Instant)>,
-}
-
-/// A child that is asked to end when nobody needs it any more, however that
-/// comes about: one that ignores its closed stdin would go on for ever.
-struct Owned {
-    child: Child,
-    asked: bool,
-}
-
-impl Owned {
-    fn end(&mut self) {
-        // Once only: some agents take a second time for "at once".
-        if !std::mem::replace(&mut self.asked, true) {
-            launch::end(&mut self.child);
-        }
-    }
-}
-
-impl Drop for Owned {
-    fn drop(&mut self) {
-        self.end();
-    }
 }
 
 /// A stream that is read until it ends.
@@ -110,10 +88,7 @@ impl Process {
             stdin,
             stdout: Reader::new(child.stdout.take()),
             stderr: Reader::new(child.stderr.take()),
-            child: Owned {
-                child,
-                asked: false,
-            },
+            child: Owned::new(child),
             lines: LineSplitter::new(MAX_LINE_BYTES),
             ready: VecDeque::new(),
             ended: None,
@@ -136,7 +111,7 @@ impl Process {
                 std::future::pending::<()>().await;
             };
             tokio::select! {
-                _gone = self.child.child.wait() => {}
+                _gone = self.child.wait() => {}
                 () = unheard => {}
             }
         })
@@ -163,7 +138,7 @@ impl Process {
                     self.stdout.stream = None;
                     self.stderr.stream = None;
                 }
-                status = self.child.child.wait(), if self.ended.is_none() => match status {
+                status = self.child.wait(), if self.ended.is_none() => match status {
                     Ok(status) => self.ended = Some((status, Instant::now() + LAST_WORDS)),
                     Err(error) => return Event::NotStarted(error.to_string()),
                 },

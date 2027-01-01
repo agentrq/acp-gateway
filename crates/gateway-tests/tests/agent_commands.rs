@@ -589,3 +589,27 @@ async fn an_agent_that_refuses_its_greeting_is_ended() {
         finished.stderr
     );
 }
+
+#[tokio::test]
+async fn an_agent_that_quits_quietly_is_explained_too() {
+    let (gateway, mut agent) = ask(&["--list-models"], json!({ "protocolVersion": 1 })).await;
+    agent.expect("session/new").await;
+    agent.complain("licence expired").await;
+    agent.exit(0).await;
+    let finished = gateway.finish().await;
+    assert_eq!(finished.code, Some(1));
+    let said =
+        "[acp] The agent's last output:\nlicence expired\n[acp-gateway] ACP connection closed\n";
+    assert!(finished.stderr.ends_with(said), "{}", finished.stderr);
+}
+
+#[tokio::test]
+async fn an_answer_with_an_empty_error_is_not_waited_for() {
+    let (gateway, mut agent) = ask(&["--list-models"], json!({ "protocolVersion": 1 })).await;
+    let request = agent.expect("session/new").await;
+    agent
+        .say(json!({ "jsonrpc": "2.0", "id": request["id"], "result": { "sessionId": "s" }, "error": null }))
+        .await;
+    agent.gone().await;
+    gateway.finish().await;
+}
