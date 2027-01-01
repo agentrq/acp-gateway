@@ -18,6 +18,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "url",
  "webpki-roots 1.0.12",

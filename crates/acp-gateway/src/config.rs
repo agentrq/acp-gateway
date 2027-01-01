@@ -153,7 +153,7 @@ fn server_of(name: &str, entry: &Value, file: &Path, source: &Path) -> Result<Mc
             .filter(|text| !text.is_empty())
             .map(str::to_owned)
     };
-    let (url, command) = (text("url"), text("command"));
+    let (url, command) = (text("url").map(web_address), text("command"));
     let place = format!("MCP server \"{name}\" in {}", file.display());
     let transport = match entry.get("type") {
         None if url.is_some() => Transport::Http,
@@ -248,6 +248,18 @@ pub fn workspace(servers: &[McpServer]) -> Result<&McpServer, String> {
         .ok_or_else(|| "No HTTP MCP server found in .mcp.json — expected at least one entry with type=http and url".into())
 }
 
+/// A server's address on the web, which may be written as the socket AgentRQ
+/// opens there.
+fn web_address(url: String) -> String {
+    let found = [("wss:", "https:"), ("ws:", "http:")]
+        .iter()
+        .find_map(|(scheme, web)| {
+            let found = url.get(..scheme.len())?.eq_ignore_ascii_case(scheme);
+            found.then(|| format!("{web}{}", &url[scheme.len()..]))
+        });
+    found.unwrap_or(url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,6 +280,18 @@ mod tests {
 
     fn names(servers: &[McpServer]) -> Vec<&str> {
         servers.iter().map(|server| server.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_server_can_be_named_by_its_socket() {
+        for (written, read) in [
+            ("wss://h/mcp", "https://h/mcp"),
+            ("WS://h", "http://h"),
+            ("https://h", "https://h"),
+            ("é", "é"),
+        ] {
+            assert_eq!(web_address(written.into()), read);
+        }
     }
 
     #[test]

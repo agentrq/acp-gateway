@@ -16,6 +16,9 @@ pub const MACHINE_SESSION_ENV: &str = "AGENTRQ_MACHINE_SESSION";
 /// As much of an answer's body as a log line needs: a proxy answers a page.
 const BODY_SHOWN: usize = 200;
 
+/// As much of an agent's name as AgentRQ takes.
+const AGENT_NAME_MAX: usize = 128;
+
 /// Where the bridge connects: AgentRQ's ACP endpoint, on the host `.mcp.json`
 /// names, or what `--acp-url` says, which may be written as a web address.
 pub fn endpoint(mcp_url: &str, given: Option<&str>) -> Option<String> {
@@ -98,8 +101,6 @@ impl Introduction {
     /// The headers of the WebSocket's upgrade request.
     pub fn headers(&self) -> Vec<(&'static str, String)> {
         let some = |value: &Option<String>| value.clone().filter(|value| !value.is_empty());
-        // These may be typed in any script, which a header cannot carry.
-        let typed = |value: &Option<String>| some(value).map(spelled);
         let mut headers = vec![
             ("Authorization", format!("Bearer {}", self.token)),
             ("X-AgentRQ-Bridge-Version", self.version.clone()),
@@ -111,11 +112,11 @@ impl Introduction {
             ),
         ];
         let optional = [
-            ("X-AgentRQ-Agent", typed(&self.agent)),
-            ("X-AgentRQ-Agent-Model", typed(&self.model)),
-            ("X-AgentRQ-Agent-Effort", typed(&self.effort)),
-            ("X-AgentRQ-Agent-Mode", typed(&self.mode)),
-            ("X-AgentRQ-Auth-Method", typed(&self.auth_method)),
+            ("X-AgentRQ-Agent", some(&self.agent).and_then(agent_name)),
+            ("X-AgentRQ-Agent-Model", some(&self.model)),
+            ("X-AgentRQ-Agent-Effort", some(&self.effort)),
+            ("X-AgentRQ-Agent-Mode", some(&self.mode)),
+            ("X-AgentRQ-Auth-Method", some(&self.auth_method)),
             ("X-AgentRQ-Agent-Instance", some(&self.agent_instance)),
             ("X-AgentRQ-Machine-Session", some(&self.machine_session)),
             (
@@ -150,12 +151,12 @@ pub fn header_safe(path: &str) -> String {
     safe
 }
 
-/// A name as a header can carry it: plain ASCII stays as it is, `%` included.
-fn spelled(name: String) -> String {
-    if name.bytes().all(|byte| matches!(byte, b' '..=b'~')) {
-        return name;
-    }
-    header_safe(&name)
+/// An agent's name as a header can carry it; nothing when that is too long for
+/// AgentRQ, which only shows it. Plain ASCII stays as it is, `%` included.
+fn agent_name(name: String) -> Option<String> {
+    let plain = name.bytes().all(|byte| matches!(byte, b' '..=b'~'));
+    let name = if plain { name } else { header_safe(&name) };
+    Some(name).filter(|name| name.len() <= AGENT_NAME_MAX)
 }
 
 /// A system and processor as Node names them, which is how AgentRQ knows them.
@@ -380,24 +381,15 @@ mod tests {
     }
 
     #[test]
-    fn a_name_can_be_in_any_script() {
-        let introduction = Introduction {
-            agent: Some("ajan-日本".into()),
-            model: Some("é 100%".into()),
-            mode: Some("100%".into()),
-            ..Introduction::default()
-        };
-        let headers = introduction.headers();
-        let sent = |name| {
-            &headers
-                .iter()
-                .find(|(header, _)| *header == name)
-                .unwrap()
-                .1
-        };
-        assert_eq!(sent("X-AgentRQ-Agent"), "ajan-%E6%97%A5%E6%9C%AC");
-        assert_eq!(sent("X-AgentRQ-Agent-Model"), "%C3%A9 100%25");
-        assert_eq!(sent("X-AgentRQ-Agent-Mode"), "100%");
+    fn an_agents_name_can_be_in_any_script() {
+        let name = |name: &str| agent_name(name.to_owned());
+        assert_eq!(
+            name("ajan-日本").as_deref(),
+            Some("ajan-%E6%97%A5%E6%9C%AC")
+        );
+        assert_eq!(name("100%").as_deref(), Some("100%"));
+        assert_eq!(name(&"日".repeat(14)).unwrap().len(), 126);
+        assert_eq!(name(&"日".repeat(15)), None, "AgentRQ would refuse it");
     }
 
     #[test]

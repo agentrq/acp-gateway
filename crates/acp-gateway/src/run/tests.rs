@@ -186,6 +186,26 @@ mod socket {
     }
 
     #[tokio::test]
+    async fn a_proxy_can_be_reached_over_tls() {
+        let (proxy, _) = listen().await;
+        let request = "ws://agentrq.invalid/api".into_client_request().unwrap();
+        let url = format!("https://{}", proxy.local_addr().unwrap());
+        let proxies = Proxies::of(|name| match name {
+            "NODE_USE_ENV_PROXY" => Some("1".into()),
+            "http_proxy" => Some(url.clone()),
+            _ => None,
+        });
+        let first_byte = async {
+            let (mut stream, _) = proxy.accept().await.unwrap();
+            stream.read_u8().await.unwrap()
+        };
+        let both = Box::pin(async { tokio::join!(open(request, &proxies), first_byte) });
+        let (opened, first_byte) = soon(both).await;
+        assert!(opened.is_err());
+        assert_eq!(first_byte, 22, "a TLS handshake starts");
+    }
+
+    #[tokio::test]
     async fn a_proxy_that_refuses_is_named() {
         let (proxy, _) = listen().await;
         let request = "ws://agentrq.invalid/api".into_client_request().unwrap();

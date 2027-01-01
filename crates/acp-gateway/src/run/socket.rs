@@ -8,11 +8,13 @@ use std::time::Duration;
 use futures_util::stream::{FuturesUnordered, SplitSink, SplitStream};
 use futures_util::{SinkExt as _, StreamExt as _};
 use hyper_util::client::proxy::matcher::Intercept;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use rustls::pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender};
 use tokio::sync::mpsc::{channel, unbounded_channel};
 use tokio::task::JoinHandle;
+use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
@@ -38,7 +40,11 @@ const MAX_PROXY_ANSWER: usize = 16 * 1024;
 const NO_CODE: u16 = 1005;
 const ABNORMAL: u16 = 1006;
 
-type Stream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+/// A connection to AgentRQ, or to the proxy that leads there.
+pub(super) trait Pipe: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Pipe for T {}
+
+type Stream = WebSocketStream<MaybeTlsStream<Box<dyn Pipe>>>;
 
 /// A connection, from the first try to reach AgentRQ.
 pub(super) struct Socket {
@@ -152,10 +158,9 @@ pub(super) async fn open(request: Request, proxies: &Proxies) -> Result<(Stream,
     let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
     let tcp = match proxies.proxy(secure, host, port)? {
         Some(proxy) => through(&proxy, host, port).await,
-        None => reach(host, port).await,
+        None => reach(host, port).await.map(|tcp| Box::new(tcp) as _),
     };
     let tcp = tcp.map_err(|error| error.to_string())?;
-    let _slower = tcp.set_nodelay(true);
     let connector = if secure {
         Connector::Rustls(http::tls()?)
     } else {
@@ -177,9 +182,22 @@ pub(super) async fn open(request: Request, proxies: &Proxies) -> Result<(Stream,
 }
 
 /// Has a proxy connect to `host`.
-async fn through(proxy: &Intercept, host: &str, port: u16) -> std::io::Result<TcpStream> {
+async fn through(proxy: &Intercept, host: &str, port: u16) -> std::io::Result<Box<dyn Pipe>> {
     let to = proxy.uri();
-    let mut stream = reach(to.host().unwrap_or_default(), to.port_u16().unwrap_or(80)).await?;
+    let name = to.host().unwrap_or_default();
+    let secure = to.scheme_str() == Some("https");
+    let at = to.port_u16().unwrap_or(if secure { 443 } else { 80 });
+    let tcp = reach(name, at).await?;
+    let mut stream: Box<dyn Pipe> = if secure {
+        let tls = TlsConnector::from(http::tls().map_err(std::io::Error::other)?);
+        let name = ServerName::try_from(http::bare(name).to_owned());
+        Box::new(
+            tls.connect(name.map_err(std::io::Error::other)?, tcp)
+                .await?,
+        )
+    } else {
+        Box::new(tcp)
+    };
     let mut request =
         format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n").into_bytes();
     if let Some(who) = proxy.basic_auth() {
@@ -210,7 +228,7 @@ async fn through(proxy: &Intercept, host: &str, port: u16) -> std::io::Result<Tc
 /// after the other, a little apart, so that one that leads nowhere, as IPv6
 /// often does, does not hold the others up.
 async fn reach(host: &str, port: u16) -> std::io::Result<TcpStream> {
-    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = http::bare(host);
     let found: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
     // By turns, as all of one kind may lead nowhere.
     let first_is_v6 = found.first().is_some_and(SocketAddr::is_ipv6);
@@ -237,7 +255,10 @@ async fn reach(host: &str, port: u16) -> std::io::Result<TcpStream> {
         let more = addresses.len() > 0;
         tokio::select! {
             Some(outcome) = attempts.next() => match outcome {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => {
+                    let _slower = stream.set_nodelay(true);
+                    return Ok(stream);
+                }
                 Err(error) => failed = error,
             },
             () = tokio::time::sleep(NEXT_ADDRESS), if more => {}
