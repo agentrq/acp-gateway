@@ -189,6 +189,11 @@ describe("endpoints and tokens", () => {
     expect(nativeEndpoint("http://localhost:3911/mcp/workspace?token=t")).toBe("ws://localhost:3911/api/acp/v1");
   });
 
+  it("keeps the scheme of a URL that names a socket already", () => {
+    expect(nativeEndpoint("wss://h/mcp?token=t")).toBe("wss://h/api/acp/v1");
+    expect(nativeEndpoint("ws://h/mcp")).toBe("ws://h/api/acp/v1");
+  });
+
   it("derives ws from http for a local server", () => {
     expect(nativeEndpoint("http://localhost:3911/mcp/0kAbc?token=t#x")).toBe("ws://localhost:3911/api/acp/v1");
   });
@@ -354,14 +359,14 @@ describe("prepareSessionRequest", () => {
   });
 
   it("bridges a server whose name and headers are numbers JavaScript cannot hold", () => {
-    const server = '{"type":"http","name":1.0,"url":"http://w/mcp","headers":[{"name":"X-Org","value":12345678901234567890}]}';
+    const server = '{"type":"http","name":1.0,"url":"http://w/mcp","headers":[{"name":"X-Org","value":12345678901234567890},{"name":"X-All","value":[12345678901234567890]}]}';
     const frame = `{"id":1,"method":"session/new","params":{"mcpServers":[${server}]}}`;
     const out = prepareSessionRequest(frame, "/mine", [], (servers) =>
       bridgeAcpServers(servers, {}, { bridge: { command: "node", args: [] }, env: {} }),
     );
     const [bridged] = JSON.parse(out).params.mcpServers;
     expect(bridged.name).toBe("1.0");
-    expect(bridged.env.at(-1).value).toBe('{"X-Org":"12345678901234567890"}');
+    expect(bridged.env.at(-1).value).toBe('{"X-Org":"12345678901234567890","X-All":"[12345678901234567890]"}');
   });
 
   it("does not mind a message nested very deep", () => {

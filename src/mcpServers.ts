@@ -139,10 +139,9 @@ export function mapMcpServers(
     });
 }
 
-/** A value as text, also a number that was kept as it was written, which has no toString. */
+/** A value as text. One that is no text may hold a number kept as it was written, which has no toString. */
 function textOf(value: unknown): string {
-  const { isRawJSON } = JSON as unknown as { isRawJSON?(value: unknown): value is { rawJSON: string } };
-  return isRawJSON?.(value) ? value.rawJSON : String(value);
+  return value && typeof value === "object" ? JSON.stringify(value) : String(value);
 }
 
 /**
