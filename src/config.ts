@@ -155,10 +155,20 @@ function searchForMcpJson(startDir: string): McpServerConfig[] {
     // Only reading and parsing may fall through to the next candidate. What the
     // file *says* is a separate matter: once a .mcp.json has been found, a
     // mistake inside it is reported rather than hidden behind "no config found".
+    let text: string;
+    try {
+      text = readFileSync(candidate, "utf-8");
+    } catch {
+      continue;
+    }
     let parsed: McpJson;
     try {
-      parsed = JSON.parse(readFileSync(candidate, "utf-8"));
-    } catch {
+      parsed = JSON.parse(text);
+    } catch (err) {
+      // Said aloud: the next one found may be of another workspace.
+      console.error(
+        `[config] Passing over ${candidate}, which is not valid JSON: ${(err as Error).message}`,
+      );
       continue;
     }
 
@@ -185,6 +195,14 @@ function canonical(file: string): string {
 }
 
 /**
+ * A server's address on the web, which may be written as the socket AgentRQ
+ * opens there. Any other stays as it was written: saved logins go by it.
+ */
+function webUrl(url: string | undefined): string | undefined {
+  return typeof url === "string" ? url.replace(/^\s*ws(s?):/i, "http$1:") : url;
+}
+
+/**
  * Turns one parsed config into servers, and refuses the ones no agent could
  * use. `source` names the file in anything it complains about — which matters
  * more now that the file is not necessarily called .mcp.json.
@@ -198,7 +216,7 @@ function toServers(parsed: McpJson, source: string): McpServerConfig[] {
     ([name, cfg]) => ({
       name,
       type: readTransport(name, cfg?.type, cfg?.url, source),
-      url: cfg?.url,
+      url: webUrl(cfg?.url),
       command: cfg?.command,
       args: cfg?.args,
       env: cfg?.env,

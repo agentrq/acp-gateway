@@ -175,4 +175,11 @@ describe("bridgeAcpServers", () => {
       null,
     ]);
   });
+
+  it("leaves out a server the agent refuses when there is no bridge, rather than sending null for it", () => {
+    const stdio = { name: "files", command: "npx", args: [], env: [] };
+    const http = { type: "http", name: "agentrq", url: "http://w/mcp" };
+    const refusing = { mcpCapabilities: { http: false } } as any;
+    expect(bridgeAcpServers([http, stdio], refusing, { env: { ACP_GATEWAY_MCP_BRIDGE: "0" } })).toEqual([stdio]);
+  });
 });

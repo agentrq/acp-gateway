@@ -28,6 +28,7 @@ import {
   noteCommand,
   commandsLeftNote,
 } from "../nativeFrames.js";
+import { bridgeAcpServers } from "../mcpServers.js";
 
 describe("LineSplitter", () => {
   it("splits a chunk into complete lines and keeps the rest", () => {
@@ -188,6 +189,11 @@ describe("endpoints and tokens", () => {
     expect(nativeEndpoint("http://localhost:3911/mcp/workspace?token=t")).toBe("ws://localhost:3911/api/acp/v1");
   });
 
+  it("keeps the scheme of a URL that names a socket already", () => {
+    expect(nativeEndpoint("wss://h/mcp?token=t")).toBe("wss://h/api/acp/v1");
+    expect(nativeEndpoint("ws://h/mcp")).toBe("ws://h/api/acp/v1");
+  });
+
   it("derives ws from http for a local server", () => {
     expect(nativeEndpoint("http://localhost:3911/mcp/0kAbc?token=t#x")).toBe("ws://localhost:3911/api/acp/v1");
   });
@@ -265,6 +271,21 @@ describe("headerSafeCwd", () => {
   });
 });
 
+describe("the agent's name in upgradeHeaders", () => {
+  const sent = (agentId: string) =>
+    upgradeHeaders({ token: "t", bridgeVersion: "1", cwd: "/", platform: "linux/x64", agentId })["X-AgentRQ-Agent"];
+
+  it("can be in any script, which a WebSocket would refuse", () => {
+    expect(sent("ajan-日本")).toBe("ajan-%E6%97%A5%E6%9C%AC");
+    expect(sent("100%")).toBe("100%");
+  });
+
+  it("is left out when AgentRQ would refuse it for its length", () => {
+    expect(sent("日".repeat(14))).toHaveLength(126);
+    expect(sent("日".repeat(15))).toBeUndefined();
+  });
+});
+
 describe("rpcShape", () => {
   it("reads requests, notifications and responses", () => {
     expect(rpcShape('{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/"}}')).toEqual({
@@ -326,9 +347,32 @@ describe("prepareSessionRequest", () => {
     expect(JSON.parse(prepareSessionRequest(frame, "/mine", ours)).params.mcpServers[0].url).toBe("https://w/mcp?token=t");
   });
 
+  it("leaves out a server that was not adapted", () => {
+    const frame = '{"id":1,"method":"session/new","params":{"mcpServers":[{"name":"a"},{"name":"b"}]}}';
+    const out = prepareSessionRequest(frame, "/mine", [], (theirs) => theirs.slice(0, 1));
+    expect(JSON.parse(out).params.mcpServers).toEqual([{ name: "a" }]);
+  });
+
   it("gives the servers to a request that names none", () => {
     const out = prepareSessionRequest('{"id":1,"method":"session/new","params":{}}', "/mine", [{ name: "a" }]);
     expect(JSON.parse(out).params).toEqual({ cwd: "/mine", mcpServers: [{ name: "a" }] });
+  });
+
+  it("bridges a server whose name and headers are numbers JavaScript cannot hold", () => {
+    const server = '{"type":"http","name":1.0,"url":"http://w/mcp","headers":[{"name":"X-Org","value":12345678901234567890},{"name":"X-All","value":[12345678901234567890]}]}';
+    const frame = `{"id":1,"method":"session/new","params":{"mcpServers":[${server}]}}`;
+    const out = prepareSessionRequest(frame, "/mine", [], (servers) =>
+      bridgeAcpServers(servers, {}, { bridge: { command: "node", args: [] }, env: {} }),
+    );
+    const [bridged] = JSON.parse(out).params.mcpServers;
+    expect(bridged.name).toBe("1.0");
+    expect(bridged.env.at(-1).value).toBe('{"X-Org":"12345678901234567890","X-All":"[12345678901234567890]"}');
+  });
+
+  it("does not mind a message nested very deep", () => {
+    const deep = "[".repeat(20_000) + "]".repeat(20_000);
+    const frame = `{"id":1,"method":"session/new","params":{"big":12345678901234567890,"deep":${deep}}}`;
+    expect(prepareSessionRequest(frame, "/mine")).toContain(deep);
   });
 
   it("leaves everything else exactly as it was", () => {
@@ -381,6 +425,14 @@ describe("taskIdOf and promptTextOf", () => {
 });
 
 describe("withSessionId and withRequestId", () => {
+  it("leaves numbers no double can hold as they were written", () => {
+    const frame = '{"params":{"sessionId":"a","n":12345678901234567890,"e":1e400,"f":1.5,"s":"12345678901234567890"}}';
+    expect(withSessionId(frame, "b")).toBe(frame.replace('"a"', '"b"'));
+    for (const n of ["9007199254740993", "1735689600.123456789", "900719925474099.25", "0.12345678901234567", "1E5", "-0", "-0.0"]) {
+      expect(withRequestId(`{"params":{"requestId":1,"n":${n}}}`, 2)).toBe(`{"params":{"requestId":2,"n":${n}}}`);
+    }
+  });
+
   it("replaces only the session id", () => {
     expect(JSON.parse(withSessionId('{"id":1,"params":{"sessionId":"a","x":1}}', "b"))).toEqual({
       id: 1,

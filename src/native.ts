@@ -34,6 +34,7 @@ import {
   decodeControl,
   encodeControl,
   isControl,
+  parseExact,
   noteCommand,
   preflightUrl,
   preflightVerdict,
@@ -805,7 +806,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
         if (pendingInitServerId !== undefined) {
           const id = pendingInitServerId;
           pendingInitServerId = undefined;
-          return toServer(JSON.stringify({ ...JSON.parse(line), id }));
+          return toServer(JSON.stringify({ ...parseExact(line), id }));
         }
       }
       if (turn?.promptId === idKey) {
@@ -832,7 +833,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
         // An answer to a request of a connection that is gone: nobody asked.
         if (original === undefined) return debug(`[native] Dropped the agent's answer to an earlier connection's request ${shape.id}`);
         requestIds.delete(idKey);
-        line = JSON.stringify({ ...JSON.parse(line), id: original });
+        line = JSON.stringify({ ...parseExact(line), id: original });
       }
     }
     if (shape?.method && shape.method !== "$/cancel_request" && turn && inTurn(turn, shape)) {
@@ -938,7 +939,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
     replaying = [...(latest.get(t.sessionId)?.values() ?? []), ...held, ...t.journal.lines(open)].map((l) => forServer(l));
     toServer(CAUGHT_UP);
     if (t.answer !== undefined) {
-      toServer(JSON.stringify({ ...JSON.parse(t.answer), id: TAKEN_PROMPT_ID }));
+      toServer(JSON.stringify({ ...parseExact(t.answer), id: TAKEN_PROMPT_ID }));
       for (const line of after.lines(open)) toServer(forServer(line));
       requestIds.delete(t.promptId);
     }
@@ -1206,7 +1207,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
       }
       if (epoch > 0) {
         requestIds.set(agentId as string, shape.id);
-        frame = JSON.stringify({ ...JSON.parse(frame), id: agentId });
+        frame = JSON.stringify({ ...parseExact(frame), id: agentId });
       }
     }
     agent.child.stdin?.write(frame + "\n");
