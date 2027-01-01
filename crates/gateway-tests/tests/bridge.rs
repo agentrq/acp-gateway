@@ -233,10 +233,12 @@ async fn acknowledges_each_64_frames_and_otherwise_within_a_second() {
 #[tokio::test]
 async fn gives_each_session_this_folder_and_the_servers_of_mcp_json() {
     let mut server = Server::start().await;
+    // One without an Authorization header is asked whether it wants a sign-in,
+    // which here would go out to the internet.
     let workspace = Workspace::with(json!({
         "agentrq-workspace": entry(&server),
         "files": { "command": "files-mcp", "args": ["--root", "/"], "env": { "KEY": "v" } },
-        "docs": { "type": "http", "url": "https://docs.example/mcp", "headers": { "X-A": "b" } },
+        "docs": { "type": "http", "url": "https://docs.example/mcp", "headers": { "Authorization": "Bearer d" } },
     }));
     let mut gateway = Gateway::bridge(&workspace, &[]).await;
     let mut connection = server.welcome("c1").await;
@@ -269,7 +271,7 @@ async fn gives_each_session_this_folder_and_the_servers_of_mcp_json() {
             json!([
                 { "type": "http", "name": "agentrq-workspace", "url": url, "headers": [] },
                 { "name": "files", "command": "files-mcp", "args": ["--root", "/"], "env": [{ "name": "KEY", "value": "v" }] },
-                { "type": "http", "name": "docs", "url": "https://docs.example/mcp", "headers": [{ "name": "X-A", "value": "b" }] },
+                { "type": "http", "name": "docs", "url": "https://docs.example/mcp", "headers": [{ "name": "Authorization", "value": "Bearer d" }] },
                 { "type": "http", "name": "extra", "url": "https://extra.example", "headers": [] },
             ])
         );

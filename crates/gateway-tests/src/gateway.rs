@@ -13,13 +13,25 @@ use tokio::sync::watch;
 
 use crate::{Agent, Server, root, within};
 
-/// Variables that would change what the gateway does.
-const UNSET: [&str; 4] = [
-    "NODE_ENV",
-    "ACP_GATEWAY_MCP_BRIDGE",
-    "AGENTRQ_MACHINE_SESSION",
-    "NODE_OPTIONS",
-];
+/// Whether a variable would change what the gateway does: its own, Node's, and
+/// those that send its requests to a proxy or change whom it trusts.
+fn changes_the_gateway(name: &str) -> bool {
+    let name = name.to_uppercase();
+    let of = ["ACP_GATEWAY_", "AGENTRQ_", "NODE_", "SSL_CERT_"];
+    of.iter().any(|prefix| name.starts_with(prefix)) || name.ends_with("_PROXY")
+}
+
+/// The program under test, which a relative path names from the repository's root.
+fn program() -> PathBuf {
+    let Some(given) = std::env::var_os("GATEWAY_UNDER_TEST") else {
+        let built = root().join("dist").join("index.js");
+        assert!(built.exists(), "run `npm run build` first");
+        return built;
+    };
+    let program = root().join(given);
+    assert!(program.exists(), "{} is not there", program.display());
+    program
+}
 
 /// The fake agent's program.
 pub fn fake_agent() -> String {
@@ -190,13 +202,7 @@ impl Gateway {
     /// Runs the gateway with these variables besides its usual ones.
     pub async fn start_with(workspace: &Workspace, args: &[&str], env: &[(&str, &str)]) -> Self {
         let agents = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let program = std::env::var("GATEWAY_UNDER_TEST")
-            .map_or_else(|_| root().join("dist").join("index.js"), PathBuf::from);
-        assert!(
-            program.exists(),
-            "{} is not there: run `npm run build`",
-            program.display()
-        );
+        let program = program();
         let mut command = if program.extension().is_some_and(|e| e == "js") {
             let mut node = Command::new("node");
             node.arg(&program);
@@ -205,8 +211,10 @@ impl Gateway {
             Command::new(&program)
         };
         let home = workspace.home();
-        for name in UNSET {
-            command.env_remove(name);
+        for (name, _) in std::env::vars_os() {
+            if changes_the_gateway(&name.to_string_lossy()) {
+                command.env_remove(name);
+            }
         }
         for name in [
             "HOME",

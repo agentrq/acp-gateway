@@ -2,7 +2,8 @@
 //! the test's hands.
 //!
 //! The gateway is a program here and nothing else, so the same tests hold for
-//! whatever it is written in. `GATEWAY_UNDER_TEST` names it: a `.js` file is
+//! whatever it is written in. `GATEWAY_UNDER_TEST` names it, from the
+//! repository's root: a `.js` file is
 //! run with node, anything else as it is. Left out, it is `dist/index.js`,
 //! which `npm run build` writes.
 #![allow(
