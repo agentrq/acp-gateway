@@ -249,12 +249,12 @@ pub fn workspace(servers: &[McpServer]) -> Result<&McpServer, String> {
 }
 
 /// A server's address on the web, which may be written as the socket AgentRQ
-/// opens there.
+/// opens there. Any other stays as it was written: saved logins go by it.
 fn web_address(url: &str) -> String {
-    let url = url.trim();
     let found = [("wss:", "https:"), ("ws:", "http:")]
         .iter()
         .find_map(|(scheme, web)| {
+            let url = url.trim_start();
             let found = url.get(..scheme.len())?.eq_ignore_ascii_case(scheme);
             found.then(|| format!("{web}{}", &url[scheme.len()..]))
         });
@@ -288,7 +288,7 @@ mod tests {
         for (written, read) in [
             ("wss://h/mcp", "https://h/mcp"),
             (" WS://h", "http://h"),
-            ("https://h", "https://h"),
+            (" https://h ", " https://h "),
             ("é", "é"),
         ] {
             assert_eq!(web_address(written), read);
