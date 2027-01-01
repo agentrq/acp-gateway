@@ -644,7 +644,8 @@ mod tests {
     #[test]
     fn a_command_runs_as_the_agent_does() {
         let temp = tempfile::TempDir::new().unwrap();
-        let ending = if cfg!(windows) { ".exe" } else { "" };
+        // Windows looks for the endings as its own list spells them.
+        let ending = if cfg!(windows) { ".EXE" } else { "" };
         let [agent, tool] = ["agent", "tool"].map(|name| {
             let file = temp.path().join(format!("{name}{ending}"));
             std::fs::write(&file, "").unwrap();
