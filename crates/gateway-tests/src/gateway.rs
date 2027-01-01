@@ -23,11 +23,14 @@ const UNSET: [&str; 4] = [
 
 /// The fake agent's program.
 pub fn fake_agent() -> String {
-    let mut dir = std::env::current_exe().unwrap();
-    // target/<profile>/deps/<test>, beside which cargo puts the binaries.
-    dir.pop();
-    dir.pop();
-    dir.join(format!("fake-agent{}", std::env::consts::EXE_SUFFIX))
+    let name = format!("fake-agent{}", std::env::consts::EXE_SUFFIX);
+    // Cargo leaves it in the profile's folder. How deep below that it puts the
+    // tests themselves differs between its versions.
+    let test = std::env::current_exe().unwrap();
+    let mut beside = test.ancestors().skip(1).map(|folder| folder.join(&name));
+    let agent = beside.find(|program| program.is_file());
+    agent
+        .expect("cargo builds the fake agent with the tests")
         .to_string_lossy()
         .into_owned()
 }
