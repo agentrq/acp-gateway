@@ -1,0 +1,357 @@
+//! Agents of the registry: downloading, checking and starting them.
+#![allow(clippy::unwrap_used)]
+
+use std::path::{Path, PathBuf};
+
+use aws_lc_rs::digest;
+use gateway_tests::{Answer, Files, Finished, Gateway, Workspace, fake_agent};
+use serde_json::{Value, json};
+
+const EXE: &str = std::env::consts::EXE_SUFFIX;
+
+fn sha256(bytes: &[u8]) -> String {
+    let sum = digest::digest(&digest::SHA256, bytes);
+    sum.as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// This machine, as the registry names it.
+fn target() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        os => os,
+    };
+    format!("{os}-{}", std::env::consts::ARCH)
+}
+
+/// A registry with one agent.
+struct Registry {
+    files: Files,
+    url: String,
+}
+
+impl Registry {
+    async fn new() -> Self {
+        let files = Files::start().await;
+        let url = format!("{}/registry.json", files.url);
+        Self { files, url }
+    }
+
+    /// The agent `x`, distributed like this.
+    fn lists(&self, distribution: &Value) {
+        let agent =
+            json!({ "id": "x", "name": "X", "version": "1.0", "distribution": distribution });
+        let index = json!({ "version": "1", "agents": [agent] }).to_string();
+        self.files.serve("/registry.json", Answer::new(200, &index));
+    }
+
+    /// The agent `x`, with a build for this machine in this archive.
+    fn builds(&self, name: &str, archive: Vec<u8>, build: Value) {
+        let mut build = build;
+        if build.get("sha256").is_none() {
+            build["sha256"] = json!(sha256(&archive).to_uppercase());
+        }
+        build["archive"] = json!(self.files.serve(name, Answer::file(archive)));
+        self.lists(&json!({ "binary": { target(): build } }));
+    }
+
+    async fn start(&self, workspace: &Workspace, args: &[&str]) -> Gateway {
+        let args = [args, &["--agent", "x", "--registry-url", &self.url]].concat();
+        Gateway::start(workspace, &args).await
+    }
+
+    async fn run(&self, workspace: &Workspace, args: &[&str]) -> Finished {
+        self.start(workspace, args).await.finish().await
+    }
+}
+
+/// Where the agent is installed.
+fn installed(workspace: &Workspace) -> PathBuf {
+    let agents = workspace.home().join("acp-gateway").join("agents");
+    agents.join("x@1.0").join(target())
+}
+
+/// Every file below `folder`.
+fn all(folder: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    entries
+        .flat_map(|entry| {
+            if entry.path().is_dir() {
+                all(&entry.path())
+            } else {
+                vec![entry.path()]
+            }
+        })
+        .collect()
+}
+
+fn program() -> Vec<u8> {
+    std::fs::read(fake_agent()).unwrap()
+}
+
+/// The agent's program as `bin/agent` in an archive `tar` makes.
+fn tarball(compressed: &str) -> Vec<u8> {
+    let temp = Workspace::empty();
+    let bin = temp.dir.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::copy(fake_agent(), bin.join(format!("agent{EXE}"))).unwrap();
+    let made = std::process::Command::new("tar")
+        .args([compressed, "a.tar", "bin"])
+        .current_dir(&temp.dir)
+        .status();
+    assert!(made.unwrap().success());
+    std::fs::read(temp.dir.join("a.tar")).unwrap()
+}
+
+/// The same as a zip, which not every `tar` can make.
+fn zip() -> Vec<u8> {
+    let (name, data) = (format!("bin/agent{EXE}"), program());
+    let mut crc = u32::MAX;
+    for byte in &data {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 * (crc & 1));
+        }
+    }
+    let size = u32::try_from(data.len()).unwrap().to_le_bytes();
+    let length = u16::try_from(name.len()).unwrap().to_le_bytes();
+    // Stored as it is, without a time.
+    let about = [
+        &[20, 0, 0, 0, 0, 0, 0, 0, 0, 0][..],
+        &(!crc).to_le_bytes(),
+        &size,
+        &size,
+        &length,
+        &[0, 0],
+    ]
+    .concat();
+    let file = [&b"PK\x03\x04"[..], &about, name.as_bytes(), &data].concat();
+    let entry = [
+        &b"PK\x01\x02\x14\x00"[..],
+        &about,
+        &[0; 14][..],
+        name.as_bytes(),
+    ]
+    .concat();
+    let end = [
+        &b"PK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00"[..],
+        &u32::try_from(entry.len()).unwrap().to_le_bytes(),
+        &u32::try_from(file.len()).unwrap().to_le_bytes(),
+        &[0, 0],
+    ]
+    .concat();
+    [file, entry, end].concat()
+}
+
+#[tokio::test]
+async fn a_download_is_installed_once_and_started() {
+    for (name, archive, cmd) in [
+        ("/a.tar.gz", tarball("-czf"), format!("./bin/agent{EXE}")),
+        ("/a.zip?v=1", zip(), format!("bin/agent{EXE}")),
+        ("/agent", program(), format!("./agent{EXE}")),
+    ] {
+        let registry = Registry::new().await;
+        let build = json!({ "cmd": cmd, "args": ["--acp", 1], "env": { "KIND": "download" } });
+        registry.builds(name, archive, build);
+        let workspace = Workspace::empty();
+        for _ in 0..2 {
+            let mut gateway = registry.start(&workspace, &["--agent-info"]).await;
+            let mut agent = gateway.agent().await;
+            assert_eq!(agent.args, ["--acp", "1"]);
+            assert_eq!(agent.env("KIND"), Some("download"));
+            let request = agent.expect("initialize").await;
+            agent
+                .answer(&request, json!({ "protocolVersion": 1 }))
+                .await;
+            agent.gone().await;
+            let finished = gateway.finish().await;
+            assert_eq!(finished.code, Some(0), "{}", finished.stderr);
+        }
+        assert_eq!(registry.files.asked(name), 1, "the second time it is there");
+        assert!(installed(&workspace).join(&cmd).is_file(), "{name}");
+        assert_eq!(all(&workspace.home()).len(), 1, "only the agent is left");
+
+        // A program that asks may have it now, too.
+        let mut gateway = registry
+            .start(&workspace, &["--list-models", "--json"])
+            .await;
+        gateway.agent().await.exit(1).await;
+        assert_eq!(gateway.finish().await.code, Some(1));
+    }
+}
+
+#[tokio::test]
+async fn a_download_that_is_not_right_is_not_kept() {
+    let cmd = format!("bin/agent{EXE}");
+    for (name, archive, build, why) in [
+        (
+            "/a.tar.gz",
+            tarball("-czf"),
+            json!({ "cmd": cmd, "sha256": "AB" }),
+            "Checksum mismatch for \"x\": the registry expects ab but http://",
+        ),
+        (
+            "/a.tar.gz",
+            tarball("-czf"),
+            json!({ "cmd": "./other" }),
+            "The archive for \"x\" does not contain \"./other\" where the registry says it should.",
+        ),
+        (
+            "/a.tgz",
+            b"no archive".to_vec(),
+            json!({ "cmd": cmd }),
+            "\"tar\" failed to unpack the agent archive (code=",
+        ),
+        (
+            "/a.tar.gz",
+            tarball("-czf"),
+            json!({ "cmd": "../../agent" }),
+            "Agent command \"../../agent\" points outside its install directory; refusing to run it.",
+        ),
+    ] {
+        let registry = Registry::new().await;
+        registry.builds(name, archive, build);
+        let workspace = Workspace::empty();
+        let finished = registry.run(&workspace, &["--agent-info"]).await;
+        assert_eq!(finished.code, Some(1), "{why}");
+        assert!(finished.stderr.contains(why), "{why}: {}", finished.stderr);
+        assert_eq!(all(&workspace.home()), Vec::<PathBuf>::new(), "{why}");
+    }
+
+    let registry = Registry::new().await;
+    let gone = json!({ "archive": format!("{}/gone.zip", registry.files.url), "cmd": "a", "sha256": "ab" });
+    registry.lists(&json!({ "binary": { target(): gone } }));
+    let finished = registry.run(&Workspace::empty(), &["--agent-info"]).await;
+    let why = format!("Failed to download {}/gone.zip: 404", registry.files.url);
+    assert!(finished.stderr.contains(&why), "{}", finished.stderr);
+}
+
+#[tokio::test]
+async fn one_without_a_checksum_takes_a_yes() {
+    let registry = Registry::new().await;
+    let build = json!({ "cmd": format!("agent{EXE}"), "sha256": "" });
+    registry.builds("/agent", program(), build);
+    let workspace = Workspace::empty();
+    let mut gateway = registry
+        .start(&workspace, &["--agent-info", "--allow-unverified-agent"])
+        .await;
+    gateway.agent().await.exit(1).await;
+    let finished = gateway.finish().await;
+    let said = "x publishes no checksum; installing it unverified at your request.";
+    assert!(finished.stderr.contains(said), "{}", finished.stderr);
+}
+
+/// Runs with this folder ahead of all others that have programs.
+#[cfg(unix)]
+async fn start_beside(registry: &Registry, workspace: &Workspace, args: &[&str]) -> Gateway {
+    let path = std::env::var("PATH").unwrap();
+    let path = format!("{}:{path}", workspace.dir.display());
+    let args = [args, &["--agent", "x", "--registry-url", &registry.url]].concat();
+    Gateway::start_with(workspace, &args, &[("PATH", &path)]).await
+}
+
+/// Writes a shell script that can be run.
+#[cfg(unix)]
+fn script(workspace: &Workspace, name: &str, text: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    // Written by a process of its own: one that another test starts meanwhile
+    // would keep it open, and a program that is written to cannot be started.
+    let path = workspace.dir.join(name);
+    let written = std::process::Command::new("sh")
+        .args(["-c", "printf '#!/bin/sh\n%s' \"$1\" > \"$2\"", "sh", text])
+        .arg(&path)
+        .status();
+    assert!(written.unwrap().success());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_package_is_run_by_its_manager() {
+    let registry = Registry::new().await;
+    registry.lists(&json!({
+        "npx": { "package": "@s/p@1", "args": ["--acp"], "env": { "KIND": "npm" } },
+        "uvx": { "package": "q" },
+    }));
+    let workspace = Workspace::empty();
+    // Asked where the package is, this one does not know.
+    let npx = format!(
+        "[ \"$2\" = -p ] && exit ${{NOT_THERE:-0}}\nexec '{}' \"$@\"",
+        fake_agent()
+    );
+    script(&workspace, "npx", &npx);
+    let mut gateway = start_beside(&registry, &workspace, &["--agent-info"]).await;
+    let mut agent = gateway.agent().await;
+    assert_eq!(agent.args, ["-y", "@s/p@1", "--acp"]);
+    assert_eq!(agent.env("KIND"), Some("npm"));
+    agent.exit(1).await;
+    gateway.finish().await;
+
+    // What npx has already may be run where nothing may be installed.
+    let models = ["--list-models", "--json"];
+    let mut gateway = start_beside(&registry, &workspace, &models).await;
+    let mut agent = gateway.agent().await;
+    assert_eq!(agent.args, ["--no", "@s/p@1", "--acp"]);
+    agent.exit(1).await;
+    gateway.finish().await;
+    script(&workspace, "npx", "exit 1");
+    let finished = start_beside(&registry, &workspace, &models)
+        .await
+        .finish()
+        .await;
+    assert_eq!(finished.code, Some(0));
+    assert_eq!(
+        finished.stdout,
+        "{\"agent\":\"x\",\"models\":[],\"installed\":false}\n"
+    );
+
+    registry.lists(&json!({ "uvx": { "package": "q@2", "args": ["acp"] } }));
+    script(
+        &workspace,
+        "uvx",
+        &format!("exec '{}' \"$@\"", fake_agent()),
+    );
+    for (args, expected) in [
+        (&["--agent-info"][..], &["q@2", "acp"][..]),
+        (&models, &["--offline", "q@2", "acp"]),
+    ] {
+        let mut gateway = start_beside(&registry, &workspace, args).await;
+        let mut agent = gateway.agent().await;
+        assert_eq!(agent.args, expected);
+        agent.exit(1).await;
+        gateway.finish().await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_package_without_its_command_is_run_directly() {
+    let registry = Registry::new().await;
+    registry.lists(&json!({ "npx": { "package": "@s/p@1", "args": ["--acp"] } }));
+    let workspace = Workspace::empty();
+    let modules = workspace.dir.join("_npx/1/node_modules");
+    workspace.write(
+        "_npx/1/node_modules/@s/p/package.json",
+        r#"{"bin":{"p":"./run"}}"#,
+    );
+    std::fs::create_dir(modules.join(".bin")).unwrap();
+    let program = modules.join("@s/p/run");
+    std::os::unix::fs::symlink(fake_agent(), &program).unwrap();
+    script(
+        &workspace,
+        "npx",
+        &format!("printf %s '{}/.bin:/bin'", modules.display()),
+    );
+    let mut gateway = start_beside(&registry, &workspace, &["--agent-info"]).await;
+    let mut agent = gateway.agent().await;
+    assert_eq!(agent.args, ["--acp"]);
+    agent.exit(1).await;
+    let finished = gateway.finish().await;
+    let said = format!(
+        "[registry] npm installed \"@s/p@1\" without its command; running its program directly: {}\n",
+        program.display()
+    );
+    assert!(finished.stderr.contains(&said), "{}", finished.stderr);
+}

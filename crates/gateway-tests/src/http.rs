@@ -1,6 +1,7 @@
 //! As much of HTTP as the tests need: an answer to a plain GET.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -13,7 +14,7 @@ pub struct Answer {
     /// Headers besides the ones every answer has.
     pub headers: Vec<(String, String)>,
     /// The body.
-    pub body: String,
+    pub body: Vec<u8>,
 }
 
 impl Answer {
@@ -22,7 +23,15 @@ impl Answer {
         Self {
             status,
             headers: Vec::new(),
-            body: body.to_owned(),
+            body: body.into(),
+        }
+    }
+
+    /// An answer that is a file.
+    pub fn file(body: Vec<u8>) -> Self {
+        Self {
+            body,
+            ..Self::new(200, "")
         }
     }
 
@@ -44,10 +53,8 @@ impl Answer {
             write!(head, "{name}: {value}\r\n").unwrap();
         }
         // A client that hung up has seen enough.
-        socket
-            .write_all(format!("{head}\r\n{}", self.body).as_bytes())
-            .await
-            .ok();
+        let all = [format!("{head}\r\n").as_bytes(), &self.body].concat();
+        socket.write_all(&all).await.ok();
         socket.shutdown().await.ok();
     }
 }
@@ -111,5 +118,52 @@ impl FileServer {
             }
         });
         Self { url }
+    }
+}
+
+/// Serves files by their paths, and counts how often each was asked for.
+pub struct Files {
+    /// Where they are, without a slash at the end.
+    pub url: String,
+    files: Arc<Mutex<HashMap<String, (Answer, usize)>>>,
+}
+
+impl Files {
+    /// Starts serving nothing.
+    pub async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let files = Arc::new(Mutex::new(HashMap::new()));
+        let served: Arc<Mutex<HashMap<String, (Answer, usize)>>> = Arc::clone(&files);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let served = Arc::clone(&served);
+                tokio::spawn(async move {
+                    let Some(head) = peek(&socket).await else {
+                        return;
+                    };
+                    take(&mut socket).await;
+                    let answer = served.lock().unwrap().get_mut(&head.path).map(|file| {
+                        file.1 += 1;
+                        file.0.clone()
+                    });
+                    let missing = || Answer::new(404, "");
+                    answer.unwrap_or_else(missing).send(&mut socket).await;
+                });
+            }
+        });
+        Self { url, files }
+    }
+
+    /// Serves `answer` at `path`, and returns its address.
+    pub fn serve(&self, path: &str, answer: Answer) -> String {
+        let mut files = self.files.lock().unwrap();
+        files.insert(path.to_owned(), (answer, 0));
+        format!("{}{path}", self.url)
+    }
+
+    /// How often `path` was asked for.
+    pub fn asked(&self, path: &str) -> usize {
+        self.files.lock().unwrap()[path].1
     }
 }
