@@ -1,0 +1,457 @@
+//! The runtime with real processes and a real WebSocket server.
+
+use futures_util::{SinkExt as _, StreamExt as _};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+use tokio_tungstenite::tungstenite::protocol::frame::CloseFrame;
+
+use super::*;
+use crate::control::TAKEOVER_SUBPROTOCOL;
+
+type Accepted = WebSocketStream<TcpStream>;
+
+/// Fails a test that waits for what never happens.
+async fn soon<T>(what: impl Future<Output = T>) -> T {
+    let soon = tokio::time::timeout(Duration::from_secs(20), what);
+    soon.await.expect("it did not happen")
+}
+
+async fn listen() -> (TcpListener, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/api/acp/v1", listener.local_addr().unwrap());
+    (listener, url)
+}
+
+/// Takes the next connection as AgentRQ does.
+async fn accept(listener: &TcpListener) -> Accepted {
+    let (stream, _) = soon(listener.accept()).await.unwrap();
+    #[allow(clippy::result_large_err, clippy::unnecessary_wraps)]
+    let pick = |_: &Request, mut response: Response| {
+        let protocol = TAKEOVER_SUBPROTOCOL.parse().unwrap();
+        response
+            .headers_mut()
+            .insert("Sec-WebSocket-Protocol", protocol);
+        Ok(response)
+    };
+    soon(tokio_tungstenite::accept_hdr_async(stream, pick))
+        .await
+        .unwrap()
+}
+
+/// Answers the next HTTP request with `status`.
+async fn answer(listener: &TcpListener, status: &str) {
+    let (mut stream, _) = soon(listener.accept()).await.unwrap();
+    let _request = stream.read(&mut [0; 4096]).await.unwrap();
+    let answer = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    stream.write_all(answer.as_bytes()).await.unwrap();
+}
+
+fn closing(code: u16, reason: &str) -> Message {
+    Message::Close(Some(CloseFrame {
+        code: code.into(),
+        reason: reason.to_owned().into(),
+    }))
+}
+
+mod socket {
+    use super::*;
+
+    async fn connected() -> (Socket, Accepted, TcpListener) {
+        let (listener, url) = listen().await;
+        let mut socket = Socket::connect(&url, vec![("X-Test", "a".into())]).unwrap();
+        let server = accept(&listener).await;
+        let Event::Open(protocol) = soon(socket.next()).await else {
+            panic!("not open")
+        };
+        assert_eq!(protocol, TAKEOVER_SUBPROTOCOL);
+        (socket, server, listener)
+    }
+
+    async fn closed(socket: &mut Socket) -> (u16, String) {
+        match soon(socket.next()).await {
+            Event::Closed(code, reason) => (code, reason),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_arrive_both_ways() {
+        let (mut socket, mut server, _listener) = connected().await;
+        socket.send("one".into());
+        socket.send("two".into());
+        for text in ["one", "two"] {
+            assert_eq!(
+                soon(server.next()).await.unwrap().unwrap(),
+                Message::from(text)
+            );
+        }
+        while socket.waiting() > 0 {
+            tokio::task::yield_now().await;
+        }
+        for message in [
+            Message::from("text"),
+            Message::from(vec![1]),
+            Message::Pong(vec![].into()),
+            Message::Ping(vec![].into()),
+            closing(4000, "again"),
+        ] {
+            server.send(message).await.unwrap();
+        }
+        assert!(matches!(soon(socket.next()).await, Event::Frame(text) if text == "text"));
+        assert!(matches!(soon(socket.next()).await, Event::Binary));
+        assert!(matches!(soon(socket.next()).await, Event::Ping));
+        assert_eq!(closed(&mut socket).await, (4000, "again".into()));
+        assert!(matches!(
+            soon(server.next()).await,
+            Some(Ok(Message::Pong(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_close_without_a_code_and_an_end_without_a_close() {
+        let (mut socket, mut server, _listener) = connected().await;
+        server.send(Message::Close(None)).await.unwrap();
+        assert_eq!(closed(&mut socket).await.0, 1005);
+        let (mut socket, server, _listener) = connected().await;
+        drop(server);
+        assert_eq!(closed(&mut socket).await.0, 1006);
+        assert_eq!(closed(&mut socket).await.0, 1006, "and stays so");
+    }
+
+    #[tokio::test]
+    async fn it_closes_once_everything_is_sent() {
+        let (socket, mut server, _listener) = connected().await;
+        socket.send("bye".into());
+        let closed = socket.close().unwrap();
+        assert_eq!(
+            soon(server.next()).await.unwrap().unwrap(),
+            Message::from("bye")
+        );
+        let close = soon(server.next()).await.unwrap().unwrap();
+        assert_eq!(close, closing(1000, ""));
+        // AgentRQ may still have sent something.
+        drop(server);
+        soon(closed).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sending_to_a_server_that_is_gone_ends_it() {
+        let (mut socket, server, _listener) = connected().await;
+        drop(server);
+        for _ in 0..100 {
+            socket.send("x".repeat(100_000).into());
+        }
+        assert_eq!(closed(&mut socket).await.0, 1006);
+    }
+
+    #[tokio::test]
+    async fn why_it_did_not_open_is_told() {
+        let (listener, url) = listen().await;
+        let mut refused = Socket::connect(&url, vec![]).unwrap();
+        answer(&listener, "403 Forbidden").await;
+        let (code, reason) = closed(&mut refused).await;
+        assert!(code == 1006 && reason.contains("403"), "{reason}");
+        // No TLS where there should be.
+        let mut plain = Socket::connect(&url.replace("ws:", "wss:"), vec![]).unwrap();
+        answer(&listener, "400 Bad Request").await;
+        assert_ne!(closed(&mut plain).await.1, "");
+        // Held, so that no other test listens there, but nobody listens.
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let url = format!("ws://{}/", held.local_addr().unwrap());
+        let mut gone = Socket::connect(&url, vec![]).unwrap();
+        let (_, reason) = closed(&mut gone).await;
+        assert!(reason.to_lowercase().contains("refused"), "{reason}");
+        let mut nowhere = Socket::connect("ws://no-such-host.invalid/", vec![]).unwrap();
+        assert_ne!(closed(&mut nowhere).await.1, "");
+    }
+
+    #[tokio::test]
+    async fn what_can_never_work_fails_at_once() {
+        assert!(Socket::connect("no url", vec![]).is_err());
+        let header = vec![("Authorization", "a\nb".to_owned())];
+        let error = Socket::connect("ws://h/", header).err();
+        assert_eq!(error.unwrap(), "the Authorization header cannot be sent");
+    }
+
+    #[tokio::test]
+    async fn one_that_is_not_open_is_just_dropped() {
+        let (_listener, url) = listen().await;
+        assert!(Socket::connect(&url, vec![]).unwrap().close().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_address_that_leads_nowhere_does_not_hold_it_up() {
+        // Usually ::1 comes first, where nobody listens.
+        let (listener, url) = listen().await;
+        let url = url.replace("127.0.0.1", "localhost");
+        let mut socket = Socket::connect(&url, vec![]).unwrap();
+        let _server = accept(&listener).await;
+        assert!(matches!(soon(socket.next()).await, Event::Open(_)));
+    }
+}
+
+#[cfg(unix)]
+fn launch(script: &str) -> Launch {
+    Launch {
+        command: ["sh", "-c", script].map(str::to_owned).to_vec(),
+        folder: std::env::temp_dir(),
+        ..Launch::default()
+    }
+}
+
+#[cfg(unix)]
+mod process {
+    use std::time::Instant;
+
+    use super::*;
+
+    fn shell(script: &str) -> Process {
+        Process::start(&launch(script)).unwrap()
+    }
+
+    /// Everything that happens until the process has exited.
+    async fn all(process: &mut Process) -> Vec<String> {
+        let mut events = Vec::new();
+        loop {
+            let event = soon(process.next(false)).await;
+            let over = matches!(event, Event::Exited(..));
+            events.push(match event {
+                Event::Stderr(bytes) => format!("Stderr {:?}", String::from_utf8(bytes).unwrap()),
+                event => format!("{event:?}"),
+            });
+            if over {
+                return events;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn what_it_said_last_comes_before_its_exit() {
+        for _ in 0..20 {
+            let mut process = shell("echo '{}'; echo why >&2; exit 3");
+            let mut events = all(&mut process).await;
+            assert_eq!(events.pop().unwrap(), "Exited(Some(3), None)");
+            events.sort();
+            assert_eq!(events, [r#"Line("{}")"#, r#"Stderr "why\n""#]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_process_it_left_behind_does_not_hide_its_exit() {
+        let mut process = shell("sleep 20 & echo last");
+        let started = Instant::now();
+        assert_eq!(
+            all(&mut process).await,
+            [r#"Line("last")"#, "Exited(Some(0), None)"]
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn it_is_told_lines() {
+        let mut process = shell("read a; read b; echo \"$b $a\"");
+        process.tell("one".into());
+        process.tell("two".into());
+        assert_eq!(all(&mut process).await[0], r#"Line("two one")"#);
+        process.tell("nobody hears".into());
+    }
+
+    #[tokio::test]
+    async fn one_that_does_not_listen_is_no_trouble() {
+        let mut process = shell("exec <&-; echo deaf; sleep 0.2");
+        assert!(matches!(soon(process.next(false)).await, Event::Line(_)));
+        for _ in 0..3 {
+            process.tell("x".repeat(200_000).into());
+        }
+        assert_eq!(all(&mut process).await, ["Exited(Some(0), None)"]);
+    }
+
+    #[tokio::test]
+    async fn a_signal_is_named() {
+        let mut process = shell("kill -9 $$");
+        assert_eq!(
+            all(&mut process).await,
+            [r#"Exited(None, Some("SIGKILL"))"#]
+        );
+        assert_eq!(super::super::process::signal_name(64), "SIG64");
+    }
+
+    #[tokio::test]
+    async fn a_held_one_is_not_read() {
+        let mut process = shell("echo held; read x");
+        let held = tokio::time::timeout(Duration::from_millis(300), process.next(true));
+        assert!(held.await.is_err());
+        assert!(matches!(soon(process.next(false)).await, Event::Line(_)));
+    }
+
+    #[tokio::test]
+    async fn a_line_too_long_is_told_of() {
+        let mut process = shell("head -c 17000000 /dev/zero | tr '\\0' x; echo; echo on");
+        let events = all(&mut process).await;
+        assert_eq!(
+            events,
+            ["Oversize", r#"Line("on")"#, "Exited(Some(0), None)"]
+        );
+    }
+
+    #[tokio::test]
+    async fn it_is_asked_to_end_and_can_tidy_up() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let mut launch =
+            launch("trap 'echo bye > tidied; exit' TERM; echo up; while :; do sleep 0.05; done");
+        launch.folder = folder.path().to_owned();
+        let mut process = Process::start(&launch).unwrap();
+        assert!(matches!(soon(process.next(false)).await, Event::Line(_)));
+        process.end();
+        soon(async {
+            while !folder.path().join("tidied").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+    }
+}
+
+fn settings(endpoint: String) -> Settings {
+    Settings {
+        endpoint,
+        introduction: crate::endpoint::Introduction {
+            token: "t".into(),
+            ..crate::endpoint::Introduction::default()
+        },
+        cwd: "/".into(),
+        servers: Vec::new(),
+        program: String::new(),
+        bridging: true,
+        agent: "agent".into(),
+    }
+}
+
+#[tokio::test]
+async fn a_token_that_cannot_be_sent_ends_it() {
+    let (_listener, url) = listen().await;
+    let mut settings = settings(url);
+    settings.introduction.token = "a\nb".into();
+    assert_eq!(soon(run(settings, Launch::default())).await, 1);
+}
+
+#[tokio::test]
+async fn an_agent_that_cannot_start_is_tried_again() {
+    let (listener, url) = listen().await;
+    let launch = Launch {
+        command: vec!["/no/such/agent".into()],
+        ..Launch::default()
+    };
+    let agentrq = async {
+        answer(&listener, "426 Upgrade Required").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    tokio::select! {
+        code = run(settings(url), launch) => panic!("it gave up with {code}"),
+        () = agentrq => {}
+    }
+}
+
+#[cfg(unix)]
+mod whole {
+    use futures_util::stream::{SplitSink, SplitStream};
+
+    use super::*;
+
+    /// Lets a new connection in.
+    async fn welcome(
+        listener: &TcpListener,
+    ) -> (SplitSink<Accepted, Message>, SplitStream<Accepted>) {
+        let (mut to, from) = accept(listener).await.split();
+        let welcome =
+            r#"{"agentrqBridge":"welcome","connectionId":"A","resumed":false,"received":0}"#;
+        to.send(Message::from(welcome)).await.unwrap();
+        (to, from)
+    }
+
+    #[tokio::test]
+    async fn a_bridge_runs_until_agentrq_refuses_it() {
+        let (listener, url) = listen().await;
+        let running = run(settings(url), launch("echo noise >&2; cat"));
+        let agentrq = async {
+            answer(&listener, "426 Upgrade Required").await;
+            let (mut to, _from) = welcome(&listener).await;
+            to.send(closing(1012, "")).await.unwrap();
+            // A second later it is back.
+            let (mut to, mut from) = welcome(&listener).await;
+            to.send(Message::from(r#"{"echo":1}"#)).await.unwrap();
+            soon(async {
+                while from.next().await.unwrap().unwrap() != Message::from(r#"{"echo":1}"#) {}
+            })
+            .await;
+            to.send(closing(1008, "enough")).await.unwrap();
+        };
+        assert_eq!(
+            soon(Box::pin(async { tokio::join!(running, agentrq).0 })).await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn an_agent_faster_than_agentrq_waits_and_loses_nothing() {
+        const LINES: usize = 300;
+        let (listener, url) = listen().await;
+        let script = format!(
+            "line=$(head -c 100000 /dev/zero | tr '\\0' x); i=0; while [ $i -lt {LINES} ]; do echo \"$i $line\"; i=$((i+1)); done; cat"
+        );
+        let running = run(settings(url), launch(&script));
+        let agentrq = async {
+            answer(&listener, "426 Upgrade Required").await;
+            let (mut to, mut from) = welcome(&listener).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let mut next = 0;
+            while next < LINES {
+                let message = soon(from.next()).await.unwrap().unwrap();
+                let text = message.to_text().unwrap();
+                if !text.starts_with('{') {
+                    assert!(text.starts_with(&format!("{next} x")), "{}", &text[..20]);
+                    next += 1;
+                }
+            }
+            to.send(closing(1008, "")).await.unwrap();
+        };
+        assert_eq!(
+            soon(Box::pin(async { tokio::join!(running, agentrq).0 })).await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn what_the_agent_says_of_a_sign_in_is_shown_and_its_exit_reported() {
+        let (listener, url) = listen().await;
+        let running = run(
+            settings(url),
+            launch("read x; echo 'open this' >&2; exit 3"),
+        );
+        let agentrq = async {
+            answer(&listener, "426 Upgrade Required").await;
+            let (mut to, mut from) = welcome(&listener).await;
+            let sign_in = r#"{"id":1,"method":"authenticate","params":{"methodId":"web"}}"#;
+            to.send(Message::from(sign_in)).await.unwrap();
+            let mut said = Vec::new();
+            while let Some(Ok(Message::Text(text))) = from.next().await {
+                said.push(text.to_string());
+            }
+            said
+        };
+        let said = tokio::select! {
+            code = Box::pin(running) => panic!("it gave up with {code}"),
+            said = soon(agentrq) => said,
+        };
+        assert!(
+            said.iter()
+                .any(|line| line.contains(r#""lines":["open this"]"#)),
+            "{said:?}"
+        );
+        assert!(said.last().unwrap().contains(r#""code":3"#), "{said:?}");
+    }
+}

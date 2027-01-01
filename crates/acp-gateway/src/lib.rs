@@ -3,18 +3,21 @@
 //! The agent's ACP messages go to `AgentRQ` over a WebSocket, and `AgentRQ`'s to
 //! the agent. The gateway itself reads as little of them as it can.
 
+pub mod bridge;
 pub mod commands;
 pub mod config;
 pub mod control;
 pub mod endpoint;
 pub mod http;
 pub mod json;
+pub mod launch;
 pub mod lines;
 pub mod log;
 pub mod options;
 pub mod registry;
 pub mod replay;
 pub mod rpc;
+pub mod run;
 pub mod servers;
 
 use std::path::{Path, PathBuf};
@@ -44,7 +47,7 @@ pub fn help() -> String {
 }
 
 /// Does what the command line asks, and returns the code to exit with.
-pub async fn run(args: Vec<String>) -> u8 {
+pub async fn main(args: Vec<String>) -> u8 {
     let folder = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     match Options::parse(args, log::say) {
         Ok(options) => match carry_out(&options, &folder).await {
@@ -107,16 +110,64 @@ async fn carry_out(options: &Options, folder: &Path) -> Result<u8, String> {
     }
     let servers = config::load(folder, options.mcp_json.as_deref())?;
     let workspace = config::workspace(&servers)?;
-    endpoint::token(workspace).ok_or("acp-gateway needs the workspace token from .mcp.json")?;
+    let token =
+        endpoint::token(workspace).ok_or("acp-gateway needs the workspace token from .mcp.json")?;
     let url = workspace.url.as_deref().unwrap_or_default();
     let given = options.acp_url.as_deref();
-    endpoint::endpoint(url, given).ok_or_else(|| {
+    let endpoint = endpoint::endpoint(url, given).ok_or_else(|| {
         format!(
             "acp-gateway cannot work out the AgentRQ endpoint from \"{}\"; pass --acp-url",
             given.unwrap_or(url)
         )
     })?;
-    Err(not_yet("bridging an agent"))
+    let Some(program) = options.agent_command.first() else {
+        return Err(not_yet("running an agent of the registry"));
+    };
+    launch::check(program, false)?;
+    let launch = launch::Launch {
+        command: options.agent_command.clone(),
+        env: workspace.env.clone(),
+        folder: folder.to_owned(),
+    };
+    Ok(run::run(settings(options, folder, endpoint, token, &servers), launch).await)
+}
+
+/// What the bridge runs with.
+fn settings(
+    options: &Options,
+    folder: &Path,
+    endpoint: String,
+    token: String,
+    servers: &[config::McpServer],
+) -> bridge::Settings {
+    let program = options.agent_command.first().map(String::as_str);
+    let name = program.map(Path::new).and_then(Path::file_name);
+    let name = name.map(|name| name.to_string_lossy().into_owned());
+    let agent = options.agent.clone().or(name);
+    let cwd = folder.to_string_lossy().into_owned();
+    let this = std::env::current_exe().unwrap_or_default();
+    bridge::Settings {
+        endpoint,
+        agent: agent.clone().unwrap_or_default(),
+        introduction: endpoint::Introduction {
+            token,
+            version: version().to_owned(),
+            cwd: cwd.clone(),
+            platform: endpoint::node_platform(std::env::consts::OS, std::env::consts::ARCH),
+            agent,
+            model: options.model.clone(),
+            effort: options.effort.clone(),
+            mode: options.mode.clone(),
+            permission_timeout_minutes: options.permission_timeout_minutes,
+            auth_method: options.auth_method.clone(),
+            machine_session: std::env::var(endpoint::MACHINE_SESSION_ENV).ok(),
+            ..endpoint::Introduction::default()
+        },
+        cwd,
+        servers: servers.to_vec(),
+        program: this.to_string_lossy().into_owned(),
+        bridging: std::env::var(servers::BRIDGING_ENV).as_deref() != Ok("0"),
+    }
 }
 
 /// What stands in for the parts that are still to be written in Rust.
@@ -129,7 +180,7 @@ mod tests {
     use super::*;
 
     async fn code(line: &[&str]) -> u8 {
-        run(line.iter().map(|arg| (*arg).to_owned()).collect()).await
+        main(line.iter().map(|arg| (*arg).to_owned()).collect()).await
     }
 
     #[test]
@@ -189,7 +240,12 @@ mod tests {
                 &["x"],
                 "the AgentRQ endpoint from \"odd\"",
             ),
-            (good, &["x"], "bridging an agent is still missing"),
+            (good.clone(), &["x"], "Agent command \"x\" was not found"),
+            (
+                good,
+                &["--agent", "x"],
+                "an agent of the registry is still missing",
+            ),
         ] {
             let error = outcome(&config, line).await.unwrap_err();
             assert!(error.contains(why), "{error}");
