@@ -258,6 +258,7 @@ impl Gateway {
             );
         };
         let (socket, _) = accepted.unwrap();
+        let _ = socket.set_nodelay(true);
         Agent::greet(socket).await
     }
 
