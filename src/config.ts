@@ -194,6 +194,11 @@ function canonical(file: string): string {
   }
 }
 
+/** A server's address on the web, which may be written as the socket AgentRQ opens there. */
+function webUrl(url: string | undefined): string | undefined {
+  return typeof url === "string" ? url.replace(/^ws(s?):/i, "http$1:") : url;
+}
+
 /**
  * Turns one parsed config into servers, and refuses the ones no agent could
  * use. `source` names the file in anything it complains about — which matters
@@ -208,7 +213,7 @@ function toServers(parsed: McpJson, source: string): McpServerConfig[] {
     ([name, cfg]) => ({
       name,
       type: readTransport(name, cfg?.type, cfg?.url, source),
-      url: cfg?.url,
+      url: webUrl(cfg?.url),
       command: cfg?.command,
       args: cfg?.args,
       env: cfg?.env,

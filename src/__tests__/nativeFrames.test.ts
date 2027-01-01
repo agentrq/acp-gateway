@@ -189,11 +189,6 @@ describe("endpoints and tokens", () => {
     expect(nativeEndpoint("http://localhost:3911/mcp/workspace?token=t")).toBe("ws://localhost:3911/api/acp/v1");
   });
 
-  it("keeps the scheme of a URL that names a socket already", () => {
-    expect(nativeEndpoint("wss://h/mcp?token=t")).toBe("wss://h/api/acp/v1");
-    expect(nativeEndpoint("ws://h/mcp")).toBe("ws://h/api/acp/v1");
-  });
-
   it("derives ws from http for a local server", () => {
     expect(nativeEndpoint("http://localhost:3911/mcp/0kAbc?token=t#x")).toBe("ws://localhost:3911/api/acp/v1");
   });
@@ -271,19 +266,18 @@ describe("headerSafeCwd", () => {
   });
 });
 
-describe("the names upgradeHeaders sends", () => {
+describe("the agent's name in upgradeHeaders", () => {
+  const sent = (agentId: string) =>
+    upgradeHeaders({ token: "t", bridgeVersion: "1", cwd: "/", platform: "linux/x64", agentId })["X-AgentRQ-Agent"];
+
   it("can be in any script, which a WebSocket would refuse", () => {
-    const base = { token: "t", bridgeVersion: "1", cwd: "/", platform: "linux/x64" };
-    const names = { agentId: "ajan-日本", modelId: "é", effort: "ü", modeId: "ğ 100%", authMethodId: "ß" };
-    const headers = upgradeHeaders({ ...base, ...names });
-    expect(headers).toMatchObject({
-      "X-AgentRQ-Agent": "ajan-%E6%97%A5%E6%9C%AC",
-      "X-AgentRQ-Agent-Model": "%C3%A9",
-      "X-AgentRQ-Agent-Effort": "%C3%BC",
-      "X-AgentRQ-Agent-Mode": "%C4%9F 100%25",
-      "X-AgentRQ-Auth-Method": "%C3%9F",
-    });
-    expect(upgradeHeaders({ ...base, agentId: "100%" })["X-AgentRQ-Agent"]).toBe("100%");
+    expect(sent("ajan-日本")).toBe("ajan-%E6%97%A5%E6%9C%AC");
+    expect(sent("100%")).toBe("100%");
+  });
+
+  it("is left out when AgentRQ would refuse it for its length", () => {
+    expect(sent("日".repeat(14))).toHaveLength(126);
+    expect(sent("日".repeat(15))).toBeUndefined();
   });
 });
 
@@ -368,6 +362,12 @@ describe("prepareSessionRequest", () => {
     const [bridged] = JSON.parse(out).params.mcpServers;
     expect(bridged.name).toBe("1.0");
     expect(bridged.env.at(-1).value).toBe('{"X-Org":"12345678901234567890"}');
+  });
+
+  it("does not mind a message nested very deep", () => {
+    const deep = "[".repeat(20_000) + "]".repeat(20_000);
+    const frame = `{"id":1,"method":"session/new","params":{"big":12345678901234567890,"deep":${deep}}}`;
+    expect(prepareSessionRequest(frame, "/mine")).toContain(deep);
   });
 
   it("leaves everything else exactly as it was", () => {

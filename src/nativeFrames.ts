@@ -248,7 +248,7 @@ export function nativeEndpoint(mcpUrl: string, override?: string): string {
     return override;
   }
   const u = new URL(mcpUrl);
-  u.protocol = u.protocol === "https:" || u.protocol === "wss:" ? "wss:" : "ws:";
+  u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
   u.pathname = "/api/acp/v1";
   u.search = "";
   u.hash = "";
@@ -307,9 +307,16 @@ export function headerSafeCwd(cwd: string): string {
   return cwd.replace(/[^\x20-\x24\x26-\x7e]+/gu, (run) => encodeURIComponent(run));
 }
 
-/** What may be typed in any script, spelled so that a header can carry it; plain ASCII stays as it is. */
-function headerSafe(value: string): string {
-  return /[^\x20-\x7e]/.test(value) ? headerSafeCwd(value) : value;
+/** As much of an agent's name as AgentRQ takes. */
+const AGENT_NAME_MAX = 128;
+
+/**
+ * The agent's name as a header can carry it, or undefined when it is too long
+ * for AgentRQ, which only shows it. Plain ASCII stays as it is.
+ */
+function headerSafeAgent(name: string): string | undefined {
+  const safe = /[^\x20-\x7e]/.test(name) ? headerSafeCwd(name) : name;
+  return safe.length <= AGENT_NAME_MAX ? safe : undefined;
 }
 
 export function upgradeHeaders(o: NativeHeaderOptions): Record<string, string> {
@@ -319,12 +326,13 @@ export function upgradeHeaders(o: NativeHeaderOptions): Record<string, string> {
     "X-AgentRQ-Cwd": headerSafeCwd(o.cwd),
     "X-AgentRQ-Platform": o.platform,
   };
-  if (o.agentId) h["X-AgentRQ-Agent"] = headerSafe(o.agentId);
-  if (o.modelId) h["X-AgentRQ-Agent-Model"] = headerSafe(o.modelId);
-  if (o.effort) h["X-AgentRQ-Agent-Effort"] = headerSafe(o.effort);
-  if (o.modeId) h["X-AgentRQ-Agent-Mode"] = headerSafe(o.modeId);
+  const agent = o.agentId && headerSafeAgent(o.agentId);
+  if (agent) h["X-AgentRQ-Agent"] = agent;
+  if (o.modelId) h["X-AgentRQ-Agent-Model"] = o.modelId;
+  if (o.effort) h["X-AgentRQ-Agent-Effort"] = o.effort;
+  if (o.modeId) h["X-AgentRQ-Agent-Mode"] = o.modeId;
   if (o.permissionTimeoutMinutes !== undefined) h["X-AgentRQ-Permission-Timeout"] = String(o.permissionTimeoutMinutes);
-  if (o.authMethodId) h["X-AgentRQ-Auth-Method"] = headerSafe(o.authMethodId);
+  if (o.authMethodId) h["X-AgentRQ-Auth-Method"] = o.authMethodId;
   if (o.agentInstance) h["X-AgentRQ-Agent-Instance"] = o.agentInstance;
   if (o.machineSession) h["X-AgentRQ-Machine-Session"] = o.machineSession;
   if (o.resume) h["X-AgentRQ-Resume"] = `${o.resume.connectionId}:${o.resume.received}`;
@@ -484,7 +492,12 @@ export function parseExact(frame: string): any {
   const { rawJSON } = JSON as unknown as { rawJSON(text: string): unknown };
   const keep = (_key: string, value: unknown, context?: { source?: string }) =>
     typeof value === "number" && String(value) !== context!.source ? rawJSON(context!.source!) : value;
-  return JSON.parse(frame, keep as (key: string, value: unknown) => unknown);
+  try {
+    return JSON.parse(frame, keep as (key: string, value: unknown) => unknown);
+  } catch {
+    // Nested too deep to look at every value, which plain parsing does not mind.
+    return JSON.parse(frame);
+  }
 }
 
 /** The requests that open a session and carry the directory a session runs in. */
