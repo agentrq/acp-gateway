@@ -538,3 +538,20 @@ async fn a_connected_agents_browser_is_carried_back() {
     agent.gone().await;
     assert_eq!(gateway.finish().await.code, Some(0));
 }
+
+#[tokio::test]
+async fn what_was_typed_before_answers_nothing() {
+    let (_server, connection, mut gateway, mut agent) = bridged().await;
+    gateway.type_("\n");
+    needs_sign_in(connection).await;
+    agent.gone().await;
+    let methods = json!([{ "id": "a", "name": "A" }, { "id": "b", "name": "B" }]);
+    let mut agent = greet(&mut gateway, methods).await;
+    gateway.says("default 1]: ").await;
+    takes_lines(&gateway, false).await;
+    gateway.type_("2\r");
+    let request = agent.expect("authenticate").await;
+    assert_eq!(request["params"]["methodId"], "b");
+    agent.exit(1).await;
+    assert_eq!(gateway.finish().await.code, Some(1));
+}
