@@ -33,6 +33,7 @@ use std::sync::LazyLock;
 
 use crate::options::{Command, Options};
 use crate::registry::Registry;
+pub use crate::signals::Exit;
 
 /// The npm package's own description, which has the name and version the
 /// gateway gives itself.
@@ -59,34 +60,34 @@ pub fn help() -> String {
     )
 }
 
-/// Does what the command line asks, and returns the code to exit with.
-pub async fn main(args: Vec<String>) -> u8 {
+/// Does what the command line asks, and returns how to exit.
+pub async fn main(args: Vec<String>) -> Exit {
     if args.first().is_some_and(|arg| arg == servers::BRIDGE_FLAG) {
         log::say(&not_yet("the stdio bridge to an MCP server"));
-        return 1;
+        return Exit::Code(1);
     }
     let folder = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     match Options::parse(args, log::say) {
         Ok(options) => match carry_out(&options, &folder).await {
-            Ok(code) => code,
+            Ok(exit) => exit,
             Err(error) => {
                 log::say(&format!("[acp-gateway] {error}"));
-                1
+                Exit::Code(1)
             }
         },
         Err(error) => {
             log::say(&error);
-            1
+            Exit::Code(1)
         }
     }
 }
 
-async fn carry_out(options: &Options, folder: &Path) -> Result<u8, String> {
+async fn carry_out(options: &Options, folder: &Path) -> Result<Exit, String> {
     log::set_verbose(options.verbose);
     match options.command {
         Command::Help => {
             log::print(&help());
-            return Ok(0);
+            return Ok(Exit::Code(0));
         }
         Command::ListAgents => {
             let registry = Registry::fetch(
@@ -103,7 +104,7 @@ async fn carry_out(options: &Options, folder: &Path) -> Result<u8, String> {
             } else {
                 registry.table(target)
             });
-            return Ok(0);
+            return Ok(Exit::Code(0));
         }
         Command::McpLogin | Command::McpLogout => {
             return Err(not_yet("signing in to an MCP server"));
@@ -113,7 +114,7 @@ async fn carry_out(options: &Options, folder: &Path) -> Result<u8, String> {
     // Nothing to run: whoever started this does not know yet what to type.
     if options.agent.is_none() && options.agent_command.is_empty() {
         log::print(&help());
-        return Ok(1);
+        return Ok(Exit::Code(1));
     }
     if !options.json && (options.command == Command::Run || options.verbose) {
         log::print(&format!("Starting [acp-gateway] {} v{}", name(), version()));
@@ -143,7 +144,8 @@ async fn carry_out(options: &Options, folder: &Path) -> Result<u8, String> {
         env: workspace.env.clone(),
         folder: folder.to_owned(),
     };
-    Ok(run::run(settings(options, folder, endpoint, token, &servers), launch).await)
+    let settings = settings(options, folder, endpoint, token, &servers);
+    Ok(Exit::Code(run::run(settings, launch).await))
 }
 
 /// The command that starts the agent, once it is known that it can run.
@@ -203,7 +205,7 @@ fn not_yet(what: &str) -> String {
 mod tests {
     use super::*;
 
-    async fn code(line: &[&str]) -> u8 {
+    async fn code(line: &[&str]) -> Exit {
         main(line.iter().map(|arg| (*arg).to_owned()).collect()).await
     }
 
@@ -218,7 +220,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_mistake_ends_with_1() {
-        assert_eq!(code(&["--help"]).await, 0);
+        assert_eq!(code(&["--help"]).await, Exit::Code(0));
         for line in [
             &[][..],
             &["--acp-version", "2"],
@@ -227,12 +229,12 @@ mod tests {
             &["--agent-info", "x"],
             &["--mcp-bridge"],
         ] {
-            assert_eq!(code(line).await, 1, "{line:?}");
+            assert_eq!(code(line).await, Exit::Code(1), "{line:?}");
         }
     }
 
     /// How a run in `folder` with this `.mcp.json` ends.
-    async fn outcome(config: &str, line: &[&str]) -> Result<u8, String> {
+    async fn outcome(config: &str, line: &[&str]) -> Result<Exit, String> {
         let folder = tempfile::TempDir::new().unwrap();
         std::fs::write(folder.path().join(".mcp.json"), config).unwrap();
         let args = line.iter().map(|arg| (*arg).to_owned()).collect();
@@ -287,7 +289,7 @@ mod tests {
         for json in [&[][..], &["--json"]] {
             let url = registry::tests::serve("200 OK", r#"{"agents":[]}"#);
             let line = [&["--list-agents", "--registry-url", &url][..], json].concat();
-            assert_eq!(outcome("", &line).await, Ok(0));
+            assert_eq!(outcome("", &line).await, Ok(Exit::Code(0)));
         }
     }
 }

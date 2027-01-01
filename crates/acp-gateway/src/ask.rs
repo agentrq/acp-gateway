@@ -9,25 +9,21 @@ use crate::agent_info::{self, can};
 use crate::auth::{self, EmptyFolder, SignIn};
 use crate::launch::Launch;
 use crate::options::{Command, Options};
-use crate::signals::Signals;
+use crate::signals::{Exit, Signals};
 use crate::{log, models, prompt};
 
 /// How long an agent may take to close a session before it is ended anyway.
 const CLOSING: Duration = Duration::from_secs(2);
 
 /// Carries out the command that `options` name with the agent of `launch`, and
-/// returns the code to exit with.
-pub async fn run(options: &Options, launch: &Launch) -> Result<u8, String> {
+/// returns how to exit.
+pub async fn run(options: &Options, launch: &Launch) -> Result<Exit, String> {
     let mut signals = Signals::new();
     tokio::select! {
-        done = carry_out(options, launch) => done.map(|()| 0),
+        done = carry_out(options, launch) => done.map(|()| Exit::Code(0)),
         // What was under way is dropped, which ends the agent and gives the
         // terminal back as it was.
-        signal = signals.next() => Ok(match signal {
-            "SIGINT" => 130,
-            "SIGHUP" => 129,
-            _ => 143,
-        }),
+        signal = signals.next() => Ok(Exit::Signal(signal)),
     }
 }
 

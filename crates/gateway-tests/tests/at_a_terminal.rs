@@ -371,5 +371,6 @@ async fn being_stopped_at_a_question_gives_the_terminal_back() {
         }
     })
     .await;
-    assert_ne!(gateway.finish().await.code, Some(0));
+    // By the signal itself, or a shell script would go on with what comes next.
+    assert_eq!(gateway.finish().await.code, None);
 }
