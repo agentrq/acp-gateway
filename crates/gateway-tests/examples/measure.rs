@@ -5,12 +5,15 @@
 //! `soak SECONDS SEED`. It ends with an error when a message is lost, comes
 //! twice or comes out of order.
 //!
-//! Needs `ps` and `kill`, so Linux or macOS.
+//! Build it together with the fake agent, which cargo does not do by itself:
+//! `cargo build --release -p gateway-tests --bins --examples`, and then run
+//! `target/release/examples/measure`. Needs `ps` and `kill`, so Linux or macOS.
 #![allow(clippy::cast_precision_loss, clippy::unwrap_used)]
 
 #[path = "../tests/common/mod.rs"]
 mod common;
 
+use std::collections::HashSet;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -264,6 +267,9 @@ impl Random {
     }
 }
 
+/// How many unacknowledged frames the gateway keeps, to resume with.
+const KEPT: u64 = 1024;
+
 /// Cuts the connection at random, and checks that each message arrives once and in order.
 async fn soak(seconds: u64, seed: u64) {
     let (mut server, mut connection, _gateway, mut agent) = ready().await;
@@ -271,23 +277,22 @@ async fn soak(seconds: u64, seed: u64) {
     let mut random = Random(seed * 7919 + 1);
     let end = Instant::now() + Duration::from_secs(seconds);
     let (mut id, mut ids) = ("c1".to_owned(), 1);
-    // What the gateway sent on this connection, and what was sent to it.
-    let (mut got, mut out) = (2_u64, vec![String::new(); 2]);
+    // How much the gateway sent on this connection, how much of that it knows
+    // to have arrived, and what was sent to it: a tick's number, or nothing.
+    let (mut got, mut acked, mut out) = (2_u64, 0_u64, vec![None; 2]);
     let (mut lines, mut cuts, mut resumed, mut taken, mut ticks, mut turns) =
         (0, 0, 0, 0, 0_u64, 0);
-    let (mut last_tick, mut gap) = (0_u64, false);
+    // Ticks that went down with a connection that was not resumed, and those
+    // that may have, as the gateway no longer said how much had arrived.
+    let (mut sunk, mut doubtful) = (HashSet::new(), HashSet::new());
+    let (mut last_tick, mut forgotten, mut given_up) = (0_u64, 0, 0);
     while Instant::now() < end {
         turns += 1;
         let prompt = json!({ "jsonrpc": "2.0", "id": 100 + turns, "method": "session/prompt", "params": turn("t1", &format!("turn{turns}"), "s1") }).to_string();
         connection.send(&prompt).await;
-        out.push(prompt);
-        let request = loop {
-            let message = agent.message().await;
-            if message["method"] == "session/prompt" {
-                break message;
-            }
-            assert!(message["method"] == "test/tick", "{message}");
-        };
+        out.push(None);
+        // Everything before was heard, so nothing else can come first.
+        let request = agent.expect("session/prompt").await;
         let (mut said_in_turn, mut want) = (0_u64, 0_u64);
         let mut offered = false;
         for _ in 0..12 {
@@ -298,20 +303,16 @@ async fn soak(seconds: u64, seed: u64) {
             }
             for _ in 0..random.below(20) {
                 ticks += 1;
-                let tick =
-                    json!({ "jsonrpc": "2.0", "method": "test/tick", "params": { "n": ticks } })
-                        .to_string();
-                connection.send(&tick).await;
-                out.push(tick);
+                connection.send(&tick(ticks)).await;
+                out.push(Some(ticks));
             }
             let mut read = random.below(said_in_turn - want + 1);
             while read > 0 {
                 let message = connection.message().await;
                 got += 1;
                 if got % 100 == 0 {
-                    connection
-                        .control(json!({ "agentrqBridge": "ack", "received": got }))
-                        .await;
+                    connection.control(ack(got)).await;
+                    acked = got;
                 }
                 if message["method"] == "agentrq/caughtUp" {
                     assert!(offered);
@@ -326,9 +327,8 @@ async fn soak(seconds: u64, seed: u64) {
                 read -= 1;
             }
             if random.below(4) == 0 {
-                connection
-                    .control(json!({ "agentrqBridge": "ack", "received": got }))
-                    .await;
+                connection.control(ack(got)).await;
+                acked = got;
                 continue;
             }
             cuts += 1;
@@ -338,21 +338,37 @@ async fn soak(seconds: u64, seed: u64) {
                 connection.cut();
             }
             connection = server.connection().await;
-            let asked = connection.header("x-agentrq-resume").map(str::to_owned);
-            match asked {
-                Some(asked) if random.below(4) > 0 => {
+            let resume = connection.header("x-agentrq-resume").map(str::to_owned);
+            let received = resume.map(|resume| {
+                let (of, received) = resume.rsplit_once(':').unwrap();
+                assert_eq!(of, id);
+                received.parse::<usize>().unwrap()
+            });
+            if received.is_none() {
+                forgotten += 1;
+                let sent = got + said_in_turn - want + u64::from(offered);
+                assert!(
+                    sent - acked > KEPT,
+                    "it forgot a connection it could resume"
+                );
+            }
+            // The prompt was heard, so only ticks can be under way.
+            let under_way = out[received.unwrap_or(0)..].iter().flatten().copied();
+            match received {
+                Some(_) if random.below(4) > 0 => {
                     resumed += 1;
-                    let (of, received) = asked.rsplit_once(':').unwrap();
-                    assert_eq!(of, id);
                     connection.control(json!({ "agentrqBridge": "welcome", "connectionId": id, "resumed": true, "received": got })).await;
-                    for missed in &out[received.parse::<usize>().unwrap()..] {
-                        connection.send(missed).await;
+                    for missed in under_way {
+                        connection.send(&tick(missed)).await;
                     }
                 }
                 _ => {
                     taken += 1;
                     ids += 1;
-                    gap = true;
+                    match received {
+                        Some(_) => sunk.extend(under_way),
+                        None => doubtful.extend(under_way),
+                    }
                     let from = std::mem::replace(&mut id, format!("c{ids}"));
                     connection.control(json!({ "agentrqBridge": "welcome", "connectionId": id, "resumed": false, "received": 0 })).await;
                     let offer = connection.told("turn").await;
@@ -364,7 +380,7 @@ async fn soak(seconds: u64, seed: u64) {
                     connection
                         .control(json!({ "agentrqBridge": "turn", "accepted": true }))
                         .await;
-                    (got, want, offered) = (0, 0, true);
+                    (got, acked, want, offered) = (0, 0, 0, true);
                     out.clear();
                 }
             }
@@ -377,9 +393,7 @@ async fn soak(seconds: u64, seed: u64) {
             let message = connection.message().await;
             got += 1;
             if got % 100 == 0 {
-                connection
-                    .control(json!({ "agentrqBridge": "ack", "received": got }))
-                    .await;
+                connection.control(ack(got)).await;
             }
             if message["method"] == "agentrq/caughtUp" {
                 assert!(offered);
@@ -397,28 +411,27 @@ async fn soak(seconds: u64, seed: u64) {
             want += 1;
         }
         assert_eq!((want, offered), (said_in_turn, false));
-        connection
-            .control(json!({ "agentrqBridge": "ack", "received": got }))
-            .await;
+        connection.control(ack(got)).await;
+        acked = got;
         ticks += 1;
-        let tick = json!({ "jsonrpc": "2.0", "method": "test/tick", "params": { "n": ticks } })
-            .to_string();
-        connection.send(&tick).await;
-        out.push(tick);
+        connection.send(&tick(ticks)).await;
+        out.push(Some(ticks));
         while last_tick < ticks {
             let message = agent.message().await;
             assert_eq!(message["method"], "test/tick", "{message}");
             let n = message["params"]["n"].as_u64().unwrap();
-            assert!(
-                n == last_tick + 1 || (gap && n > last_tick),
-                "{n} after {last_tick}"
-            );
+            let excused = |n: u64| sunk.contains(&n) || doubtful.contains(&n);
+            let lost = (last_tick + 1..n).find(|n| !excused(*n));
+            assert_eq!(lost, None, "a tick the gateway had is lost");
+            assert!(n > last_tick && !sunk.contains(&n), "{n} after {last_tick}");
             last_tick = n;
         }
-        gap = false;
+        given_up += sunk.len() + doubtful.len();
+        sunk.clear();
+        doubtful.clear();
     }
     println!(
-        "soak: seed {seed}: {turns} turns, {lines} messages, {cuts} cuts ({resumed} resumed, {taken} taken over), nothing lost"
+        "soak: seed {seed}: {turns} turns, {lines} messages, {cuts} cuts ({resumed} resumed, {taken} taken over, {forgotten} of them as too much waited), {ticks} ticks ({given_up} went down with their connection), nothing lost"
     );
 }
 

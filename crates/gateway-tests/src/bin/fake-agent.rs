@@ -71,6 +71,8 @@ fn main() {
 
 /// One line to the test. A test that is gone is not an error.
 fn tell(report: &Mutex<TcpStream>, what: &Value) {
+    // In one piece, or each bit of the JSON becomes a packet of its own.
+    let line = format!("{what}\n");
     let mut socket = report.lock().expect("no writer panicked");
-    writeln!(socket, "{what}").ok();
+    socket.write_all(line.as_bytes()).ok();
 }
