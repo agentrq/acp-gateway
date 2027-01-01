@@ -377,25 +377,28 @@ export async function runNative(o: NativeOptions): Promise<void> {
     authStderrBuf = lines.pop()!.slice(-AGENT_STDERR_TAIL_LENGTH);
     // The latest is the one that is waited for.
     const redirect = lines.reverse().map(findLoopbackRedirect).find(Boolean);
-    if (!redirect || (redirect.href === browser?.redirect && !browser.over)) return;
-    const requests = browser?.requests ?? new Set([...authRequests.keys(), ...sessionOpenRequests.keys()]);
-    stopRelaying();
-    const atTerminal = (o.login !== undefined || o.askUntil !== undefined) && (o.inForeground?.() ?? true);
-    const current: NonNullable<typeof browser> = { redirect: redirect.href, requests };
-    browser = current;
-    if (authRequests.size === 0) {
+    if (!redirect) return;
+    const known = redirect.href === browser?.redirect && !browser.over;
+    if (!known) {
+      const requests = browser?.requests ?? new Set([...authRequests.keys(), ...sessionOpenRequests.keys()]);
+      stopRelaying();
+      const atTerminal = (o.login !== undefined || o.askUntil !== undefined) && (o.inForeground?.() ?? true);
+      browser = { redirect: redirect.href, requests, asking: atTerminal ? new AbortController() : undefined };
+    }
+    const current = browser!;
+    // A page that goes back to the same place may still be a new one.
+    if (authRequests.size === 0 && !(known && (isVerbose() || sessionStderrStreaming))) {
       if (!isVerbose() && !sessionStderrStreaming) {
         sessionStderrStreaming = sessionOpenRequests.size > 0;
         flushSessionStderr();
       }
-      const hint = atTerminal
+      const hint = current.asking
         ? "[auth] The agent started browser sign-in during session setup; waiting for sign-in..."
         : "[auth] The agent started browser sign-in during session setup, but no interactive terminal is attached; run `acp-gateway --login` to re-authenticate.";
       console.error(hint);
       sendControl({ agentrqBridge: "stderr", lines: [hint] });
     }
-    if (atTerminal) {
-      current.asking = new AbortController();
+    if (!known && current.asking) {
       void relayLoopbackRedirect(redirect, current.asking.signal, o.askUntil).then(() => (current.over = true));
     }
   };

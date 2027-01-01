@@ -1945,7 +1945,7 @@ describe("runNative", () => {
     });
     afterEach(() => void vi.mocked(process.stderr.write).mockRestore());
 
-    const answers = (t: Awaited<ReturnType<typeof start>>, id: number, answer: object) =>
+    const answers = (t: Awaited<ReturnType<typeof start>>, id: number | string, answer: object) =>
       t.children[0].stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, ...answer })}\n`);
     const failed = { error: { code: 1, message: "sign in" } };
 
@@ -2012,7 +2012,20 @@ describe("runNative", () => {
       await flush();
       expect(asked()).toEqual([false, true]);
       expect(vi.mocked(process.stderr.write).mock.calls.join("")).toContain(page(2));
+      // A new page that goes back to the same place is shown, and asked about once.
+      asks(t, 2, "session/new");
+      vi.mocked(process.stderr.write).mockClear();
+      const told = () => t.ws().sent.join("").split("started browser sign-in").length - 1;
+      const before = told();
+      t.children[0].stderr.write(page(2));
+      await flush();
+      expect(vi.mocked(process.stderr.write).mock.calls.join("")).toContain(page(2));
+      t.children[0].stderr.write(page(2));
+      await flush();
+      expect(told()).toBe(before + 1);
+      expect(asked()).toEqual([false, true]);
       answers(t, 1, { result: { sessionId: "s" } });
+      answers(t, "1:2", { result: { sessionId: "s" } });
       await flush();
       expect(asked()).toEqual([false, false]);
     });
