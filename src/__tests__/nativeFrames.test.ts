@@ -189,6 +189,11 @@ describe("endpoints and tokens", () => {
     expect(nativeEndpoint("http://localhost:3911/mcp/workspace?token=t")).toBe("ws://localhost:3911/api/acp/v1");
   });
 
+  it("keeps the scheme of a URL that names a socket already", () => {
+    expect(nativeEndpoint("wss://h/mcp?token=t")).toBe("wss://h/api/acp/v1");
+    expect(nativeEndpoint("ws://h/mcp")).toBe("ws://h/api/acp/v1");
+  });
+
   it("derives ws from http for a local server", () => {
     expect(nativeEndpoint("http://localhost:3911/mcp/0kAbc?token=t#x")).toBe("ws://localhost:3911/api/acp/v1");
   });

@@ -248,7 +248,7 @@ export function nativeEndpoint(mcpUrl: string, override?: string): string {
     return override;
   }
   const u = new URL(mcpUrl);
-  u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
+  u.protocol = u.protocol === "https:" || u.protocol === "wss:" ? "wss:" : "ws:";
   u.pathname = "/api/acp/v1";
   u.search = "";
   u.hash = "";
