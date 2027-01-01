@@ -420,6 +420,20 @@ fn a_browser_sign_in_outlives_the_connection_it_came_on() {
     assert!(bench.take_said().starts_with(&page(2)));
     bench.stderr("quiet\n");
     assert_eq!(bench.take_said(), "");
-    bench.agent([answer(1, json!({}))]);
+    // A new page that goes back to the same place is shown, and asked about once.
+    open(&mut bench, 2);
+    bench.take_said();
+    bench.stderr(&page(2));
+    assert!(bench.take_said().ends_with(&format!(
+        "{}[auth] The agent started browser sign-in during session setup; waiting for sign-in...\n",
+        page(2)
+    )));
+    bench.stderr(&page(2));
+    assert_eq!(bench.take_said(), page(2));
+    assert_eq!(bench.take_did(), "");
+    bench.agent([
+        answer(1, json!({})),
+        json!({ "jsonrpc": "2.0", "id": "1:2", "result": {} }),
+    ]);
     assert_eq!(bench.take_did(), "stop relaying");
 }
