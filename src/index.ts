@@ -60,6 +60,8 @@ export interface AgentConnection {
   connection: acp.ClientSideConnection;
   acpClient: LocalACPClient;
   initResult: acp.InitializeResponse;
+  /** Shows what an agent that died said last; to be called before the gateway ends over it. */
+  lastWords?: () => Promise<void>;
 }
 
 /** What closing a session needs. */
@@ -369,6 +371,9 @@ export function shouldPrintBanner(options: Pick<GatewayOptions, "command" | "jso
   return options.command === "run" || options.verbose;
 }
 
+/** How long an agent that died is given for what it said to arrive. */
+const LAST_WORDS_MS = 1000;
+
 /**
  * Spawns an ACP agent, wires the JSON-RPC streams to it and completes the
  * `initialize` handshake, returning the connection plus what the agent said
@@ -436,6 +441,16 @@ export async function openAgentConnection({
     stream,
   );
 
+  // The connection closes as the agent dies, which can be before its exit is
+  // reported or what it said is read. Not waited for long: a process the agent
+  // started may hold its stderr open.
+  const gone = new Promise<void>((resolve) => agentProcess.once("close", () => resolve()));
+  const lastWords = async (): Promise<void> => {
+    if (!connection.signal?.aborted) return;
+    await Promise.race([gone, new Promise((resolve) => setTimeout(resolve, LAST_WORDS_MS).unref())]);
+    showAgentStderr(agentStderr());
+  };
+
   const initResult = await connection.initialize({
     protocolVersion: acp.PROTOCOL_VERSION,
     clientInfo: {
@@ -452,9 +467,10 @@ export async function openAgentConnection({
         terminal: terminalAuth,
       },
     },
-  }).catch((err) => {
+  }).catch(async (err) => {
     // An agent that dies on startup takes the gateway with it before its exit
     // is ever reported, so its own explanation is shown here.
+    await lastWords();
     showAgentStderr(agentStderr());
     throw err;
   });
@@ -473,6 +489,7 @@ export async function openAgentConnection({
     connection,
     acpClient,
     initResult,
+    lastWords,
   };
 }
 
@@ -550,7 +567,10 @@ export async function verifyLogin(
       agent = await open({ acpCmdArgs, env, label: "login check", cwd: isolated.dir });
       await agent.connection.newSession({ cwd: isolated.dir, mcpServers: [] });
     } catch (err) {
-      if (!isAuthRequiredError(err)) throw err;
+      if (!isAuthRequiredError(err)) {
+        await agent?.lastWords?.();
+        throw err;
+      }
       refusal = err;
     } finally {
       agent?.acpClient?.dispose?.();
@@ -1241,10 +1261,15 @@ export async function runAgentCommand(
       preferredId: authMethodId,
       interactive,
     });
-    // The agent that ran the login goes first, so the check starts afresh.
+    // The agent that ran the login goes first, so the check starts afresh. It
+    // did not die, so what goes wrong from here is not explained by it.
+    agent.lastWords = undefined;
     agent.acpClient?.dispose?.();
     terminateAgentProcess(agent.process);
     await verify(acpCmdArgs, env, used, interactive);
+  } catch (err) {
+    await agent.lastWords?.();
+    throw err;
   } finally {
     agent.acpClient?.dispose?.();
     terminateAgentProcess(agent.process);

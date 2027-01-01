@@ -1361,6 +1361,35 @@ describe("index", () => {
       expect(spawnedAgents[0].kill).toHaveBeenCalled();
     });
 
+    it("shows what an agent that died in the middle of a command said last", async () => {
+      const closed = new AbortController();
+      const newSession = vi.fn().mockImplementation(async () => {
+        const child = spawnedAgents[0];
+        closed.abort();
+        setTimeout(() => {
+          child.stderr.write("no licence\n");
+          setImmediate(() => child.emit("close", 7, null));
+        }, 5);
+        throw new Error("ACP connection closed");
+      });
+      mockConnection({ newSession, signal: closed.signal });
+
+      await expect(runAgentCommand("list-models", ["gemini"], {})).rejects.toThrow("ACP connection closed");
+      expect(errorSpy).toHaveBeenCalledWith("[acp] The agent's last output:\nno licence");
+    });
+
+    it("does not blame a living agent's logging for a command that failed", async () => {
+      const newSession = vi.fn().mockImplementation(async () => {
+        spawnedAgents[0].stderr.write("just logging\n");
+        await new Promise((r) => setImmediate(r));
+        throw new Error("no such model");
+      });
+      mockConnection({ newSession, signal: new AbortController().signal });
+
+      await expect(runAgentCommand("list-models", ["gemini"], {})).rejects.toThrow("no such model");
+      expect(errorSpy.mock.calls.flat().join("\n")).not.toContain("just logging");
+    });
+
     it("should run --list-models in an empty directory of its own, and remove it after", async () => {
       // Run from the workspace's own directory, the agent would find the
       // workspace's .mcp.json there and connect to it as though it were the
