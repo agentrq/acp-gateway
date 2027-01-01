@@ -10,10 +10,10 @@
  * agent here, with no workspace involved.
  */
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { Writable, Readable } from "node:stream";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { constants, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import * as path from "node:path";
 import * as acp from "@agentclientprotocol/sdk";
 
@@ -180,6 +180,24 @@ export function terminateAgentProcess(
   // still go away — even if its own children outlive it.
   killer.on("error", () => child.kill());
   killer.unref();
+}
+
+/**
+ * [terminateAgentProcess] for a gateway about to exit, which on Windows takes
+ * both the wrapper and a taskkill it did not wait for along with it, and the
+ * agent would be left.
+ */
+export function terminateAgentNow(
+  child: { pid?: number; kill: () => unknown },
+  platform: string = process.platform,
+  run?: typeof spawnSync,
+): void {
+  if (platform === "win32" && child.pid !== undefined) {
+    const args = ["/pid", String(child.pid), "/T", "/F"];
+    const { error } = (run ?? spawnSync)("taskkill", args, { stdio: "ignore", timeout: 5000 });
+    if (!error) return;
+  }
+  child.kill();
 }
 
 /**
@@ -358,16 +376,22 @@ function endWithGateway(child: ReturnType<typeof spawn>): void {
   runningAgents.add(child);
   const gone = () => {
     runningAgents.delete(child);
-    if (runningAgents.size > 0) return;
-    for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const) process.off(signal, endAgentsAndExit);
+    if (runningAgents.size === 0) stopListening();
   };
   child.once("exit", gone);
   child.once("error", gone);
 }
 
 function endAgentsAndExit(signal: NodeJS.Signals): void {
-  for (const child of runningAgents) terminateAgentProcess(child);
-  process.exit(128 + constants.signals[signal]);
+  for (const child of runningAgents) terminateAgentNow(child);
+  stopListening();
+  // Ended by the signal itself: a shell script goes on after a command that
+  // only exits with a code of its own.
+  process.kill(process.pid, signal);
+}
+
+function stopListening(): void {
+  for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const) process.off(signal, endAgentsAndExit);
 }
 
 /**
@@ -499,7 +523,7 @@ export async function openAgentConnection({
     // is ever reported, so its own explanation is shown here.
     await lastWords();
     showAgentStderr(agentStderr());
-    terminateAgentProcess(agentProcess);
+    terminateAgentNow(agentProcess);
     throw err;
   });
 
@@ -602,7 +626,7 @@ export async function verifyLogin(
       refusal = err;
     } finally {
       agent?.acpClient?.dispose?.();
-      if (agent) terminateAgentProcess(agent.process);
+      if (agent) terminateAgentNow(agent.process);
       isolated.remove();
     }
     if (refusal === undefined) return announceLogin(method);
@@ -1302,7 +1326,7 @@ export async function runAgentCommand(
     throw err;
   } finally {
     agent.acpClient?.dispose?.();
-    terminateAgentProcess(agent.process);
+    terminateAgentNow(agent.process);
     isolated?.remove();
   }
 }

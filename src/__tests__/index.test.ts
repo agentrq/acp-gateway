@@ -33,6 +33,7 @@ import {
   loadWorkspace,
   makeIsolatedDir,
   trustIsolatedDir,
+  terminateAgentNow,
   WORKSPACE_OPTIONAL_COMMANDS,
   CLOSE_SESSION_TIMEOUT_MS,
   supportsCloseSession,
@@ -134,6 +135,16 @@ describe("index", () => {
       );
     });
 
+    it("waits on Windows until all an agent started is gone", () => {
+      const child = { pid: 42, kill: vi.fn() };
+      const run = vi.fn().mockReturnValueOnce({}).mockReturnValueOnce({ error: new Error("ENOENT") });
+      terminateAgentNow(child, "win32", run as any);
+      expect(run).toHaveBeenCalledWith("taskkill", ["/pid", "42", "/T", "/F"], expect.anything());
+      expect(child.kill).not.toHaveBeenCalled();
+      terminateAgentNow(child, "win32", run as any);
+      expect(child.kill).toHaveBeenCalledTimes(1);
+    });
+
     it("ends an agent that refuses the handshake", async () => {
       vi.mocked(acp.ClientSideConnection).mockImplementationOnce(function () {
         return { initialize: vi.fn().mockRejectedValue(new Error("No licence")) } as any;
@@ -144,7 +155,7 @@ describe("index", () => {
     });
 
     it("ends its agents when the gateway is told to end, and listens only while one runs", async () => {
-      const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+      const kill = vi.spyOn(process, "kill").mockReturnValue(true);
       const allGone = () => everyAgent.forEach((agent) => agent.emit("exit", 0, null));
       allGone();
       const before = process.listenerCount("SIGTERM");
@@ -156,11 +167,14 @@ describe("index", () => {
       listener("SIGTERM");
       expect(first.kill).toHaveBeenCalled();
       expect(second.kill).toHaveBeenCalled();
-      expect(exit).toHaveBeenCalledWith(143);
-      exit.mockRestore();
-      first.emit("exit", 0, null);
+      // It dies of the signal itself, which nobody listens to any more.
+      expect(process.listenerCount("SIGTERM")).toBe(before);
+      expect(kill).toHaveBeenCalledWith(process.pid, "SIGTERM");
+      kill.mockRestore();
+      allGone();
+      await open("third");
       expect(process.listenerCount("SIGTERM")).toBe(before + 1);
-      second.emit("exit", 0, null);
+      allGone();
       expect(process.listenerCount("SIGTERM")).toBe(before);
     });
 
