@@ -15,6 +15,7 @@ pub mod options;
 pub mod registry;
 pub mod replay;
 pub mod rpc;
+pub mod servers;
 
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;

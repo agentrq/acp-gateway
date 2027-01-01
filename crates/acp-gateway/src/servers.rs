@@ -1,0 +1,224 @@
+//! The MCP servers in the shape ACP hands them to an agent.
+//!
+//! An agent has to support servers it starts itself, over stdio. One reached by
+//! HTTP or SSE goes over as it is only to an agent that says it speaks that;
+//! any other may ignore it without a word, and go without the workspace's
+//! tools. Such an agent is given this gateway to start instead, as a bridge.
+
+use serde_json::{Map, Value, json};
+
+use crate::config::{McpServer, Transport};
+
+/// Makes this program a stdio server in front of the one its environment names.
+pub const BRIDGE_FLAG: &str = "--mcp-bridge";
+/// Where the server is.
+pub const BRIDGE_URL_ENV: &str = "ACP_GATEWAY_BRIDGE_URL";
+/// How it is reached: `http` or `sse`.
+pub const BRIDGE_TRANSPORT_ENV: &str = "ACP_GATEWAY_BRIDGE_TRANSPORT";
+/// The headers to send it, as a JSON object.
+pub const BRIDGE_HEADERS_ENV: &str = "ACP_GATEWAY_BRIDGE_HEADERS";
+/// `0` hands every server over as it is.
+pub const BRIDGING_ENV: &str = "ACP_GATEWAY_MCP_BRIDGE";
+
+/// How servers are handed to the agent that runs.
+#[derive(Clone, Debug)]
+pub struct Handover {
+    /// The program that is the bridge: this one.
+    pub program: String,
+    /// Whether servers the agent may not reach are bridged.
+    pub bridging: bool,
+    /// What the agent said of MCP, in its answer to `initialize`.
+    pub capabilities: Value,
+}
+
+impl Handover {
+    /// The servers of `.mcp.json` as the agent gets them.
+    pub fn ours(&self, servers: &[McpServer]) -> Vec<Value> {
+        servers
+            .iter()
+            .filter_map(|server| self.hand_over(server))
+            .collect()
+    }
+
+    /// One of AgentRQ's own servers, under the same rule.
+    pub fn theirs(&self, server: Value) -> Value {
+        let text = |name: &str| server.get(name).and_then(Value::as_str);
+        let transport = match text("type") {
+            Some("http") => Transport::Http,
+            Some("sse") => Transport::Sse,
+            _ => return server,
+        };
+        let Some(url) = text("url") else {
+            return server;
+        };
+        let headers = server
+            .get("headers")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|header| {
+                let part = |name: &str| header.get(name).and_then(Value::as_str).map(str::to_owned);
+                Some((part("name")?, part("value")?))
+            });
+        let read = McpServer {
+            name: text("name").unwrap_or_default().to_owned(),
+            transport,
+            url: Some(url.to_owned()),
+            headers: headers.collect(),
+            ..McpServer::default()
+        };
+        self.hand_over(&read).unwrap_or(server)
+    }
+
+    /// Nothing for a server the agent refuses, when it is not bridged: with it
+    /// the agent may refuse the whole session.
+    fn hand_over(&self, server: &McpServer) -> Option<Value> {
+        let McpServer {
+            name,
+            transport,
+            url,
+            ..
+        } = server;
+        if *transport == Transport::Stdio {
+            return Some(
+                json!({ "name": name, "command": server.command, "args": server.args, "env": pairs(&server.env) }),
+            );
+        }
+        let declared = self
+            .capabilities
+            .get(transport.name())
+            .and_then(Value::as_bool);
+        if self.bridging && declared != Some(true) {
+            let headers: Map<String, Value> = server
+                .headers
+                .iter()
+                .map(|(name, value)| (name.clone(), json!(value)))
+                .collect();
+            let env = [
+                (BRIDGE_URL_ENV.to_owned(), url.clone().unwrap_or_default()),
+                (BRIDGE_TRANSPORT_ENV.to_owned(), transport.name().to_owned()),
+                (
+                    BRIDGE_HEADERS_ENV.to_owned(),
+                    Value::Object(headers).to_string(),
+                ),
+            ];
+            return Some(
+                json!({ "name": name, "command": self.program, "args": [BRIDGE_FLAG], "env": pairs(&env) }),
+            );
+        }
+        let entry = json!({ "type": transport.name(), "name": name, "url": url, "headers": pairs(&server.headers) });
+        (declared != Some(false)).then_some(entry)
+    }
+}
+
+/// Names and values the way ACP lists them.
+fn pairs(pairs: &[(String, String)]) -> Value {
+    pairs
+        .iter()
+        .map(|(name, value)| json!({ "name": name, "value": value }))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to(bridging: bool, capabilities: Value) -> Handover {
+        Handover {
+            program: "/gateway".into(),
+            bridging,
+            capabilities,
+        }
+    }
+
+    fn web(transport: Transport) -> McpServer {
+        McpServer {
+            name: "web".into(),
+            transport,
+            url: Some("https://x".into()),
+            headers: vec![("A".into(), "b".into())],
+            ..McpServer::default()
+        }
+    }
+
+    fn as_it_is(transport: &str) -> Value {
+        json!({ "type": transport, "name": "web", "url": "https://x", "headers": [{ "name": "A", "value": "b" }] })
+    }
+
+    fn bridged(transport: &str) -> Value {
+        json!({ "name": "web", "command": "/gateway", "args": ["--mcp-bridge"], "env": [
+            { "name": "ACP_GATEWAY_BRIDGE_URL", "value": "https://x" },
+            { "name": "ACP_GATEWAY_BRIDGE_TRANSPORT", "value": transport },
+            { "name": "ACP_GATEWAY_BRIDGE_HEADERS", "value": r#"{"A":"b"}"# },
+        ] })
+    }
+
+    #[test]
+    fn a_program_goes_over_to_every_agent() {
+        let files = McpServer {
+            name: "files".into(),
+            transport: Transport::Stdio,
+            command: Some("npx".into()),
+            args: vec!["-y".into()],
+            env: vec![("K".into(), "v".into())],
+            ..McpServer::default()
+        };
+        let expected = json!({ "name": "files", "command": "npx", "args": ["-y"], "env": [{ "name": "K", "value": "v" }] });
+        for bridging in [true, false] {
+            assert_eq!(
+                to(bridging, Value::Null).ours(std::slice::from_ref(&files)),
+                std::slice::from_ref(&expected)
+            );
+        }
+    }
+
+    #[test]
+    fn a_server_is_bridged_unless_the_agent_says_it_reaches_it() {
+        let servers = [web(Transport::Http), web(Transport::Sse)];
+        assert_eq!(
+            to(true, json!({ "http": true })).ours(&servers),
+            [as_it_is("http"), bridged("sse")]
+        );
+        for silent in [Value::Null, json!({ "http": false, "sse": "yes" })] {
+            assert_eq!(
+                to(true, silent).ours(&servers),
+                [bridged("http"), bridged("sse")]
+            );
+        }
+    }
+
+    #[test]
+    fn without_bridging_only_a_refused_server_stays_behind() {
+        let servers = [web(Transport::Http), web(Transport::Sse)];
+        assert_eq!(
+            to(false, json!({ "http": false })).ours(&servers),
+            [as_it_is("sse")]
+        );
+    }
+
+    #[test]
+    fn agentrqs_own_servers_follow_the_same_rule() {
+        let bridge = to(true, json!({ "sse": true }));
+        assert_eq!(bridge.theirs(as_it_is("http")), bridged("http"));
+        assert_eq!(bridge.theirs(as_it_is("sse")), as_it_is("sse"));
+        let refused = to(false, json!({ "http": false }));
+        assert_eq!(
+            refused.theirs(as_it_is("http")),
+            as_it_is("http"),
+            "AgentRQ asked for it"
+        );
+        for other in [
+            json!({ "name": "files", "command": "x" }),
+            json!({ "type": "http" }),
+            json!(null),
+        ] {
+            assert_eq!(bridge.theirs(other.clone()), other);
+        }
+        let bare =
+            bridge.theirs(json!({ "type": "http", "url": "u", "headers": [{ "name": "A" }, 1] }));
+        assert_eq!(
+            (&bare["name"], &bare["env"][2]["value"]),
+            (&json!(""), &json!("{}"))
+        );
+    }
+}
