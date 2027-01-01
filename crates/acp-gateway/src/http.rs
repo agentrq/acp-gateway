@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rustls::pki_types::CertificateDer;
 use rustls::{ClientConfig, RootCertStore};
@@ -46,11 +47,19 @@ fn extra_certificates(file: &Path) -> Vec<CertificateDer<'static>> {
         .collect()
 }
 
-/// A client that, like Node's own, uses no proxy.
+/// A client that, like Node's own, uses no proxy and gives up on a server that
+/// does not answer.
 pub fn client() -> Result<reqwest::Client, String> {
+    client_with(Duration::from_secs(10), Duration::from_secs(60))
+}
+
+/// A client that waits this long to connect, and this long for more to arrive.
+fn client_with(connect: Duration, read: Duration) -> Result<reqwest::Client, String> {
     let tls = ClientConfig::clone(&*tls()?);
     let client = reqwest::Client::builder()
         .no_proxy()
+        .connect_timeout(connect)
+        .read_timeout(read)
         .tls_backend_preconfigured(tls)
         .build();
     client.map_err(|error| because(&error))
@@ -84,6 +93,15 @@ mod tests {
     fn a_file_without_certificates_adds_none() {
         assert_eq!(extra_certificates("/gone".as_ref()), []);
         assert_eq!(extra_certificates("Cargo.toml".as_ref()), []);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_does_not_answer_is_given_up_on() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", silent.local_addr().unwrap());
+        let client = client_with(Duration::from_secs(5), Duration::from_millis(50)).unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(5), client.get(url).send());
+        assert!(answer.await.unwrap().unwrap_err().is_timeout());
     }
 
     #[tokio::test]

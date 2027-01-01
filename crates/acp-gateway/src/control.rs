@@ -3,6 +3,8 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::json;
+
 /// The newest first: a server picks the first one offered that it knows. The
 /// two carry the same frames; a server of the first can take a running turn
 /// over from another connection.
@@ -42,7 +44,7 @@ pub struct Control {
 impl Control {
     /// Reads a control frame, or nothing when it is broken.
     pub fn read(frame: &str) -> Option<Self> {
-        let members: Map<String, Value> = serde_json::from_str(frame).ok()?;
+        let members: Map<String, Value> = json::read(frame)?;
         let kind = members.get(KIND)?.as_str()?.to_owned();
         Some(Self { kind, members })
     }

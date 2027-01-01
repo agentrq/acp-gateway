@@ -17,10 +17,17 @@ pub const MACHINE_SESSION_ENV: &str = "AGENTRQ_MACHINE_SESSION";
 const BODY_SHOWN: usize = 200;
 
 /// Where the bridge connects: AgentRQ's ACP endpoint, on the host `.mcp.json`
-/// names, or what `--acp-url` says.
+/// names, or what `--acp-url` says, which may be written as a web address.
 pub fn endpoint(mcp_url: &str, given: Option<&str>) -> Option<String> {
     if let Some(given) = given {
-        return Url::parse(given).is_ok().then(|| given.to_owned());
+        let mut url = Url::parse(given).ok()?;
+        let scheme = match url.scheme() {
+            "ws" | "http" => "ws",
+            "wss" | "https" => "wss",
+            _ => return None,
+        };
+        url.set_scheme(scheme).ok()?;
+        return Some(url.into());
     }
     let mut url = Url::parse(mcp_url).ok()?;
     let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
@@ -55,7 +62,8 @@ pub fn token(server: &McpServer) -> Option<String> {
             .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))?;
         value.strip_prefix("Bearer ").map(str::to_owned)
     };
-    in_url.filter(|token| !token.is_empty()).or_else(in_header)
+    let given = |token: &String| !token.is_empty();
+    in_url.filter(given).or_else(in_header).filter(given)
 }
 
 /// What the gateway tells AgentRQ about itself and its agent as it connects.
@@ -269,6 +277,14 @@ mod tests {
         ] {
             assert_eq!(endpoint(mcp, None).as_deref(), Some(acp));
         }
+        for (given, acp) in [
+            ("https://h/api?a", Some("wss://h/api?a")),
+            ("http://h:1/x", Some("ws://h:1/x")),
+            ("localhost:8080", None),
+            ("ftp://h/", None),
+        ] {
+            assert_eq!(endpoint("", Some(given)).as_deref(), acp);
+        }
         assert_eq!(
             endpoint("", Some("wss://x/y?z")).as_deref(),
             Some("wss://x/y?z")
@@ -310,6 +326,7 @@ mod tests {
             token(&server(Some("no url"), &[("Authorization", "Basic h")])),
             None
         );
+        assert_eq!(token(&server(None, &[("Authorization", "Bearer ")])), None);
         assert_eq!(token(&server(None, &[])), None);
     }
 

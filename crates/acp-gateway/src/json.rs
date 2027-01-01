@@ -4,9 +4,44 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
+use serde::de::{Deserialize, DeserializeOwned, Deserializer, MapAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap as _, Serializer};
 use serde_json::value::{RawValue, to_raw_value};
+
+/// Reads JSON as JavaScript does: a string may hold half of a surrogate pair,
+/// which a program leaves behind that cuts a text in the middle of an emoji.
+/// That half is read as U+FFFD.
+pub fn read<T: DeserializeOwned>(text: &str) -> Option<T> {
+    serde_json::from_str(text)
+        .or_else(|_| serde_json::from_str(&without_halves(text)))
+        .ok()
+}
+
+/// JSON text with every escaped half of a surrogate pair replaced.
+fn without_halves(text: &str) -> String {
+    let unit = |at: usize| {
+        let digits = text.get(at..at + 6)?.strip_prefix("\\u")?;
+        u16::from_str_radix(digits, 16).ok()
+    };
+    let mut whole = String::with_capacity(text.len());
+    let (mut copied, mut at) = (0, 0);
+    while let Some(found) = text.get(at..).and_then(|rest| rest.find('\\')) {
+        at += found;
+        at += match (unit(at), unit(at + 6)) {
+            (Some(0xD800..=0xDBFF), Some(0xDC00..=0xDFFF)) => 12,
+            (Some(0xD800..=0xDFFF), _) => {
+                whole.push_str(&text[copied..at]);
+                whole.push_str("\\ufffd");
+                copied = at + 6;
+                6
+            }
+            // Any other escape; what follows the backslash may be one itself.
+            _ => 2,
+        };
+    }
+    whole.push_str(&text[copied..]);
+    whole
+}
 
 /// An object whose members are still JSON text.
 #[derive(Clone, Debug, Default)]
@@ -33,8 +68,7 @@ impl<'a> Object<'a> {
 
     /// A member that is a string.
     pub fn text(&self, name: &str) -> Option<String> {
-        self.get(name)
-            .and_then(|value| serde_json::from_str(value).ok())
+        self.get(name).and_then(read)
     }
 
     /// Sets a member, where it was or at the end.
@@ -132,6 +166,27 @@ mod tests {
         assert!(!object.is_empty() && Object::parse("{}").unwrap().is_empty());
         for other in ["", "[1]", "null", "{", "{} {}", "{1:2}"] {
             assert!(Object::parse(other).is_none(), "{other}");
+        }
+    }
+
+    #[test]
+    fn half_an_emoji_does_not_lose_the_rest() {
+        for (text, expected) in [
+            (r#""cut \ud83d""#, "cut \u{fffd}"),
+            (
+                r#""\ude00 a \ud83d\ude00 \ud83d\n\u00e9 \\ud83d""#,
+                "\u{fffd} a 😀 \u{fffd}\né \\ud83d",
+            ),
+            (r#""\ud83d\ud83d\ude00""#, "\u{fffd}😀"),
+        ] {
+            assert_eq!(read::<String>(text).as_deref(), Some(expected), "{text}");
+        }
+        let cut = r#"{"title":"\ud83d"}"#;
+        let object = Object::parse(cut).unwrap();
+        assert_eq!(object.text("title").as_deref(), Some("\u{fffd}"));
+        assert_eq!(object.to_string(), cut, "it goes on as it came");
+        for broken in [r#""\"#, r#""\é"#, r#""\u12"#, "{"] {
+            assert_eq!(read::<String>(broken), None, "{broken}");
         }
     }
 

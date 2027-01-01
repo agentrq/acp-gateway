@@ -6,7 +6,7 @@ use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
-use crate::json::Object;
+use crate::json::{self, Object};
 
 /// Names the turn a prompt starts, in the prompt's `_meta`. The agent never sees it.
 pub const TURN_META: &str = "agentrq.com/turn";
@@ -37,10 +37,10 @@ pub enum Id {
 
 impl Id {
     /// An id from its JSON; nothing when it is neither a number nor a string.
-    pub fn read(json: &str) -> Option<Self> {
-        match json.as_bytes().first()? {
-            b'"' => serde_json::from_str(json).ok().map(Self::Text),
-            b'-' | b'0'..=b'9' => Some(Self::Number(json.to_owned())),
+    pub fn read(text: &str) -> Option<Self> {
+        match text.as_bytes().first()? {
+            b'"' => json::read(text).map(Self::Text),
+            b'-' | b'0'..=b'9' => Some(Self::Number(text.to_owned())),
             _ => None,
         }
     }
@@ -150,7 +150,7 @@ pub fn prepare_session(
     params.set("cwd", &cwd);
     let given: Vec<Value> = params
         .get("mcpServers")
-        .and_then(|list| serde_json::from_str(list).ok())
+        .and_then(json::read)
         .unwrap_or_default();
     let ours = |server: &Value| {
         servers
@@ -233,7 +233,7 @@ impl Ask {
     pub fn read(params: &Object<'_>) -> Self {
         let prompt: Vec<Value> = params
             .get("prompt")
-            .and_then(|json| serde_json::from_str(json).ok())
+            .and_then(json::read)
             .unwrap_or_default();
         let text = |block: &Value| block.get("text").and_then(Value::as_str).map(str::to_owned);
         // Only a header at the very start names a task, so a text that merely
@@ -299,6 +299,21 @@ mod tests {
 
     fn message(text: &str) -> Message<'_> {
         Message::read(text).unwrap()
+    }
+
+    #[test]
+    fn half_an_emoji_loses_no_server_and_no_prompt() {
+        let opens = message(
+            r#"{"method":"session/new","params":{"mcpServers":[{"name":"a\ud83d"},{"name":"b"}]}}"#,
+        );
+        let ours = [json!({ "name": "ours" })];
+        let prepared = prepare_session(&opens, "/mine", &ours, |server| server).unwrap();
+        assert_eq!(
+            parse(&prepared)["params"]["mcpServers"],
+            json!([{ "name": "ours" }, { "name": "a\u{fffd}" }, { "name": "b" }])
+        );
+        let params = Object::parse(r#"{"prompt":[{"text":"[Task t] hi \ud83d"}]}"#).unwrap();
+        assert_eq!(Ask::read(&params).task.as_deref(), Some("t"));
     }
 
     #[test]

@@ -6,11 +6,12 @@
 
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::config::plain;
 use crate::endpoint::node_platform;
 use crate::http;
+use crate::log::debug;
 
 /// The index the ACP project publishes.
 pub const DEFAULT_URL: &str =
@@ -26,48 +27,42 @@ pub struct Registry {
 }
 
 /// An agent of the registry.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Agent {
     /// What it is asked for by.
     pub id: String,
     /// What people call it.
-    #[serde(default)]
     pub name: String,
     /// The version the registry lists.
-    #[serde(default)]
     pub version: String,
     /// How to get it.
-    #[serde(default)]
     pub distribution: Distribution,
 }
 
 /// The ways an agent is distributed.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default)]
 pub struct Distribution {
     /// As an npm package.
     pub npx: Option<Package>,
     /// As a `PyPI` package.
     pub uvx: Option<Package>,
     /// As a program, for each platform it is built for.
-    #[serde(default)]
     pub binary: BTreeMap<String, Binary>,
 }
 
 /// A package that is run by its package manager.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Package {
     /// Its name, which may pin a version.
     pub package: String,
     /// What to start it with.
-    #[serde(default)]
     pub args: Vec<String>,
     /// Its environment.
-    #[serde(default)]
     pub env: BTreeMap<String, String>,
 }
 
 /// A program to download.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Binary {
     /// Where its archive is.
     pub archive: String,
@@ -76,10 +71,8 @@ pub struct Binary {
     /// The program in the archive.
     pub cmd: String,
     /// What to start it with.
-    #[serde(default)]
     pub args: Vec<String>,
     /// Its environment.
-    #[serde(default)]
     pub env: BTreeMap<String, String>,
 }
 
@@ -119,8 +112,8 @@ impl Registry {
         Self::read(&body).ok_or_else(|| format!("{url} did not return an ACP registry index."))
     }
 
-    /// Reads an index. An agent this version cannot make sense of is left out
-    /// rather than keeping everyone from all the others.
+    /// Reads an index. What makes no sense in it is left out by itself: an odd
+    /// build for one machine does not hide the agent from the others.
     pub fn read(text: &str) -> Option<Self> {
         let index: Value = serde_json::from_str(text).ok()?;
         let agents = index.get("agents")?.as_array()?;
@@ -130,10 +123,7 @@ impl Registry {
                 .and_then(Value::as_str)
                 .unwrap_or("unknown")
                 .to_owned(),
-            agents: agents
-                .iter()
-                .filter_map(|agent| Agent::deserialize(agent).ok())
-                .collect(),
+            agents: agents.iter().filter_map(Agent::read).collect(),
         })
     }
 
@@ -193,7 +183,82 @@ impl Registry {
     }
 }
 
+/// A member that is a string with something in it.
+fn text(entry: &Value, name: &str) -> Option<String> {
+    let text = entry.get(name)?.as_str()?;
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+fn args(entry: &Value) -> Vec<String> {
+    let args = entry.get("args").and_then(Value::as_array);
+    args.into_iter().flatten().map(plain).collect()
+}
+
+fn env(entry: &Value) -> BTreeMap<String, String> {
+    let env = entry.get("env").and_then(Value::as_object);
+    let env = env.into_iter().flatten();
+    env.map(|(name, value)| (name.clone(), plain(value)))
+        .collect()
+}
+
+impl Package {
+    fn read(entry: &Value) -> Option<Self> {
+        Some(Self {
+            package: text(entry, "package")?,
+            args: args(entry),
+            env: env(entry),
+        })
+    }
+}
+
+impl Binary {
+    fn read(entry: &Value) -> Option<Self> {
+        Some(Self {
+            archive: text(entry, "archive")?,
+            sha256: text(entry, "sha256"),
+            cmd: text(entry, "cmd")?,
+            args: args(entry),
+            env: env(entry),
+        })
+    }
+}
+
 impl Agent {
+    /// Reads an agent; nothing when it has no id to ask for it by.
+    fn read(entry: &Value) -> Option<Self> {
+        let id = text(entry, "id")?;
+        let skip = |kind: &str| {
+            debug(|| format!("[registry] Leaving out the {kind} of {id}, which is incomplete"));
+        };
+        let ways = entry.get("distribution").unwrap_or(&Value::Null);
+        let package = |kind: &str| {
+            let entry = ways.get(kind).filter(|entry| !entry.is_null())?;
+            let package = Package::read(entry);
+            if package.is_none() {
+                skip(kind);
+            }
+            package
+        };
+        let mut binary = BTreeMap::new();
+        let builds = ways.get("binary").and_then(Value::as_object);
+        for (target, build) in builds.into_iter().flatten() {
+            match Binary::read(build) {
+                Some(build) => drop(binary.insert(target.clone(), build)),
+                None => skip(target),
+            }
+        }
+        Some(Self {
+            name: text(entry, "name").unwrap_or_else(|| id.clone()),
+            version: text(entry, "version").unwrap_or_default(),
+            distribution: Distribution {
+                npx: package("npx"),
+                uvx: package("uvx"),
+                binary,
+            },
+            id,
+        })
+    }
+
     /// Its distributions that can run on `target`.
     pub fn kinds(&self, target: Option<&str>) -> Vec<&'static str> {
         let Distribution { npx, uvx, .. } = &self.distribution;
@@ -269,6 +334,29 @@ pub(crate) mod tests {
         }
         assert_eq!(registry().find("mac").unwrap().name, "Mac");
         assert!(registry().find("gone").is_none());
+    }
+
+    #[test]
+    fn an_odd_part_hides_only_itself() {
+        let build = json!({
+            "archive": "https://x/a.zip", "cmd": "./a", "sha256": "",
+            "args": ["-p", 80], "env": { "PORT": 80 },
+        });
+        let agents = json!([
+            { "id": "a", "distribution": { "npx": { "package": "p", "args": null, "env": null }, "uvx": {}, "binary": null } },
+            { "id": "b", "name": null, "distribution": { "binary": { "linux-x86_64": build, "windows-x86_64": { "archive": "x" } } } },
+            { "id": "c" },
+        ]);
+        let registry = Registry::read(&json!({ "agents": agents }).to_string()).unwrap();
+        let [a, b, c] = ["a", "b", "c"].map(|id| registry.find(id).unwrap());
+        assert_eq!(a.kinds(LINUX), ["npx"]);
+        assert_eq!(b.kinds(LINUX), ["binary"]);
+        assert!(b.is_unverified(LINUX), "an empty checksum is none");
+        assert!(b.kinds(Some("windows-x86_64")).is_empty() && c.kinds(LINUX).is_empty());
+        assert_eq!(b.name, "b");
+        let binary = b.binary(LINUX).unwrap();
+        assert_eq!(binary.args, ["-p", "80"]);
+        assert_eq!(binary.env["PORT"], "80");
     }
 
     #[test]

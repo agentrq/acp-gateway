@@ -7,7 +7,8 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-use crate::log::debug;
+use crate::json;
+use crate::log::{debug, say};
 
 /// How a server is reached.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -83,10 +84,9 @@ fn load_given(start: &Path, given: &str) -> Result<Vec<McpServer>, String> {
         path.push(".mcp.json");
     }
     let name = path.display();
-    let text = std::fs::read_to_string(&path)
+    let text = read_text(&path)
         .map_err(|error| format!("Could not read the MCP config at {name}: {error}"))?;
-    let config = serde_json::from_str(&text)
-        .map_err(|error| format!("{name} is not valid JSON: {error}"))?;
+    let config = parse(&text).map_err(|error| format!("{name} is not valid JSON: {error}"))?;
     let servers = servers_of(&config, &path)?;
     if servers.is_empty() {
         return Err(format!(
@@ -97,13 +97,32 @@ fn load_given(start: &Path, given: &str) -> Result<Vec<McpServer>, String> {
     Ok(servers)
 }
 
-/// Looks for `.mcp.json` here and up to three directories above. A file that
-/// cannot be read is passed over, but a mistake in what it says is reported.
+/// A file's text. A character that is not UTF-8 is no reason not to read the rest.
+fn read_text(path: &Path) -> std::io::Result<String> {
+    Ok(String::from_utf8_lossy(&std::fs::read(path)?).into_owned())
+}
+
+fn parse(text: &str) -> Result<Value, serde_json::Error> {
+    serde_json::from_str(text).or_else(|error| json::read(text).ok_or(error))
+}
+
+/// Looks for `.mcp.json` here and up to three directories above. A file that is
+/// no JSON is passed over, which is said: the next one may be of another
+/// workspace. A mistake in what it says is an error.
 fn search(start: &Path) -> Result<Vec<McpServer>, String> {
     for folder in start.ancestors().take(4) {
         let path = folder.join(".mcp.json");
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let servers = servers_of(&serde_json::from_str(&text).unwrap_or_default(), &path)?;
+        let Ok(text) = read_text(&path) else {
+            continue;
+        };
+        let config = parse(&text).unwrap_or_else(|error| {
+            say(&format!(
+                "[config] Passing over {}, which is not valid JSON: {error}",
+                path.display()
+            ));
+            Value::Null
+        });
+        let servers = servers_of(&config, &path)?;
         if !servers.is_empty() {
             debug(|| format!("[config] Loaded .mcp.json from {}", path.display()));
             return Ok(servers);
@@ -181,7 +200,7 @@ fn server_of(name: &str, entry: &Value, file: &Path, source: &Path) -> Result<Mc
 }
 
 /// A string as it is, and anything else as its JSON: a port may be written as a number.
-fn plain(value: &Value) -> String {
+pub(crate) fn plain(value: &Value) -> String {
     value
         .as_str()
         .map_or_else(|| value.to_string(), str::to_owned)
@@ -345,6 +364,23 @@ mod tests {
         assert_eq!(names(&load(&here, None).unwrap()), ["far"]);
         write(above(1), &json!({ "near": { "url": "x" } }));
         assert_eq!(names(&load(&here, None).unwrap()), ["near"]);
+    }
+
+    #[test]
+    fn an_odd_character_does_not_lead_to_another_workspace() {
+        let (_temp, here) = folders();
+        write(
+            here.join("../.mcp.json"),
+            &json!({ "outer": { "url": "x" } }),
+        );
+        for odd in [&b"caf\xE9"[..], br"cut \ud83d"] {
+            let start = br#"{"mcpServers":{"inner":{"url":"x","env":{"A":""#;
+            let text = [&start[..], odd, br#""}}}}"#].concat();
+            std::fs::write(here.join(".mcp.json"), text).unwrap();
+            for given in [None, Some(".mcp.json")] {
+                assert_eq!(names(&load(&here, given).unwrap()), ["inner"]);
+            }
+        }
     }
 
     #[test]
