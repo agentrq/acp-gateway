@@ -326,6 +326,12 @@ describe("prepareSessionRequest", () => {
     expect(JSON.parse(prepareSessionRequest(frame, "/mine", ours)).params.mcpServers[0].url).toBe("https://w/mcp?token=t");
   });
 
+  it("leaves out a server that was not adapted", () => {
+    const frame = '{"id":1,"method":"session/new","params":{"mcpServers":[{"name":"a"},{"name":"b"}]}}';
+    const out = prepareSessionRequest(frame, "/mine", [], (theirs) => theirs.slice(0, 1));
+    expect(JSON.parse(out).params.mcpServers).toEqual([{ name: "a" }]);
+  });
+
   it("gives the servers to a request that names none", () => {
     const out = prepareSessionRequest('{"id":1,"method":"session/new","params":{}}', "/mine", [{ name: "a" }]);
     expect(JSON.parse(out).params).toEqual({ cwd: "/mine", mcpServers: [{ name: "a" }] });
@@ -381,6 +387,14 @@ describe("taskIdOf and promptTextOf", () => {
 });
 
 describe("withSessionId and withRequestId", () => {
+  it("leaves numbers no double can hold as they were written", () => {
+    const frame = '{"params":{"sessionId":"a","n":12345678901234567890,"e":1e400,"f":1.5,"s":"12345678901234567890"}}';
+    expect(withSessionId(frame, "b")).toBe(frame.replace('"a"', '"b"'));
+    expect(withRequestId('{"params":{"requestId":1,"n":9007199254740993}}', 2)).toBe(
+      '{"params":{"requestId":2,"n":9007199254740993}}',
+    );
+  });
+
   it("replaces only the session id", () => {
     expect(JSON.parse(withSessionId('{"id":1,"params":{"sessionId":"a","x":1}}', "b"))).toEqual({
       id: 1,

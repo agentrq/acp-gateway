@@ -142,16 +142,17 @@ export function mapMcpServers(
 /**
  * The servers AgentRQ itself names in a session request (agentrqd starts the
  * gateway with no .mcp.json of its own), under the same rule: an http or sse
- * server the agent does not say it supports goes over as the stdio bridge.
+ * server the agent does not say it supports goes over as the stdio bridge, and
+ * without the bridge one it refuses is left out.
  */
 export function bridgeAcpServers(
   servers: unknown[],
   agentCapabilities?: acp.AgentCapabilities | null,
   options: MapOptions = {},
 ): unknown[] {
-  return servers.map((s) => {
+  return servers.flatMap((s) => {
     const server = s as { type?: unknown; name?: unknown; url?: unknown; headers?: unknown };
-    if ((server?.type !== "http" && server?.type !== "sse") || typeof server.url !== "string") return s;
+    if ((server?.type !== "http" && server?.type !== "sse") || typeof server.url !== "string") return [s];
     const headers = Array.isArray(server.headers)
       ? Object.fromEntries(
           (server.headers as { name?: unknown; value?: unknown }[]).map((h) => [String(h?.name), String(h?.value)]),
@@ -161,6 +162,6 @@ export function bridgeAcpServers(
       [{ type: server.type, name: String(server.name), url: server.url, headers }],
       agentCapabilities,
       options,
-    )[0];
+    );
   });
 }

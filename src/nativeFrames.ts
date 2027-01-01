@@ -466,6 +466,22 @@ export function rpcShape(frame: string): RpcShape | undefined {
   return { id, method, params, result: m.result, error, isResponse: method === undefined && id !== undefined };
 }
 
+/** What may be a number that a double cannot hold: a long one, or one with an exponent. */
+const LONG_NUMBER = /\d{16}|\d[eE]/;
+
+/**
+ * Parses a frame that is changed and written again. A number that a double
+ * would change is kept as it was written: AgentRQ and the agent may know more
+ * of numbers than JavaScript does.
+ */
+export function parseExact(frame: string): any {
+  if (!LONG_NUMBER.test(frame)) return JSON.parse(frame);
+  const { rawJSON } = JSON as unknown as { rawJSON(text: string): unknown };
+  const keep = (_key: string, value: unknown, context?: { source?: string }) =>
+    typeof value === "number" && String(value) !== context!.source ? rawJSON(context!.source!) : value;
+  return JSON.parse(frame, keep as (key: string, value: unknown) => unknown);
+}
+
 /** The requests that open a session and carry the directory a session runs in. */
 export const SESSION_OPEN_METHODS: ReadonlySet<string> = new Set([
   "session/new",
@@ -494,12 +510,12 @@ export function prepareSessionRequest(
   if (!frame.includes("session/")) return frame;
   const shape = rpcShape(frame);
   if (!shape?.method || !SESSION_OPEN_METHODS.has(shape.method) || !shape.params) return frame;
-  const m = JSON.parse(frame);
+  const m = parseExact(frame);
   m.params.cwd = cwd;
   const ours = new Set(servers.map((s) => (s as { name?: unknown }).name));
   const theirs: unknown[] = Array.isArray(m.params.mcpServers) ? m.params.mcpServers : [];
   const kept = adapt(theirs.filter((s) => !ours.has((s as { name?: unknown })?.name)));
-  if (servers.length > 0 || kept.some((s, i) => s !== theirs[i])) m.params.mcpServers = [...servers, ...kept];
+  if (servers.length > 0 || kept.length !== theirs.length || kept.some((s, i) => s !== theirs[i])) m.params.mcpServers = [...servers, ...kept];
   return JSON.stringify(m);
 }
 
@@ -555,7 +571,7 @@ export function promptTextOf(prompt: unknown): string {
 /** The turn AgentRQ says a prompt starts, and the prompt without that note. */
 export function takeTurnMeta(frame: string): { frame: string; taskId?: string; turn?: string } {
   if (!frame.includes(TURN_META)) return { frame };
-  const m = JSON.parse(frame);
+  const m = parseExact(frame);
   const meta = m.params?._meta;
   const note = meta?.[TURN_META];
   if (note === undefined) return { frame };
@@ -567,14 +583,14 @@ export function takeTurnMeta(frame: string): { frame: string; taskId?: string; t
 
 /** The frame with its `params.sessionId` replaced. */
 export function withSessionId(frame: string, sessionId: string): string {
-  const m = JSON.parse(frame);
+  const m = parseExact(frame);
   m.params.sessionId = sessionId;
   return JSON.stringify(m);
 }
 
 /** The frame with its `params.requestId` replaced. */
 export function withRequestId(frame: string, requestId: string | number): string {
-  const m = JSON.parse(frame);
+  const m = parseExact(frame);
   m.params.requestId = requestId;
   return JSON.stringify(m);
 }
