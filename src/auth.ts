@@ -202,6 +202,7 @@ export type Asker = (question: string) => Promise<string>;
 
 /** Asks on stderr so the gateway's stdout stays free for its own output. */
 async function askOnTerminal(question: string): Promise<string> {
+  await dropTyped();
   const rl = createInterface({ input: process.stdin, output: process.stderr });
   try {
     return await rl.question(question);
@@ -256,6 +257,7 @@ export async function promptUrlElicitationOnTerminal({
   url: string;
   signal: AbortSignal;
 }): Promise<{ action: "accept" | "cancel" }> {
+  await dropTyped();
   const rl = createInterface({ input: process.stdin, output: process.stderr });
   try {
     await rl.question(`[auth] Press Enter once you have finished signing in: `, { signal });
@@ -276,6 +278,7 @@ export async function promptUrlElicitationOnTerminal({
 export type AbortableAsker = (question: string, signal: AbortSignal) => Promise<string>;
 
 export async function askOnTerminalUntil(question: string, signal: AbortSignal): Promise<string> {
+  await dropTyped();
   const rl = createInterface({ input: process.stdin, output: process.stderr });
   try {
     return await rl.question(question, { signal });
@@ -539,6 +542,7 @@ export async function runTerminalAuth(
       `[auth] Complete the login in your terminal; the gateway resumes when it exits.`,
   );
 
+  if (process.stdin.isTTY) await dropTyped();
   const restoreTerminal = keepTerminal();
   const target = spawnTarget(launch.command);
   const child = spawn(...spawnArgsFor(target, args), {

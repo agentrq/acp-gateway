@@ -54,7 +54,6 @@ import {
   type SessionInfo,
 } from "./nativeFrames.js";
 import {
-  dropTyped,
   findLoopbackRedirect,
   relayLoopbackRedirect,
   type AbortableAsker,
@@ -306,11 +305,12 @@ export async function runNative(o: NativeOptions): Promise<void> {
   /** The line the agent has not finished on stderr, which may name a sign-in. */
   let authStderrBuf = "";
   /**
-   * A browser sign-in the agent waits for, with the requests it may be for: it
-   * is over with them. AgentRQ may have forgotten them, with the connection
-   * they came on. `asking` ends the question for the browser's address.
+   * A browser sign-in the agent waits for, with the requests that were open
+   * meanwhile: it is over with the last of them. AgentRQ may have forgotten
+   * them, with the connection they came on. `asking` ends the question for the
+   * browser's address; once that is `over`, a page shown again is asked about again.
    */
-  let browser: { redirect: string; requests: Set<string>; asking?: AbortController } | undefined;
+  let browser: { redirect: string; requests: Set<string>; asking?: AbortController; over?: boolean } | undefined;
   let sessionStderrBuf = "";
   let sessionStderrStreaming = false;
   /** Tool call id → human-readable title remembered from `session/update` notifications. */
@@ -372,23 +372,20 @@ export async function runNative(o: NativeOptions): Promise<void> {
 
   /** Looks for a browser sign-in in what the agent says while it signs in or opens a session. */
   const watchForBrowser = (chunk: string) => {
-    if (authRequests.size === 0 && sessionOpenRequests.size === 0) return;
+    if (authRequests.size === 0 && sessionOpenRequests.size === 0 && !browser) return;
     const lines = (authStderrBuf + chunk).split("\n");
     authStderrBuf = lines.pop()!.slice(-AGENT_STDERR_TAIL_LENGTH);
     // The latest is the one that is waited for.
     const redirect = lines.reverse().map(findLoopbackRedirect).find(Boolean);
-    if (!redirect || redirect.href === browser?.redirect) return;
+    if (!redirect || (redirect.href === browser?.redirect && !browser.over)) return;
+    const requests = browser?.requests ?? new Set([...authRequests.keys(), ...sessionOpenRequests.keys()]);
     stopRelaying();
     const atTerminal = (o.login !== undefined || o.askUntil !== undefined) && (o.inForeground?.() ?? true);
-    const asking = atTerminal ? new AbortController() : undefined;
-    browser = {
-      redirect: redirect.href,
-      requests: new Set((authRequests.size > 0 ? authRequests : sessionOpenRequests).keys()),
-      asking,
-    };
+    const current: NonNullable<typeof browser> = { redirect: redirect.href, requests };
+    browser = current;
     if (authRequests.size === 0) {
       if (!isVerbose() && !sessionStderrStreaming) {
-        sessionStderrStreaming = true;
+        sessionStderrStreaming = sessionOpenRequests.size > 0;
         flushSessionStderr();
       }
       const hint = atTerminal
@@ -397,7 +394,10 @@ export async function runNative(o: NativeOptions): Promise<void> {
       console.error(hint);
       sendControl({ agentrqBridge: "stderr", lines: [hint] });
     }
-    if (asking) void dropTyped().then(() => relayLoopbackRedirect(redirect, asking.signal, o.askUntil));
+    if (atTerminal) {
+      current.asking = new AbortController();
+      void relayLoopbackRedirect(redirect, current.asking.signal, o.askUntil).then(() => (current.over = true));
+    }
   };
 
   const clearSessionOpenWatch = () => {
@@ -617,11 +617,13 @@ export async function runNative(o: NativeOptions): Promise<void> {
       if (a.replaced) return;
       if (isVerbose() || authRequests.size > 0 || sessionStderrStreaming) {
         process.stderr.write(chunk);
-      } else if (sessionOpenRequests.size > 0) {
-        sessionStderrBuf = (sessionStderrBuf + chunk).slice(-AGENT_STDERR_TAIL_LENGTH);
+      } else if (sessionOpenRequests.size > 0 || browser) {
+        sessionStderrBuf += chunk;
       }
       for (const entry of sessionOpenRequests.values()) entry.sawStderr = true;
+      // It shows all that was kept, so only the rest is cut.
       watchForBrowser(chunk);
+      sessionStderrBuf = sessionStderrBuf.slice(-AGENT_STDERR_TAIL_LENGTH);
       const parts = (partial + chunk).split("\n");
       partial = parts.pop() ?? "";
       a.stderr.push(...parts.map((l) => l.replace(/\r$/, "")));
@@ -787,6 +789,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
             `[auth] Authentication failed (${methodId}): ${shape.error.message ?? shape.error.code ?? "unknown"}`,
           );
         } else {
+          stopRelaying();
           console.error(`[auth] Logged in with "${methodId}".`);
         }
       }
@@ -1173,10 +1176,12 @@ export async function runNative(o: NativeOptions): Promise<void> {
       if (shape.method === "authenticate") {
         const methodId = typeof shape.params?.methodId === "string" && shape.params.methodId ? shape.params.methodId : "default";
         authRequests.set(String(agentId), methodId);
+        browser?.requests.add(String(agentId));
         console.error(`[auth] The agent requires authentication (${methodId}); waiting for sign-in...`);
       } else if (SESSION_OPEN_METHODS.has(shape.method)) {
         const key = String(agentId);
         const method = shape.method;
+        browser?.requests.add(key);
         const entry = {
           method,
           startedAt: now(),

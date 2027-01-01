@@ -1945,24 +1945,56 @@ describe("runNative", () => {
     });
     afterEach(() => void vi.mocked(process.stderr.write).mockRestore());
 
-    it("is asked about only for as long as its own request, and the latest counts", async () => {
+    const answers = (t: Awaited<ReturnType<typeof start>>, id: number, answer: object) =>
+      t.children[0].stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, ...answer })}\n`);
+    const failed = { error: { code: 1, message: "sign in" } };
+
+    it("is asked about for the latest page, until the agent is signed in", async () => {
       const t = await connected({ askUntil });
       asks(t, 1, "session/new");
-      asks(t, 2, "authenticate");
       // Much may follow it at once.
       t.children[0].stderr.write(page(1) + "x\n".repeat(9000));
       await flush();
       expect(asked()).toEqual([true]);
-      t.children[0].stdout.write('{"jsonrpc":"2.0","id":2,"error":{"code":1,"message":"timed out"}}\n');
-      await flush();
-      expect(asked()).toEqual([false]);
-      asks(t, 3, "authenticate");
+      expect(vi.mocked(process.stderr.write).mock.calls.join("")).toContain(page(1));
+      asks(t, 2, "authenticate");
       t.children[0].stderr.write(page(2));
       await flush();
-      t.children[0].stderr.write(page(3));
+      t.children[0].stderr.write(page(2));
       await flush();
-      expect(asked()).toEqual([false, false, true]);
-      expect(printed()).toContain("Its last page, on 127.0.0.1:3,");
+      expect(asked()).toEqual([false, true]);
+      expect(printed()).toContain("Its last page, on 127.0.0.1:2,");
+      answers(t, 2, { result: {} });
+      await flush();
+      expect(asked()).toEqual([false, false]);
+    });
+
+    it("is over with the last request that may wait for it", async () => {
+      const t = await connected({ askUntil });
+      asks(t, 1, "session/new");
+      t.children[0].stderr.write(page(1));
+      await flush();
+      asks(t, 2, "session/new");
+      asks(t, 3, "authenticate");
+      t.ws().receive('{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":1}}');
+      answers(t, 2, failed);
+      await flush();
+      expect(asked()).toEqual([true]);
+      answers(t, 3, failed);
+      await flush();
+      expect(asked()).toEqual([false]);
+    });
+
+    it("is asked about again when the page is shown again after an answer", async () => {
+      const once = vi.fn(async () => Promise.reject(new Error("gave up")));
+      const t = await connected({ askUntil: once });
+      asks(t, 1, "authenticate");
+      t.children[0].stderr.write(page(1));
+      await flush();
+      expect(once).toHaveBeenCalledTimes(1);
+      t.children[0].stderr.write(page(1));
+      await flush();
+      expect(once).toHaveBeenCalledTimes(2);
     });
 
     it("outlives the connection it came on", async () => {
@@ -1976,9 +2008,13 @@ describe("runNative", () => {
       t.ws().welcome();
       await flush();
       expect(asked()).toEqual([true]);
-      t.children[0].stdout.write('{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s"}}\n');
+      t.children[0].stderr.write(page(2));
       await flush();
-      expect(asked()).toEqual([false]);
+      expect(asked()).toEqual([false, true]);
+      expect(vi.mocked(process.stderr.write).mock.calls.join("")).toContain(page(2));
+      answers(t, 1, { result: { sessionId: "s" } });
+      await flush();
+      expect(asked()).toEqual([false, false]);
     });
 
     it("is only told of in a shell's background, where asking would suspend the gateway", async () => {
