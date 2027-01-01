@@ -8,5 +8,8 @@ fn main() -> std::io::Result<ExitCode> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    Ok(runtime.block_on(acp_gateway::run(args)).into())
+    let code = runtime.block_on(acp_gateway::run(args));
+    // A name that is still being looked up would hold the end up.
+    runtime.shutdown_background();
+    Ok(code.into())
 }

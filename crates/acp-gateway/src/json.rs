@@ -10,11 +10,44 @@ use serde_json::value::{RawValue, to_raw_value};
 
 /// Reads JSON as JavaScript does: a string may hold half of a surrogate pair,
 /// which a program leaves behind that cuts a text in the middle of an emoji.
-/// That half is read as U+FFFD.
+/// That half is read as U+FFFD. A number too large for a double is infinite
+/// there, which JavaScript itself writes as null.
 pub fn read<T: DeserializeOwned>(text: &str) -> Option<T> {
     serde_json::from_str(text)
-        .or_else(|_| serde_json::from_str(&without_halves(text)))
+        .or_else(|_| serde_json::from_str(&without_infinities(&without_halves(text))))
         .ok()
+}
+
+/// JSON text with null for every number too large for a double.
+fn without_infinities(text: &str) -> String {
+    let of_number = |byte: &u8| matches!(byte, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E');
+    let bytes = text.as_bytes();
+    let mut finite = String::with_capacity(text.len());
+    let (mut copied, mut at, mut quoted) = (0, 0, false);
+    while let Some(byte) = bytes.get(at) {
+        at += match byte {
+            b'\\' => 2,
+            b'-' | b'0'..=b'9' if !quoted => {
+                let length = bytes[at..]
+                    .iter()
+                    .take_while(|byte| of_number(byte))
+                    .count();
+                let number = text[at..at + length].parse();
+                if number.is_ok_and(f64::is_infinite) {
+                    finite.push_str(&text[copied..at]);
+                    finite.push_str("null");
+                    copied = at + length;
+                }
+                length
+            }
+            byte => {
+                quoted ^= *byte == b'"';
+                1
+            }
+        };
+    }
+    finite.push_str(&text[copied..]);
+    finite
 }
 
 /// JSON text with every escaped half of a surrogate pair replaced.
@@ -153,6 +186,8 @@ impl fmt::Display for Object<'_> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::*;
 
     #[test]
@@ -183,6 +218,14 @@ mod tests {
         for other in ["", "[1]", "null", "{", "{} {}", "{1:2}"] {
             assert!(Object::parse(other).is_none(), "{other}");
         }
+    }
+
+    #[test]
+    fn a_number_too_large_does_not_lose_the_rest() {
+        let text = r#"{"a":1e400,"b":[-1E+999,2.5,"1e400 \"1e400"],"c":1e-400,"d":1}"#;
+        let expected = json!({ "a": null, "b": [null, 2.5, "1e400 \"1e400"], "c": 0.0, "d": 1 });
+        assert_eq!(read::<Value>(text), Some(expected));
+        assert_eq!(read::<Value>(r#"{"a":1e400"#), None);
     }
 
     #[test]
