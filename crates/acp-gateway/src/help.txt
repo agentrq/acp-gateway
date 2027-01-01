@@ -1,0 +1,88 @@
+
+USAGE
+  acp-gateway [options] -- <agent-command> [agent-args...]
+  acp-gateway [options] --agent <registry-id>
+
+  The agent is either a command you supply after `--`, or an id from the ACP
+  registry. Everything after `--` is passed to the agent untouched. Its ACP
+  stream is piped to AgentRQ's ACP v1 endpoint, which speaks ACP itself.
+  Needs Node 22 or newer.
+
+AGENT
+  --agent <registry-id>       Run an agent from the ACP registry, installing it
+                              if needed, instead of a command you supply.
+  --list-agents               List every agent in the registry, and how each one
+                              can run on this machine. Exits.
+  --list-models               List models supported by the agent. Exits.
+  --json                      With --list-agents, --list-models or
+                              --list-auth-methods, print machine-readable JSON
+                              instead of a table. --list-models --json is a
+                              check: it installs nothing ("installed": false
+                              for an agent not here yet) and starts no login
+                              ("signInRequired": true for an agent that wants
+                              one).
+  --model <model-id>          Select a specific model for the session.
+  --effort <level>            Select a reasoning effort level (e.g. low, medium, high).
+  --mode <mode-id>            Start each session in this mode; --list-models
+                              lists the ones the agent offers.
+  --agent-info                What the agent says it supports — session
+                              lifecycle, prompt content, MCP transports and
+                              logins. Only a live handshake can tell you. Exits.
+  --allow-unverified-agent    Install a registry binary that publishes no
+                              checksum. Off by default: without a checksum there
+                              is no way to tell what was downloaded.
+  --registry-url <url>        Read a different registry index, for pinning it or
+                              for testing.
+
+AUTHENTICATION
+  --list-auth-methods         List the login methods the agent offers. Exits.
+  --login [method-id]         Log in to the agent. With no id, and a terminal to
+                              ask in, you are asked which method to use. Exits.
+  --logout                    Log out of the agent, where it supports it. Exits.
+  --auth-method <id>          The method to use when the agent demands a login
+                              mid-run. Defaults to choosing one automatically.
+
+MCP SERVER LOGIN
+  --mcp-login <name>          Sign in to an MCP server from .mcp.json that wants
+                              an OAuth login. Once done, the agent is handed its
+                              token in every session. Exits.
+  --mcp-logout <name>         Forget the saved login for that server. Exits.
+
+BRIDGE
+  --permission-timeout <min>  How long a tool call waits for someone to approve
+                              it before the turn is cancelled. Defaults to 30.
+                              0 waits indefinitely, which is what a wedged
+                              gateway looks like — use it knowingly.
+  --mcp-json <path>           An MCP config to read as well as the one found
+                              near the working directory, for running the
+                              gateway from outside its workspace. Any filename;
+                              a directory means the .mcp.json inside it. Its
+                              servers win where the names collide.
+  --acp-url <url>             The ACP endpoint, when it cannot be worked out
+                              from .mcp.json.
+
+OTHER
+  --verbose                   Print everything: the connection to AgentRQ, the
+                              agent's own logs, and what the one-shot commands
+                              exchange with the agent. Without it, only task
+                              and permission summaries, warnings and errors —
+                              and commands that print something and exit print
+                              only that.
+  --help, -h                  Show this help. Exits.
+
+EXAMPLES
+  acp-gateway --agent gemini                     Run Gemini from the registry
+  acp-gateway -- gemini --acp                    Run an agent you installed
+  acp-gateway --list-agents                      See what the registry offers
+  acp-gateway --list-models --agent gemini       See models supported by Gemini
+  acp-gateway --model gemini-2.5-pro -- gemini --acp
+  acp-gateway --agent-info --agent gemini        See what that agent supports
+  acp-gateway --login -- gemini --acp            Log in before running anything
+  acp-gateway --mcp-login linear                 Sign in to the "linear" MCP server
+  acp-gateway --mcp-json ~/work/.mcp.json -- gemini --acp
+
+The workspace comes from .mcp.json, searched for in the current directory and up
+to three directories above it; only its AgentRQ URL and token are used.
+--mcp-json names one directly, wherever it lives and whatever it is called.
+--list-models, --agent-info, --list-auth-methods, --login and --logout do not
+need a workspace.
