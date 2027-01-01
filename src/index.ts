@@ -373,7 +373,8 @@ const runningAgents = new Set<ReturnType<typeof spawn>>();
  */
 export function endWithGateway(child: ReturnType<typeof spawn>): void {
   if (runningAgents.size === 0) {
-    for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const) process.on(signal, endAgentsAndExit);
+    // Ahead of a running bridge's listener, which exits at once.
+    for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const) process.prependListener(signal, endAgentsAndExit);
   }
   runningAgents.add(child);
   const gone = () => {

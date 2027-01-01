@@ -167,7 +167,7 @@ describe("index", () => {
       await open("first");
       await open("second");
       const [first, second] = spawnedAgents.slice(-2);
-      const listener = process.listeners("SIGTERM").at(-1) as (signal: string) => void;
+      const listener = process.listeners("SIGTERM").at(0) as (signal: string) => void;
       // The terminal may be gone by now.
       const stdin = process.stdin as any;
       const { setRawMode } = stdin;
