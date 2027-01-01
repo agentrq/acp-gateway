@@ -92,7 +92,7 @@ fn along(path: &OsStr, command: &str, endings: &str) -> Option<PathBuf> {
 
 /// Asks a program to end, and on Windows everything it started as well: a batch
 /// file runs its program as a child, which would go on with nobody to talk to.
-pub fn end(mut child: Child) {
+pub fn end(child: &mut Child) {
     #[cfg(unix)]
     if let Some(process) = child
         .id()
@@ -112,8 +112,6 @@ pub fn end(mut child: Child) {
             let _gone = child.start_kill();
         }
     }
-    // Whatever it leaves is collected once it is gone.
-    tokio::spawn(async move { child.wait().await });
 }
 
 #[cfg(test)]

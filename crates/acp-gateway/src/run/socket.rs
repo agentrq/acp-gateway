@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use futures_util::stream::{FuturesUnordered, SplitSink, SplitStream};
 use futures_util::{SinkExt as _, StreamExt as _};
+use hyper_util::client::proxy::matcher::Intercept;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender};
 use tokio::sync::mpsc::{channel, unbounded_channel};
@@ -22,7 +24,7 @@ use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
 use crate::bridge::Event;
 use crate::control::SUBPROTOCOLS;
-use crate::http;
+use crate::http::{self, Proxies};
 
 /// How long an address may take to answer before the next one is tried beside it.
 const NEXT_ADDRESS: Duration = Duration::from_millis(250);
@@ -30,6 +32,8 @@ const NEXT_ADDRESS: Duration = Duration::from_millis(250);
 const GOODBYE: Duration = Duration::from_secs(5);
 /// A frame AgentRQ may send: what fits in a line, and room for more.
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+/// What a proxy may answer before it connects.
+const MAX_PROXY_ANSWER: usize = 16 * 1024;
 /// Closed without a reason, and closed without a close.
 const NO_CODE: u16 = 1005;
 const ABNORMAL: u16 = 1006;
@@ -84,7 +88,7 @@ impl Socket {
     }
 
     /// Closes the connection once everything is sent, which the task returned
-    /// does on its own.
+    /// does on its own. AgentRQ may be gone, and is not waited for long.
     pub(super) fn close(self) -> Option<JoinHandle<()>> {
         if !self.open {
             self.task.abort();
@@ -95,7 +99,12 @@ impl Socket {
             reason: Utf8Bytes::default(),
         };
         let _over = self.outgoing.send(Message::Close(Some(normal)));
-        Some(self.task)
+        let mut task = self.task;
+        Some(tokio::spawn(async move {
+            if tokio::time::timeout(GOODBYE, &mut task).await.is_err() {
+                task.abort();
+            }
+        }))
     }
 }
 
@@ -119,7 +128,7 @@ async fn converse(
     outgoing: UnboundedReceiver<Message>,
     waiting: Arc<AtomicUsize>,
 ) {
-    let (stream, protocol) = match open(request).await {
+    let (stream, protocol) = match open(request, &Proxies::of_environment()).await {
         Ok(opened) => opened,
         Err(reason) => {
             let _nobody = events.send(Event::Closed(ABNORMAL, reason)).await;
@@ -132,19 +141,20 @@ async fn converse(
     tokio::select! {
         () = &mut read => {}
         // Everything is said: AgentRQ's own close is next.
-        () = write(sink, outgoing, &waiting) => {
-            let _late = tokio::time::timeout(GOODBYE, read).await;
-        }
+        () = write(sink, outgoing, &waiting) => read.await,
     }
 }
 
-async fn open(request: Request) -> Result<(Stream, String), String> {
+pub(super) async fn open(request: Request, proxies: &Proxies) -> Result<(Stream, String), String> {
     let uri = request.uri();
     let secure = uri.scheme_str() == Some("wss");
     let host = uri.host().unwrap_or_default();
-    let host = host.trim_start_matches('[').trim_end_matches(']');
     let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
-    let tcp = reach(host, port).await.map_err(|error| error.to_string())?;
+    let tcp = match proxies.proxy(secure, host, port)? {
+        Some(proxy) => through(&proxy, host, port).await,
+        None => reach(host, port).await,
+    };
+    let tcp = tcp.map_err(|error| error.to_string())?;
     let _slower = tcp.set_nodelay(true);
     let connector = if secure {
         Connector::Rustls(http::tls()?)
@@ -166,10 +176,41 @@ async fn open(request: Request) -> Result<(Stream, String), String> {
     Ok((stream, protocol.unwrap_or_default().to_owned()))
 }
 
+/// Has a proxy connect to `host`.
+async fn through(proxy: &Intercept, host: &str, port: u16) -> std::io::Result<TcpStream> {
+    let to = proxy.uri();
+    let mut stream = reach(to.host().unwrap_or_default(), to.port_u16().unwrap_or(80)).await?;
+    let mut request =
+        format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n").into_bytes();
+    if let Some(who) = proxy.basic_auth() {
+        request.extend([b"Proxy-Authorization: ", who.as_bytes(), b"\r\n"].concat());
+    }
+    request.extend(b"\r\n");
+    stream.write_all(&request).await?;
+    // Byte by byte, as what follows the answer is not the proxy's.
+    let mut answer = Vec::new();
+    while !answer.ends_with(b"\r\n\r\n") && answer.len() < MAX_PROXY_ANSWER {
+        answer.push(stream.read_u8().await?);
+    }
+    let answer = String::from_utf8_lossy(&answer);
+    let status = answer.lines().next().unwrap_or_default();
+    if status
+        .split(' ')
+        .nth(1)
+        .is_some_and(|code| code.starts_with('2'))
+    {
+        return Ok(stream);
+    }
+    Err(std::io::Error::other(format!(
+        "the proxy refused: {status}"
+    )))
+}
+
 /// Connects to the first address of `host` that answers. They are tried one
 /// after the other, a little apart, so that one that leads nowhere, as IPv6
 /// often does, does not hold the others up.
 async fn reach(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
     let found: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
     // By turns, as all of one kind may lead nowhere.
     let first_is_v6 = found.first().is_some_and(SocketAddr::is_ipv6);

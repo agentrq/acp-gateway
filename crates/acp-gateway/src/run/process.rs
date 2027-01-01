@@ -56,6 +56,13 @@ impl<S: AsyncRead + Unpin> Reader<S> {
         }
         &self.buffer[..length]
     }
+
+    /// Reads to the end, for nobody.
+    async fn ignore(&mut self) {
+        while self.stream.is_some() {
+            self.read().await;
+        }
+    }
 }
 
 impl Process {
@@ -92,8 +99,21 @@ impl Process {
         let _gone = self.stdin.send(line);
     }
 
-    pub(super) fn end(self) {
-        launch::end(self.child);
+    /// Asks it to end. What it still says is read and dropped: writing to
+    /// nobody could end it before it has tidied up.
+    pub(super) fn end(mut self) {
+        launch::end(&mut self.child);
+        drop(self.stdin);
+        tokio::spawn(async move {
+            let unheard = async {
+                tokio::join!(self.stdout.ignore(), self.stderr.ignore());
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                _gone = self.child.wait() => {}
+                () = unheard => {}
+            }
+        });
     }
 
     /// What happens next. Its messages are left unread while `held`.
@@ -110,7 +130,17 @@ impl Process {
                 None => (!held, Instant::now()),
             };
             tokio::select! {
+                // The end comes first: a process the agent left behind may
+                // never stop writing.
                 biased;
+                () = tokio::time::sleep_until(until), if self.ended.is_some() => {
+                    self.stdout.stream = None;
+                    self.stderr.stream = None;
+                }
+                status = self.child.wait(), if self.ended.is_none() => match status {
+                    Ok(status) => self.ended = Some((status, Instant::now() + LAST_WORDS)),
+                    Err(error) => return Event::NotStarted(error.to_string()),
+                },
                 bytes = self.stderr.read() => {
                     if !bytes.is_empty() {
                         return Event::Stderr(bytes.to_vec());
@@ -122,14 +152,6 @@ impl Process {
                         Line::Text(text) => Event::Line(text),
                         Line::Oversize => Event::Oversize,
                     }));
-                }
-                status = self.child.wait(), if self.ended.is_none() => match status {
-                    Ok(status) => self.ended = Some((status, Instant::now() + LAST_WORDS)),
-                    Err(error) => return Event::NotStarted(error.to_string()),
-                },
-                () = tokio::time::sleep_until(until), if self.ended.is_some() => {
-                    self.stdout.stream = None;
-                    self.stderr.stream = None;
                 }
             }
         }

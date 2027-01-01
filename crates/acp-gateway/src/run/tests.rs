@@ -57,7 +57,11 @@ fn closing(code: u16, reason: &str) -> Message {
 }
 
 mod socket {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+    use super::super::socket::open;
     use super::*;
+    use crate::http::Proxies;
 
     async fn connected() -> (Socket, Accepted, TcpListener) {
         let (listener, url) = listen().await;
@@ -135,6 +139,64 @@ mod socket {
         // AgentRQ may still have sent something.
         drop(server);
         soon(closed).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_server_that_reads_nothing_is_not_waited_for_long() {
+        let (socket, server, _listener) = connected().await;
+        for _ in 0..40 {
+            socket.send("x".repeat(1_000_000).into());
+        }
+        soon(socket.close().unwrap()).await.unwrap();
+        drop(server);
+    }
+
+    fn through(proxy: &TcpListener) -> Proxies {
+        let url = format!("http://me:secret@{}", proxy.local_addr().unwrap());
+        Proxies::of(|name| match name {
+            "NODE_USE_ENV_PROXY" => Some("1".into()),
+            "http_proxy" => Some(url.clone()),
+            _ => None,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_proxy_connects_it() {
+        let (proxy, _) = listen().await;
+        let request = "ws://agentrq.invalid/api".into_client_request().unwrap();
+        let proxies = through(&proxy);
+        let agentrq = async {
+            let (mut stream, _) = proxy.accept().await.unwrap();
+            let mut asked = Vec::new();
+            while !asked.ends_with(b"\r\n\r\n") {
+                asked.push(stream.read_u8().await.unwrap());
+            }
+            let yes = b"HTTP/1.1 200 Connection established\r\nVia: p\r\n\r\n";
+            stream.write_all(yes).await.unwrap();
+            let server = tokio_tungstenite::accept_async(stream).await.unwrap();
+            (String::from_utf8(asked).unwrap(), server)
+        };
+        let both = Box::pin(async { tokio::join!(open(request, &proxies), agentrq) });
+        let (opened, (asked, _server)) = soon(both).await;
+        assert_eq!(opened.unwrap().1, "");
+        assert_eq!(
+            asked,
+            "CONNECT agentrq.invalid:80 HTTP/1.1\r\nHost: agentrq.invalid:80\r\nProxy-Authorization: Basic bWU6c2VjcmV0\r\n\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_proxy_that_refuses_is_named() {
+        let (proxy, _) = listen().await;
+        let request = "ws://agentrq.invalid/api".into_client_request().unwrap();
+        let proxies = through(&proxy);
+        let refuses = answer(&proxy, "407 Proxy Authentication Required");
+        let both = Box::pin(async { tokio::join!(open(request, &proxies), refuses) });
+        let error = soon(both).await.0.err().unwrap();
+        assert_eq!(
+            error,
+            "the proxy refused: HTTP/1.1 407 Proxy Authentication Required"
+        );
     }
 
     #[tokio::test]
@@ -252,6 +314,19 @@ mod process {
     }
 
     #[tokio::test]
+    async fn nor_does_one_that_never_stops_writing() {
+        let mut process = shell("yes & yes >&2 & echo $! >&2; exit 3");
+        let exit = async {
+            loop {
+                if let Event::Exited(code, _) = process.next(false).await {
+                    return code;
+                }
+            }
+        };
+        assert_eq!(soon(exit).await, Some(3));
+    }
+
+    #[tokio::test]
     async fn it_is_told_lines() {
         let mut process = shell("read a; read b; echo \"$b $a\"");
         process.tell("one".into());
@@ -301,8 +376,9 @@ mod process {
     #[tokio::test]
     async fn it_is_asked_to_end_and_can_tidy_up() {
         let folder = tempfile::TempDir::new().unwrap();
-        let mut launch =
-            launch("trap 'echo bye > tidied; exit' TERM; echo up; while :; do sleep 0.05; done");
+        let mut launch = launch(
+            "trap 'sleep 0.1; echo saving >&2; echo saving; echo bye > tidied; exit' TERM; echo up; while :; do sleep 0.05; done",
+        );
         launch.folder = folder.path().to_owned();
         let mut process = Process::start(&launch).unwrap();
         assert!(matches!(soon(process.next(false)).await, Event::Line(_)));

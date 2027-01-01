@@ -956,3 +956,18 @@ fn only_an_object_loses_its_nulls() {
     );
     assert_eq!(without_nulls(json!([null])), json!([null]));
 }
+
+#[test]
+fn a_session_without_known_modes_still_has_its_mode() {
+    for modes in [None, Some(json!(null)), Some(json!("odd"))] {
+        let mut state = SessionState {
+            modes,
+            options: None,
+        };
+        state.set_mode(json!("plan"));
+        assert_eq!(
+            state.describe(),
+            json!({ "modes": { "currentModeId": "plan" } })
+        );
+    }
+}

@@ -9,6 +9,7 @@ dependencies = [
  "aws-lc-rs",
  "dunce",
  "futures-util",
+ "hyper-util",
  "reqwest",
  "rustix",
  "rustls",

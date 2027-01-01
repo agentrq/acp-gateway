@@ -57,11 +57,11 @@ impl Handover {
             .into_iter()
             .flatten()
             .filter_map(|header| {
-                let part = |name: &str| header.get(name).and_then(Value::as_str).map(str::to_owned);
+                let part = |name: &str| header.get(name).and_then(text_of);
                 Some((part("name")?, part("value")?))
             });
         let read = McpServer {
-            name: text("name").unwrap_or_default().to_owned(),
+            name: server.get("name").and_then(text_of).unwrap_or_default(),
             transport,
             url: Some(url.to_owned()),
             headers: headers.collect(),
@@ -108,6 +108,15 @@ impl Handover {
         }
         let entry = json!({ "type": transport.name(), "name": name, "url": url, "headers": pairs(&server.headers) });
         (declared != Some(false)).then_some(entry)
+    }
+}
+
+/// A value as text, also one that should have been text.
+fn text_of(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(_) | Value::Bool(_) => Some(value.to_string()),
+        _ => None,
     }
 }
 
@@ -211,11 +220,17 @@ mod tests {
             assert_eq!(bridge.theirs(other.clone()), Some(other));
         }
         let bare = bridge
-            .theirs(json!({ "type": "http", "url": "u", "headers": [{ "name": "A" }, 1] }))
+            .theirs(json!({ "type": "http", "url": "u", "headers": [{ "name": "A" }, { "name": "B", "value": {} }, 1] }))
             .unwrap();
         assert_eq!(
             (&bare["name"], &bare["env"][2]["value"]),
             (&json!(""), &json!("{}"))
+        );
+        let numbers = json!({ "type": "http", "url": "u", "name": 1, "headers": [{ "name": "A", "value": 2 }] });
+        let numbers = bridge.theirs(numbers).unwrap();
+        assert_eq!(
+            (&numbers["name"], &numbers["env"][2]["value"]),
+            (&json!("1"), &json!(r#"{"A":"2"}"#))
         );
     }
 }

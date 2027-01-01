@@ -16,6 +16,7 @@ futures-util = { version = "0.3.34", default-features = false, features = ["sink
 # TLS is rustls with its own default cryptography. The assembly it needs on
 # Windows comes with it, so no platform needs more tools to build.
 aws-lc-rs = { version = "1.20.0", default-features = false, features = ["prebuilt-nasm"] }
+hyper-util = { version = "0.1.23", default-features = false, features = ["client-proxy"] }
 reqwest = { version = "0.13.6", default-features = false, features = ["http2", "json", "rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "prefer-post-quantum", "std", "tls12"] }
 rustls-native-certs = "0.8"

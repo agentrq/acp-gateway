@@ -28,8 +28,6 @@ const TOO_MUCH_WAITS: usize = 8 * 1024 * 1024;
 const LITTLE_WAITS: usize = 1024 * 1024;
 const LOOK_AGAIN: Duration = Duration::from_millis(50);
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(15);
-/// How long the last frames may take to be sent before the gateway ends.
-const GOODBYE: Duration = Duration::from_secs(1);
 
 type Asking = Pin<Box<dyn Future<Output = Result<Answer, String>>>>;
 
@@ -145,7 +143,7 @@ impl World {
 
     async fn say_goodbye(&mut self) {
         if let Some(closing) = self.closing.take() {
-            let _late = tokio::time::timeout(GOODBYE, closing).await;
+            let _over = closing.await;
         }
     }
 

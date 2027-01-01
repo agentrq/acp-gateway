@@ -276,10 +276,11 @@ struct SessionState {
 
 impl SessionState {
     fn set_mode(&mut self, mode: Value) {
-        let modes = self.modes.get_or_insert_with(|| json!({}));
-        if let Value::Object(modes) = modes {
-            modes.insert("currentModeId".into(), mode);
-        }
+        // The agent may have said null, or nothing.
+        let known = self.modes.take().filter(Value::is_object);
+        let mut modes = known.unwrap_or_else(|| json!({}));
+        modes["currentModeId"] = mode;
+        self.modes = Some(modes);
     }
 
     fn describe(&self) -> Value {

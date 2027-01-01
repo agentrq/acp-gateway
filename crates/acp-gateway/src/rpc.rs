@@ -376,6 +376,14 @@ mod tests {
     }
 
     #[test]
+    fn a_server_too_deep_to_read_goes_on_as_it_came() {
+        let deep = format!("{}{}", "[".repeat(500), "]".repeat(500));
+        let frame = format!(r#"{{"method":"session/new","params":{{"mcpServers":[{deep}]}}}}"#);
+        let prepared = prepare_session(&message(&frame), "/mine", &[], Some).unwrap();
+        assert!(prepared.contains(&deep));
+    }
+
+    #[test]
     fn half_an_emoji_loses_no_server_and_no_prompt() {
         let opens = message(
             r#"{"method":"session/new","params":{"mcpServers":[{"name":"a\ud83d"},{"name":"b"}]}}"#,

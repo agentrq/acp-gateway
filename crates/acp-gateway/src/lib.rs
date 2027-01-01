@@ -48,6 +48,10 @@ pub fn help() -> String {
 
 /// Does what the command line asks, and returns the code to exit with.
 pub async fn main(args: Vec<String>) -> u8 {
+    if args.first().is_some_and(|arg| arg == servers::BRIDGE_FLAG) {
+        log::say(&not_yet("the stdio bridge to an MCP server"));
+        return 1;
+    }
     let folder = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     match Options::parse(args, log::say) {
         Ok(options) => match carry_out(&options, &folder).await {
@@ -120,7 +124,8 @@ async fn carry_out(options: &Options, folder: &Path) -> Result<u8, String> {
             given.unwrap_or(url)
         )
     })?;
-    let Some(program) = options.agent_command.first() else {
+    let program = options.agent_command.first();
+    let Some(program) = program.filter(|_| options.agent.is_none()) else {
         return Err(not_yet("running an agent of the registry"));
     };
     launch::check(program, false)?;
@@ -201,6 +206,7 @@ mod tests {
             &["--list-agents", "--registry-url", "no url"],
             &["--mcp-login", "x"],
             &["--agent-info", "x"],
+            &["--mcp-bridge"],
         ] {
             assert_eq!(code(line).await, 1, "{line:?}");
         }
@@ -242,8 +248,13 @@ mod tests {
             ),
             (good.clone(), &["x"], "Agent command \"x\" was not found"),
             (
-                good,
+                good.clone(),
                 &["--agent", "x"],
+                "an agent of the registry is still missing",
+            ),
+            (
+                good,
+                &["--agent", "x", "--", "sh"],
                 "an agent of the registry is still missing",
             ),
         ] {
