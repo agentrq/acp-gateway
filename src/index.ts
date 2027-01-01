@@ -564,7 +564,7 @@ export async function verifyLogin(
     let refusal: unknown;
     let agent: AgentConnection | undefined;
     try {
-      agent = await open({ acpCmdArgs, env, label: "login check", cwd: isolated.dir });
+      agent = await open({ acpCmdArgs: trustIsolatedDir(acpCmdArgs), env, label: "login check", cwd: isolated.dir });
       await agent.connection.newSession({ cwd: isolated.dir, mcpServers: [] });
     } catch (err) {
       if (!isAuthRequiredError(err)) {
@@ -1081,7 +1081,7 @@ export function makeIsolatedDir(): { dir: string; remove: () => void } {
 }
 
 /**
- * The command that lists models in the directory [makeIsolatedDir] made.
+ * The command that runs the agent in the directory [makeIsolatedDir] made.
  *
  * Cursor refuses a session in a folder nobody trusted, and nobody can have
  * trusted one made a moment ago. `--trust` covers only the folder it runs in,
