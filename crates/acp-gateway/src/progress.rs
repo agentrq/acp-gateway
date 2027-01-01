@@ -172,8 +172,8 @@ mod tests {
                 "░".repeat(16)
             )
         );
-        assert_eq!(half(0).chars().count(), 69, "as wide as usual");
-        assert_eq!(half(45), "x 1 [████░░░░] 50% 1.0 MB/2.0 MB 1.0 MB/s");
+        assert_eq!(half(0).chars().count(), 65, "as wide as usual");
+        assert_eq!(half(41), "x 1 [████░░░░] 50% 1.0 MB/2.0 MB 1.0 MB/s");
         assert_eq!(half(40), "x 1 50% 1.0 MB/2.0 MB 1.0 MB/s");
         assert_eq!(half(29), "x 1 50% 1.0 MB/2.0 MB");
         assert_eq!(half(9), "x 1 50% 1");

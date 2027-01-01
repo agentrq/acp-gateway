@@ -1,5 +1,5 @@
 //! Agents of the registry: downloading, checking and starting them.
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::format_collect, clippy::unwrap_used)]
 
 use std::path::{Path, PathBuf};
 
@@ -156,8 +156,12 @@ async fn a_download_is_installed_once_and_started() {
         let build = json!({ "cmd": cmd, "args": ["--acp", 1], "env": { "KIND": "download" } });
         registry.builds(name, archive, build);
         let workspace = Workspace::empty();
-        for _ in 0..2 {
-            let mut gateway = registry.start(&workspace, &["--agent-info"]).await;
+        for said in [
+            "[registry] Installed x 1.0 to ",
+            "[registry] Using cached x 1.0 from ",
+        ] {
+            let args = ["--agent-info", "--verbose"];
+            let mut gateway = registry.start(&workspace, &args).await;
             let mut agent = gateway.agent().await;
             assert_eq!(agent.args, ["--acp", "1"]);
             assert_eq!(agent.env("KIND"), Some("download"));
@@ -168,6 +172,7 @@ async fn a_download_is_installed_once_and_started() {
             agent.gone().await;
             let finished = gateway.finish().await;
             assert_eq!(finished.code, Some(0), "{}", finished.stderr);
+            assert!(finished.stderr.contains(said), "{}", finished.stderr);
         }
         assert_eq!(registry.files.asked(name), 1, "the second time it is there");
         assert!(installed(&workspace).join(&cmd).is_file(), "{name}");
@@ -354,4 +359,76 @@ async fn a_package_without_its_command_is_run_directly() {
         program.display()
     );
     assert!(finished.stderr.contains(&said), "{}", finished.stderr);
+
+    // One that is written for Node is run by it.
+    let agent = json!(fake_agent());
+    let text = format!(
+        "#!/usr/bin/env node\nrequire('child_process').spawn({agent}, process.argv.slice(2), {{ stdio: 'inherit' }});"
+    );
+    std::fs::remove_file(&program).unwrap();
+    std::fs::write(&program, text).unwrap();
+    let mut gateway = start_beside(&registry, &workspace, &["--agent-info"]).await;
+    let mut agent = gateway.agent().await;
+    assert_eq!(agent.args, ["--acp"]);
+    agent.exit(1).await;
+    gateway.finish().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_terminal_shows_how_far_a_download_is() {
+    let registry = Registry::new().await;
+    let build = json!({ "cmd": "agent" });
+    registry.builds("/agent", program(), build);
+    let args = [
+        "--agent-info",
+        "--agent",
+        "x",
+        "--registry-url",
+        &registry.url,
+    ];
+    let mut gateway = Gateway::at_terminal(&Workspace::empty(), &args).await;
+    gateway.agent().await.exit(1).await;
+    let said = gateway.finish().await.stderr;
+    assert!(said.contains("[registry] x 1.0 [████████"), "{said}");
+    assert!(said.contains("] 100% "), "{said}");
+
+    // One that does not match leaves no line that looks done.
+    registry.builds(
+        "/agent",
+        program(),
+        json!({ "cmd": "agent", "sha256": "00" }),
+    );
+    let gateway = Gateway::at_terminal(&Workspace::empty(), &args).await;
+    let finished = gateway.finish().await;
+    assert!(
+        finished.stderr.contains("Checksum mismatch"),
+        "{}",
+        finished.stderr
+    );
+}
+
+#[tokio::test]
+async fn a_download_that_is_stopped_leaves_nothing() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow = format!("http://{}/agent", listener.local_addr().unwrap());
+    let registry = Registry::new().await;
+    let build = json!({ "archive": slow, "cmd": "agent", "sha256": "00" });
+    registry.lists(&json!({ "binary": { target(): build } }));
+    let workspace = Workspace::empty();
+    let gateway = registry.start(&workspace, &["--agent-info"]).await;
+    let (mut socket, _) = gateway_tests::within("the download", listener.accept())
+        .await
+        .unwrap();
+    let begun = b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nabc";
+    tokio::io::AsyncWriteExt::write_all(&mut socket, begun)
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    gateway.terminate().await;
+    gateway.finish().await;
+    if cfg!(unix) {
+        // Windows ends it without a word.
+        assert_eq!(all(&workspace.home()), Vec::<PathBuf>::new());
+    }
 }

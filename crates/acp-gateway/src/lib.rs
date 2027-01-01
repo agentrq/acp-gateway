@@ -307,13 +307,13 @@ mod tests {
             (good.clone(), &["x"], "Agent command \"x\" was not found"),
             (
                 good.clone(),
-                &["--agent", "x"],
-                "an agent of the registry is still missing",
+                &["--agent", "x", "--registry-url", "http://127.0.0.1:1/"],
+                "Failed to fetch the ACP registry from",
             ),
             (
                 good,
-                &["--agent", "x", "--", "sh"],
-                "an agent of the registry is still missing",
+                &["--agent", "x", "--registry-url", "no url", "--", "sh"],
+                "Failed to fetch the ACP registry from",
             ),
         ] {
             let error = outcome(&config, line).await.unwrap_err();

@@ -4,11 +4,11 @@
 //! it is strict: one is only installed when the registry has a checksum for it
 //! that the download matches, unless the person says otherwise.
 
+use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 
 use aws_lc_rs::digest;
-use tokio::io::AsyncWriteExt as _;
 
 use crate::endpoint::node_platform;
 use crate::http;
@@ -307,6 +307,7 @@ impl Kind {
 }
 
 /// Downloads `url` to `file`, and returns its SHA-256.
+#[allow(clippy::format_collect)]
 async fn fetch(url: &str, file: &Path, label: String) -> Result<String, String> {
     let failed = |error: reqwest::Error| {
         format!(
@@ -323,15 +324,14 @@ async fn fetch(url: &str, file: &Path, label: String) -> Result<String, String> 
     let mut sum = digest::Context::new(&digest::SHA256);
     let mut received = 0;
     let cannot = |why: std::io::Error| cannot_write(file, &why);
-    let mut to = tokio::fs::File::create(file).await.map_err(cannot)?;
+    let mut to = std::fs::File::create(file).map_err(cannot)?;
     progress.update(0, total);
     while let Some(chunk) = response.chunk().await.map_err(failed)? {
-        to.write_all(&chunk).await.map_err(cannot)?;
+        to.write_all(&chunk).map_err(cannot)?;
         sum.update(&chunk);
         received += chunk.len() as u64;
         progress.update(received, total);
     }
-    to.flush().await.map_err(cannot)?;
     progress.finish(received);
     let sum = sum.finish();
     Ok(sum
