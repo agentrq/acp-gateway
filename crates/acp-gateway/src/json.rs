@@ -116,9 +116,20 @@ impl<'a> Object<'a> {
     /// Sets a member, where it was or at the end.
     pub fn set(&mut self, name: &str, value: &impl Serialize) {
         // Only a map whose names are not strings cannot be written.
-        let (Ok(written), Ok(value)) = (to_raw_value(name), to_raw_value(value)) else {
-            return;
-        };
+        if let Ok(value) = to_raw_value(value) {
+            self.put(name, value);
+        }
+    }
+
+    /// Sets a member to what is JSON already.
+    pub fn set_text(&mut self, name: &str, json: &str) {
+        if let Ok(value) = RawValue::from_string(json.to_owned()) {
+            self.put(name, value);
+        }
+    }
+
+    fn put(&mut self, name: &str, value: Box<RawValue>) {
+        let written = to_raw_value(name).expect("any text can be written as JSON");
         let member = Member {
             name: name.to_owned(),
             written: Cow::Owned(written),

@@ -60,6 +60,6 @@ jobs:
       - run: cargo test --package acp-gateway --locked
       - run: cargo test --package gateway-tests --locked --no-fail-fast
       # What the Rust gateway can do so far.
-      - run: cargo test --package gateway-tests --locked --test cli -- help_ warns_ says_ names_ lists_
+      - run: cargo test --package gateway-tests --locked --test bridge --test reconnect --test cli --no-fail-fast -- --skip refuses_an_agent_it_cannot_run
         env:
           GATEWAY_UNDER_TEST: ${{ github.workspace }}/target/debug/acp-gateway${{ runner.os == 'Windows' && '.exe' || '' }}
