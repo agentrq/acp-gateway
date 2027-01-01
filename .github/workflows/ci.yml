@@ -57,4 +57,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: npm ci
       - run: npm run build
+      - run: cargo test --package acp-gateway --locked
       - run: cargo test --package gateway-tests --locked --no-fail-fast
+      # What the Rust gateway can do so far.
+      - run: cargo test --package gateway-tests --locked --test cli -- help_ warns_ says_ names_ lists_
+        env:
+          GATEWAY_UNDER_TEST: ${{ github.workspace }}/target/debug/acp-gateway${{ runner.os == 'Windows' && '.exe' || '' }}

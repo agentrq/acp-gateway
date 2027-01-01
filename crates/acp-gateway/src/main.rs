@@ -1,0 +1,12 @@
+//! The `acp-gateway` program.
+
+use std::process::ExitCode;
+
+fn main() -> std::io::Result<ExitCode> {
+    let args = std::env::args_os().skip(1);
+    let args = args.map(|arg| arg.to_string_lossy().into_owned()).collect();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    Ok(runtime.block_on(acp_gateway::run(args)).into())
+}

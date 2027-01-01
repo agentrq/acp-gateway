@@ -1,0 +1,98 @@
+//! The one way the gateway makes HTTPS connections.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use rustls::pki_types::CertificateDer;
+use rustls::{ClientConfig, RootCertStore};
+
+/// Whom the gateway trusts: this machine's certificates, as a company's own
+/// are only there, and Mozilla's, for a machine that has none. Node's variable
+/// for more of them counts as well.
+pub fn tls() -> Result<Arc<ClientConfig>, String> {
+    tls_with(
+        std::env::var_os("NODE_EXTRA_CA_CERTS")
+            .as_deref()
+            .map(Path::new),
+    )
+}
+
+fn tls_with(extra: Option<&Path>) -> Result<Arc<ClientConfig>, String> {
+    let mut roots = RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    if let Some(file) = extra {
+        roots.add_parsable_certificates(extra_certificates(file));
+    }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config =
+        ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions();
+    Ok(Arc::new(
+        config
+            .map_err(|error| error.to_string())?
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ))
+}
+
+/// The certificates of a PEM file; none when it cannot be read.
+fn extra_certificates(file: &Path) -> Vec<CertificateDer<'static>> {
+    use rustls::pki_types::pem::PemObject as _;
+    CertificateDer::pem_file_iter(file)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect()
+}
+
+/// A client that, like Node's own, uses no proxy.
+pub fn client() -> Result<reqwest::Client, String> {
+    let tls = ClientConfig::clone(&*tls()?);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .tls_backend_preconfigured(tls)
+        .build();
+    client.map_err(|error| because(&error))
+}
+
+/// An error with what caused it, which is where the reason is.
+pub fn because(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        let reason = error.to_string();
+        if !text.contains(&reason) {
+            text = format!("{text}: {reason}");
+        }
+        cause = error.source();
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_client_can_be_made() {
+        assert!(client().is_ok());
+        assert!(tls_with(Some("/gone".as_ref())).is_ok());
+    }
+
+    #[test]
+    fn a_file_without_certificates_adds_none() {
+        assert_eq!(extra_certificates("/gone".as_ref()), []);
+        assert_eq!(extra_certificates("Cargo.toml".as_ref()), []);
+    }
+
+    #[tokio::test]
+    async fn an_error_says_what_caused_it() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        drop(listener);
+        let error = client().unwrap().get(url).send().await.unwrap_err();
+        let text = because(&error);
+        assert!(text.to_lowercase().contains("refused"), "{text}");
+    }
+}

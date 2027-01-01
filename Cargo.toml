@@ -11,11 +11,21 @@ repository = "https://github.com/agentrq/acp-gateway"
 publish = false
 
 [workspace.dependencies]
+dunce = "1.0.5"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
-serde_json = { version = "1.0.158", features = ["preserve_order"] }
+# TLS is rustls with its own default cryptography. The assembly it needs on
+# Windows comes with it, so no platform needs more tools to build.
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["prebuilt-nasm"] }
+reqwest = { version = "0.13.6", default-features = false, features = ["http2", "json", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "prefer-post-quantum", "std", "tls12"] }
+rustls-native-certs = "0.8"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.158", features = ["preserve_order", "raw_value"] }
 tempfile = "3.27.0"
 tokio = { version = "1.55.1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-tungstenite = "0.30.0"
+url = "2.5.9"
+webpki-roots = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -35,3 +45,9 @@ module_name_repetitions = "allow"
 must_use_candidate = "allow"
 too_many_lines = "allow"
 unwrap_used = "warn"
+
+# The gateway runs all day beside its agent: small in memory, small to download.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
