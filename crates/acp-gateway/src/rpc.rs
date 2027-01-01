@@ -498,12 +498,12 @@ mod tests {
         );
 
         let adapted = prepare_session(&message(frame), "/", &[], |server| {
-            Some(json!({ "was": server["name"] }))
+            (server["name"] != "extra").then(|| json!({ "was": server["name"] }))
         })
         .unwrap();
         assert_eq!(
             parse(&adapted)["params"]["mcpServers"],
-            json!([{ "was": "workspace" }, { "was": "extra" }])
+            json!([{ "was": "workspace" }])
         );
     }
 

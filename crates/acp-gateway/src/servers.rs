@@ -41,15 +41,15 @@ impl Handover {
     }
 
     /// One of AgentRQ's own servers, under the same rule.
-    pub fn theirs(&self, server: Value) -> Value {
+    pub fn theirs(&self, server: Value) -> Option<Value> {
         let text = |name: &str| server.get(name).and_then(Value::as_str);
         let transport = match text("type") {
             Some("http") => Transport::Http,
             Some("sse") => Transport::Sse,
-            _ => return server,
+            _ => return Some(server),
         };
         let Some(url) = text("url") else {
-            return server;
+            return Some(server);
         };
         let headers = server
             .get("headers")
@@ -67,7 +67,7 @@ impl Handover {
             headers: headers.collect(),
             ..McpServer::default()
         };
-        self.hand_over(&read).unwrap_or(server)
+        self.hand_over(&read)
     }
 
     /// Nothing for a server the agent refuses, when it is not bridged: with it
@@ -199,23 +199,20 @@ mod tests {
     #[test]
     fn agentrqs_own_servers_follow_the_same_rule() {
         let bridge = to(true, json!({ "sse": true }));
-        assert_eq!(bridge.theirs(as_it_is("http")), bridged("http"));
-        assert_eq!(bridge.theirs(as_it_is("sse")), as_it_is("sse"));
+        assert_eq!(bridge.theirs(as_it_is("http")), Some(bridged("http")));
+        assert_eq!(bridge.theirs(as_it_is("sse")), Some(as_it_is("sse")));
         let refused = to(false, json!({ "http": false }));
-        assert_eq!(
-            refused.theirs(as_it_is("http")),
-            as_it_is("http"),
-            "AgentRQ asked for it"
-        );
+        assert_eq!(refused.theirs(as_it_is("http")), None);
         for other in [
             json!({ "name": "files", "command": "x" }),
             json!({ "type": "http" }),
             json!(null),
         ] {
-            assert_eq!(bridge.theirs(other.clone()), other);
+            assert_eq!(bridge.theirs(other.clone()), Some(other));
         }
-        let bare =
-            bridge.theirs(json!({ "type": "http", "url": "u", "headers": [{ "name": "A" }, 1] }));
+        let bare = bridge
+            .theirs(json!({ "type": "http", "url": "u", "headers": [{ "name": "A" }, 1] }))
+            .unwrap();
         assert_eq!(
             (&bare["name"], &bare["env"][2]["value"]),
             (&json!(""), &json!("{}"))
