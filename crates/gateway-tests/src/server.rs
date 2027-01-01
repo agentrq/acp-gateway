@@ -59,6 +59,8 @@ impl Server {
         let served = Arc::clone(&rules);
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
+                // Or small frames wait for each other, and the gateway looks slow.
+                let _ = socket.set_nodelay(true);
                 tokio::spawn(serve(
                     socket,
                     Arc::clone(&served),

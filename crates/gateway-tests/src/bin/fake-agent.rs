@@ -6,6 +6,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::process::exit;
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -14,6 +15,7 @@ use serde_json::{Map, Value, json};
 fn main() {
     let addr = std::env::var("FAKE_AGENT_ADDR").expect("FAKE_AGENT_ADDR names the test");
     let socket = TcpStream::connect(addr).expect("the test is listening");
+    let _ = socket.set_nodelay(true);
     let orders = BufReader::new(socket.try_clone().expect("a second handle"));
     let report = Arc::new(Mutex::new(socket));
 
@@ -38,8 +40,18 @@ fn main() {
         tell(&hears, &json!({ "stdinClosed": true }));
     });
 
-    for order in orders.lines() {
-        let Ok(order) = order else { break };
+    // Taken at once, even while nobody reads what it writes: orders left in a
+    // full socket may come many seconds late once there is room again.
+    let (taken, orders_taken) = channel();
+    thread::spawn(move || {
+        for order in orders.lines() {
+            let Ok(order) = order else { break };
+            if taken.send(order).is_err() {
+                break;
+            }
+        }
+    });
+    for order in orders_taken {
         let order: Value = serde_json::from_str(&order).expect("an order is JSON");
         if let Some(text) = order["stdout"].as_str() {
             let mut out = std::io::stdout().lock();
