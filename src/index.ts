@@ -13,7 +13,7 @@
 import { spawn } from "node:child_process";
 import { Writable, Readable } from "node:stream";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { constants, tmpdir } from "node:os";
 import * as path from "node:path";
 import * as acp from "@agentclientprotocol/sdk";
 
@@ -344,6 +344,32 @@ export function spawnArgsFor(
   return [escapeCmdCommand(command), args.map((arg) => quoteForCmd(arg, doubleEscape))];
 }
 
+/** The agents of one-shot commands that are running now. */
+const runningAgents = new Set<ReturnType<typeof spawn>>();
+
+/**
+ * Ends `child` when the gateway itself is told to end, which would otherwise
+ * leave behind an agent that does not mind its stdin being closed.
+ */
+function endWithGateway(child: ReturnType<typeof spawn>): void {
+  if (runningAgents.size === 0) {
+    for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const) process.on(signal, endAgentsAndExit);
+  }
+  runningAgents.add(child);
+  const gone = () => {
+    runningAgents.delete(child);
+    if (runningAgents.size > 0) return;
+    for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const) process.off(signal, endAgentsAndExit);
+  };
+  child.once("exit", gone);
+  child.once("error", gone);
+}
+
+function endAgentsAndExit(signal: NodeJS.Signals): void {
+  for (const child of runningAgents) terminateAgentProcess(child);
+  process.exit(128 + constants.signals[signal]);
+}
+
 /**
  * Whether an agent process ended badly. A clean exit, or one of the signals
  * the gateway itself ends agents with, is routine and not worth printing.
@@ -397,6 +423,7 @@ export async function openAgentConnection({
     shell: needsShell(target),
     ...(cwd === undefined ? {} : { cwd }),
   });
+  endWithGateway(agentProcess);
   const agentStderr = followAgentStderr(agentProcess.stderr);
 
   const acpClient = new LocalACPClient({
@@ -472,6 +499,7 @@ export async function openAgentConnection({
     // is ever reported, so its own explanation is shown here.
     await lastWords();
     showAgentStderr(agentStderr());
+    terminateAgentProcess(agentProcess);
     throw err;
   });
 
@@ -1088,10 +1116,12 @@ export function makeIsolatedDir(): { dir: string; remove: () => void } {
  * so never pass it for a session in a workspace: that trust is the person's.
  */
 export function trustIsolatedDir(acpCmdArgs: string[]): string[] {
-  const [cmd, ...args] = acpCmdArgs;
+  const [given, ...args] = acpCmdArgs;
+  // A path to the program goes from the directory the gateway was started in.
+  const cmd = isPathLike(given, process.platform) ? path.resolve(given) : given;
   // Either separator: the registry's Windows command has backslashes.
   const program = cmd.split(/[\\/]/).pop()!;
-  return /^cursor-agent(\.(cmd|exe))?$/i.test(program) ? [cmd, "--trust", ...args] : acpCmdArgs;
+  return /^cursor-agent(\.(cmd|exe))?$/i.test(program) ? [cmd, "--trust", ...args] : [cmd, ...args];
 }
 
 /**

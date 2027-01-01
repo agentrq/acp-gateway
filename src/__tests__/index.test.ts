@@ -51,7 +51,11 @@ import { AgentNotInstalled } from "../agentInstall.js";
 import type { McpServerConfig } from "../config.js";
 
 // Real emitters so the agent-process lifecycle handlers can be exercised.
-const { spawnedAgents } = vi.hoisted(() => ({ spawnedAgents: [] as any[] }));
+const { spawnedAgents, everyAgent } = vi.hoisted(() => ({
+  spawnedAgents: [] as any[],
+  /** Those of earlier tests as well. */
+  everyAgent: [] as any[],
+}));
 
 vi.mock("node:child_process", async () => {
   const { EventEmitter } = await import("node:events");
@@ -64,6 +68,7 @@ vi.mock("node:child_process", async () => {
       child.stderr = new PassThrough();
       child.kill = vi.fn();
       spawnedAgents.push(child);
+      everyAgent.push(child);
       return child;
     }),
   };
@@ -127,6 +132,36 @@ describe("index", () => {
           }),
         }),
       );
+    });
+
+    it("ends an agent that refuses the handshake", async () => {
+      vi.mocked(acp.ClientSideConnection).mockImplementationOnce(function () {
+        return { initialize: vi.fn().mockRejectedValue(new Error("No licence")) } as any;
+      } as any);
+
+      await expect(openAgentConnection({ acpCmdArgs: ["node", "agent.js"], label: "refuses" })).rejects.toThrow("No licence");
+      expect(spawnedAgents.at(-1)!.kill).toHaveBeenCalled();
+    });
+
+    it("ends its agents when the gateway is told to end, and listens only while one runs", async () => {
+      const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+      const allGone = () => everyAgent.forEach((agent) => agent.emit("exit", 0, null));
+      allGone();
+      const before = process.listenerCount("SIGTERM");
+      const open = (label: string) => openAgentConnection({ acpCmdArgs: ["node", "agent.js"], label });
+      await open("first");
+      await open("second");
+      const [first, second] = spawnedAgents.slice(-2);
+      const listener = process.listeners("SIGTERM").at(-1) as (signal: string) => void;
+      listener("SIGTERM");
+      expect(first.kill).toHaveBeenCalled();
+      expect(second.kill).toHaveBeenCalled();
+      expect(exit).toHaveBeenCalledWith(143);
+      exit.mockRestore();
+      first.emit("exit", 0, null);
+      expect(process.listenerCount("SIGTERM")).toBe(before + 1);
+      second.emit("exit", 0, null);
+      expect(process.listenerCount("SIGTERM")).toBe(before);
     });
 
     it("spawns an ordinary agent command directly", async () => {
@@ -1321,6 +1356,10 @@ describe("index", () => {
       "cursor-agent.exe",
     ])("should have Cursor trust the directory, run as %s", (cmd) => {
       expect(trustIsolatedDir([cmd, "acp"])).toEqual([cmd, "--trust", "acp"]);
+    });
+
+    it("should find a program named by a relative path from the directory it is run in", () => {
+      expect(trustIsolatedDir(["./my-agent", "./config"])).toEqual([path.resolve("./my-agent"), "./config"]);
     });
 
     it.each(["gemini", "npx", "/opt/cursor-agent/other", "my-cursor-agent"])(
