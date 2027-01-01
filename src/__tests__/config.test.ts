@@ -52,9 +52,9 @@ describe("config", () => {
     it("reads the address of a socket as the one on the web, for the agent uses that too", () => {
       vi.mocked(resolve).mockImplementation((...args: string[]) => args.join("/"));
       vi.mocked(readFileSync).mockReturnValue(JSON.stringify({
-        mcpServers: { a: { url: "wss://h/mcp?token=t" }, b: { url: " WS://h" }, c: { url: "https://h" } },
+        mcpServers: { a: { url: "wss://h/mcp?token=t" }, b: { url: " WS://h" }, c: { url: " https://h " } },
       }));
-      expect(loadMcpConfig("/dummy").map((s) => s.url)).toEqual(["https://h/mcp?token=t", "http://h", "https://h"]);
+      expect(loadMcpConfig("/dummy").map((s) => s.url)).toEqual(["https://h/mcp?token=t", "http://h", " https://h "]);
     });
 
     it("should pass an sse server through as its own transport", () => {

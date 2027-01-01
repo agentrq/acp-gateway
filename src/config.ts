@@ -194,9 +194,12 @@ function canonical(file: string): string {
   }
 }
 
-/** A server's address on the web, which may be written as the socket AgentRQ opens there. */
+/**
+ * A server's address on the web, which may be written as the socket AgentRQ
+ * opens there. Any other stays as it was written: saved logins go by it.
+ */
 function webUrl(url: string | undefined): string | undefined {
-  return typeof url === "string" ? url.trim().replace(/^ws(s?):/i, "http$1:") : url;
+  return typeof url === "string" ? url.replace(/^\s*ws(s?):/i, "http$1:") : url;
 }
 
 /**
