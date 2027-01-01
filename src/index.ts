@@ -10,7 +10,7 @@
  * agent here, with no workspace involved.
  */
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { Writable, Readable } from "node:stream";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -183,6 +183,26 @@ export function terminateAgentProcess(
 }
 
 /**
+ * [terminateAgentProcess] for a gateway about to exit, which on Windows takes
+ * both the wrapper and a taskkill it did not wait for along with it, and the
+ * agent would be left.
+ */
+export function terminateAgentNow(
+  child: { pid?: number; exitCode?: number | null; signalCode?: string | null; kill: () => unknown },
+  platform: string = process.platform,
+  run?: typeof spawnSync,
+): void {
+  // Once it has exited its pid may be another program's.
+  if ((child.exitCode ?? child.signalCode ?? null) !== null) return;
+  if (platform === "win32" && child.pid !== undefined) {
+    const args = ["/pid", String(child.pid), "/T", "/F"];
+    const { error } = (run ?? spawnSync)("taskkill", args, { stdio: "ignore", timeout: 5000 });
+    if (!error) return;
+  }
+  child.kill();
+}
+
+/**
  * The suffixes a bare Windows command may be found under.
  *
  * PATHEXT lists what the shell will append to a name that has no suffix. A
@@ -344,6 +364,51 @@ export function spawnArgsFor(
   return [escapeCmdCommand(command), args.map((arg) => quoteForCmd(arg, doubleEscape))];
 }
 
+/** The agents and sign-in programs of one-shot commands that are running now. */
+const runningAgents = new Map<ReturnType<typeof spawn>, (() => void) | undefined>();
+
+/**
+ * Ends `child` when the gateway itself is told to end, which would otherwise
+ * leave behind an agent that does not mind its stdin being closed. `after` is
+ * called then, once it has been told to end.
+ */
+export function endWithGateway(child: ReturnType<typeof spawn>, after?: () => void): void {
+  if (runningAgents.size === 0) {
+    // Ahead of a running bridge's listener, which exits at once.
+    for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const) process.prependListener(signal, endAgentsAndExit);
+  }
+  runningAgents.set(child, after);
+  const gone = () => {
+    runningAgents.delete(child);
+    if (runningAgents.size === 0) stopListening();
+  };
+  child.once("exit", gone);
+  child.once("error", gone);
+}
+
+function endAgentsAndExit(signal: NodeJS.Signals): void {
+  for (const [child, after] of runningAgents) {
+    terminateAgentNow(child);
+    after?.();
+  }
+  stopListening();
+  // A question may have the terminal take keys rather than lines. Only a
+  // terminal has this, and nothing else puts it back from here on.
+  try {
+    process.stdin.setRawMode?.(false);
+  } catch {
+    // The terminal is gone, which may be what the signal says.
+  }
+  // Ended by the signal itself: a shell script goes on after a command that
+  // only exits with a code of its own.
+  // While a running bridge signs in, its own listener sees to the rest.
+  if (process.listenerCount(signal) === 0) process.kill(process.pid, signal);
+}
+
+function stopListening(): void {
+  for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const) process.off(signal, endAgentsAndExit);
+}
+
 /**
  * Whether an agent process ended badly. A clean exit, or one of the signals
  * the gateway itself ends agents with, is routine and not worth printing.
@@ -397,6 +462,7 @@ export async function openAgentConnection({
     shell: needsShell(target),
     ...(cwd === undefined ? {} : { cwd }),
   });
+  endWithGateway(agentProcess);
   const agentStderr = followAgentStderr(agentProcess.stderr);
 
   const acpClient = new LocalACPClient({
@@ -472,6 +538,7 @@ export async function openAgentConnection({
     // is ever reported, so its own explanation is shown here.
     await lastWords();
     showAgentStderr(agentStderr());
+    terminateAgentNow(agentProcess);
     throw err;
   });
 
@@ -574,7 +641,7 @@ export async function verifyLogin(
       refusal = err;
     } finally {
       agent?.acpClient?.dispose?.();
-      if (agent) terminateAgentProcess(agent.process);
+      if (agent) terminateAgentNow(agent.process);
       isolated.remove();
     }
     if (refusal === undefined) return announceLogin(method);
@@ -1088,10 +1155,12 @@ export function makeIsolatedDir(): { dir: string; remove: () => void } {
  * so never pass it for a session in a workspace: that trust is the person's.
  */
 export function trustIsolatedDir(acpCmdArgs: string[]): string[] {
-  const [cmd, ...args] = acpCmdArgs;
+  const [given, ...args] = acpCmdArgs;
+  // A path to the program goes from the directory the gateway was started in.
+  const cmd = isPathLike(given, process.platform) ? path.resolve(given) : given;
   // Either separator: the registry's Windows command has backslashes.
   const program = cmd.split(/[\\/]/).pop()!;
-  return /^cursor-agent(\.(cmd|exe))?$/i.test(program) ? [cmd, "--trust", ...args] : acpCmdArgs;
+  return /^cursor-agent(\.(cmd|exe))?$/i.test(program) ? [cmd, "--trust", ...args] : [cmd, ...args];
 }
 
 /**
@@ -1272,7 +1341,7 @@ export async function runAgentCommand(
     throw err;
   } finally {
     agent.acpClient?.dispose?.();
-    terminateAgentProcess(agent.process);
+    terminateAgentNow(agent.process);
     isolated?.remove();
   }
 }

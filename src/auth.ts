@@ -8,12 +8,12 @@
  * See https://agentclientprotocol.com/protocol/v1/authentication
  */
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import * as path from "node:path";
 import { createInterface } from "node:readline/promises";
 import type * as acp from "@agentclientprotocol/sdk";
-import { needsShell, spawnArgsFor, spawnTarget } from "./index.js";
+import { endWithGateway, needsShell, spawnArgsFor, spawnTarget } from "./index.js";
 import { AGENT_STDERR_TAIL_LENGTH, debug, showingAgentStderr } from "./log.js";
 
 /** JSON-RPC code ACP reserves for "the user must authenticate first". */
@@ -472,6 +472,22 @@ export async function runCliLogin(words: string[], launch: AgentLaunch): Promise
 }
 
 /**
+ * Remembers how the terminal is set, for a program that is ended while it
+ * reads single keys: the shell would be left without echo. Gives back what
+ * puts it right, where there is such a terminal.
+ */
+export function keepTerminal(
+  isTTY: boolean = process.stdin.isTTY,
+  platform: string = process.platform,
+  run: typeof spawnSync = spawnSync,
+): (() => void) | undefined {
+  if (!isTTY || platform === "win32") return undefined;
+  const saved = run("stty", ["-g"], { stdio: ["inherit", "pipe", "ignore"], encoding: "utf8" }).stdout?.trim();
+  if (!saved) return undefined;
+  return () => void run("stty", [saved], { stdio: ["inherit", "ignore", "ignore"] });
+}
+
+/**
  * Runs a `terminal` login by re-launching the configured agent interactively.
  *
  * The protocol has the client reproduce its own agent invocation with the
@@ -491,12 +507,16 @@ export async function runTerminalAuth(
       `[auth] Complete the login in your terminal; the gateway resumes when it exits.`,
   );
 
+  const restoreTerminal = keepTerminal();
   const target = spawnTarget(launch.command);
   const child = spawn(...spawnArgsFor(target, args), {
     stdio: "inherit",
     shell: needsShell(target),
     env: { ...process.env, ...launch.env, ...extraEnv } as NodeJS.ProcessEnv,
   });
+
+  // Left running, it would go on taking what is typed in the shell.
+  endWithGateway(child, restoreTerminal);
 
   await new Promise<void>((resolve, reject) => {
     child.on("error", (err: Error) =>
