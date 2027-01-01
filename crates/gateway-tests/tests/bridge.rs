@@ -220,14 +220,21 @@ async fn acknowledges_each_64_frames_and_otherwise_within_a_second() {
     let (_server, mut connection, _gateway, _agent) = bridged().await;
     connection.send("{}").await;
     assert_eq!(connection.told("ack").await["received"], 1);
-    for _ in 0..64 {
-        connection.send("{}").await;
+    // By the clock alone, every burst but the first would wait a whole second.
+    let started = std::time::Instant::now();
+    for burst in 1..=10 {
+        for _ in 0..64 {
+            connection.send("{}").await;
+        }
+        let all = 1 + 64 * burst;
+        let mut received = 0;
+        while received < all {
+            received = connection.told("ack").await["received"].as_u64().unwrap();
+        }
+        assert_eq!(received, all);
     }
-    let mut received = 0;
-    while received < 65 {
-        received = connection.told("ack").await["received"].as_u64().unwrap();
-    }
-    assert_eq!(received, 65);
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
 }
 
 #[tokio::test]

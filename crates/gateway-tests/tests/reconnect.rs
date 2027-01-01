@@ -3,7 +3,7 @@
 mod common;
 
 use common::{bridged, connect, handshake, open_session, ready, turn};
-use gateway_tests::{Agent, Connection, Gateway, Server, Workspace, fake_agent};
+use gateway_tests::{Agent, Connection, Frame, Gateway, Server, Workspace, fake_agent};
 use serde_json::{Value, json};
 
 /// Starts a turn of task `t1` in session `s1`, and returns the prompt as the agent got it.
@@ -19,6 +19,14 @@ async fn start_turn(connection: &mut Connection, agent: &mut Agent) -> Value {
 /// what the agent writes to its other output, or with what AgentRQ says.
 async fn settle() {
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+}
+
+/// The turn a new connection is offered, before anything else is sent there.
+async fn offered(connection: &mut Connection) -> Value {
+    match connection.frame().await {
+        Frame::Control(offer) if offer["agentrqBridge"] == "turn" => offer,
+        other => panic!("expected the running turn first, got {other:?}"),
+    }
 }
 
 fn chunk(session: &str, text: &str) -> Value {
@@ -255,13 +263,13 @@ async fn hands_the_running_turn_to_a_new_connection() {
     connection
         .control(json!({ "agentrqBridge": "welcome", "connectionId": "c2", "resumed": false }))
         .await;
-    let offer = connection.told("turn").await;
+    let offer = offered(&mut connection).await;
     assert_eq!(offer["connectionId"], "c1");
     assert_eq!(
         (&offer["taskId"], &offer["turn"], &offer["sessionId"]),
         (&json!("t1"), &json!("turn-1"), &json!("s1"))
     );
-    assert!(offer["session"]["modes"]["currentModeId"].is_string());
+    assert_eq!(offer["session"]["modes"]["currentModeId"], "code");
 
     connection
         .control(json!({ "agentrqBridge": "turn", "accepted": true }))
@@ -277,7 +285,6 @@ async fn hands_the_running_turn_to_a_new_connection() {
         }
         replayed.push(message);
     }
-    replayed.retain(|m| m["params"]["update"]["sessionUpdate"] != "current_mode_update");
     assert_eq!(
         replayed,
         [
@@ -317,7 +324,7 @@ async fn a_turn_that_ended_meanwhile_is_handed_over_with_its_answer() {
     connection
         .control(json!({ "agentrqBridge": "welcome", "connectionId": "c2", "resumed": false }))
         .await;
-    assert_eq!(connection.told("turn").await["turn"], "turn-1");
+    assert_eq!(offered(&mut connection).await["turn"], "turn-1");
     connection
         .control(json!({ "agentrqBridge": "turn", "accepted": true }))
         .await;
@@ -332,7 +339,7 @@ async fn a_taken_turn_can_still_be_cancelled() {
     let prompt = start_turn(&mut connection, &mut agent).await;
     connection.cut();
     let mut connection = server.welcome("c2").await;
-    connection.told("turn").await;
+    offered(&mut connection).await;
     connection
         .control(json!({ "agentrqBridge": "turn", "accepted": true }))
         .await;
@@ -354,7 +361,7 @@ async fn a_turn_nobody_takes_is_cancelled() {
     connection.message().await;
     connection.cut();
     let mut connection = server.welcome("c2").await;
-    connection.told("turn").await;
+    offered(&mut connection).await;
     connection
         .control(json!({ "agentrqBridge": "turn", "accepted": false }))
         .await;
