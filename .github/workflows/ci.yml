@@ -44,7 +44,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest, windows-11-arm]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -60,6 +60,6 @@ jobs:
       - run: cargo test --package acp-gateway --locked
       - run: cargo test --package gateway-tests --locked --no-fail-fast
       # What the Rust gateway can do so far.
-      - run: cargo test --package gateway-tests --locked --test bridge --test reconnect --test cli --no-fail-fast -- --skip refuses_an_agent_it_cannot_run
+      - run: cargo test --package gateway-tests --locked --test bridge --test reconnect --test cli --test agent_commands --test at_a_terminal --no-fail-fast -- --skip refuses_an_agent_it_cannot_run
         env:
           GATEWAY_UNDER_TEST: ${{ github.workspace }}/target/debug/acp-gateway${{ runner.os == 'Windows' && '.exe' || '' }}

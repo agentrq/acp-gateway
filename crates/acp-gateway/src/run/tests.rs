@@ -379,7 +379,7 @@ mod process {
             all(&mut process).await,
             [r#"Exited(None, Some("SIGKILL"))"#]
         );
-        assert_eq!(super::super::process::signal_name(64), "SIG64");
+        assert_eq!(crate::process::signal_name(64), "SIG64");
     }
 
     #[tokio::test]

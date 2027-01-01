@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+agent-client-protocol.workspace = true
 aws-lc-rs.workspace = true
 dunce.workspace = true
 futures-util.workspace = true

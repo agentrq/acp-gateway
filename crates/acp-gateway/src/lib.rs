@@ -3,6 +3,10 @@
 //! The agent's ACP messages go to `AgentRQ` over a WebSocket, and `AgentRQ`'s to
 //! the agent. The gateway itself reads as little of them as it can.
 
+pub mod agent;
+pub mod agent_info;
+pub mod ask;
+pub mod auth;
 pub mod bridge;
 pub mod commands;
 pub mod config;
@@ -13,7 +17,10 @@ pub mod json;
 pub mod launch;
 pub mod lines;
 pub mod log;
+pub mod models;
 pub mod options;
+mod process;
+mod prompt;
 pub mod registry;
 pub mod replay;
 pub mod rpc;
@@ -31,6 +38,11 @@ use crate::registry::Registry;
 static PACKAGE: LazyLock<serde_json::Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../../package.json")).unwrap_or_default()
 });
+
+/// What the gateway calls itself.
+pub fn name() -> &'static str {
+    PACKAGE["name"].as_str().unwrap_or_default()
+}
 
 /// The gateway's version.
 pub fn version() -> &'static str {
@@ -103,14 +115,15 @@ async fn carry_out(options: &Options, folder: &Path) -> Result<u8, String> {
         return Ok(1);
     }
     if !options.json && (options.command == Command::Run || options.verbose) {
-        log::print(&format!(
-            "Starting [acp-gateway] {} v{}",
-            PACKAGE["name"].as_str().unwrap_or_default(),
-            version()
-        ));
+        log::print(&format!("Starting [acp-gateway] {} v{}", name(), version()));
     }
     if options.command.needs_no_workspace() {
-        return Err(not_yet("asking the agent about itself"));
+        let launch = launch::Launch {
+            command: command(options)?,
+            env: Vec::new(),
+            folder: folder.to_owned(),
+        };
+        return ask::run(options, &launch).await.map(|()| 0);
     }
     let servers = config::load(folder, options.mcp_json.as_deref())?;
     let workspace = config::workspace(&servers)?;
@@ -124,17 +137,22 @@ async fn carry_out(options: &Options, folder: &Path) -> Result<u8, String> {
             given.unwrap_or(url)
         )
     })?;
+    let launch = launch::Launch {
+        command: command(options)?,
+        env: workspace.env.clone(),
+        folder: folder.to_owned(),
+    };
+    Ok(run::run(settings(options, folder, endpoint, token, &servers), launch).await)
+}
+
+/// The command that starts the agent, once it is known that it can run.
+fn command(options: &Options) -> Result<Vec<String>, String> {
     let program = options.agent_command.first();
     let Some(program) = program.filter(|_| options.agent.is_none()) else {
         return Err(not_yet("running an agent of the registry"));
     };
     launch::check(program, false)?;
-    let launch = launch::Launch {
-        command: options.agent_command.clone(),
-        env: workspace.env.clone(),
-        folder: folder.to_owned(),
-    };
-    Ok(run::run(settings(options, folder, endpoint, token, &servers), launch).await)
+    Ok(options.agent_command.clone())
 }
 
 /// What the bridge runs with.

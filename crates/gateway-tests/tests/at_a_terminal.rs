@@ -1,0 +1,349 @@
+//! Signing an agent in with someone at the terminal.
+#![cfg(unix)]
+#![allow(clippy::unwrap_used)]
+
+use gateway_tests::{Agent, Finished, Gateway, Workspace, within};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpListener;
+
+const PROMPT: &str = "[auth] Press Enter once you have finished signing in: ";
+const PASTE: &str = "[auth] Address the browser ended up on: ";
+
+/// Starts `args` at a terminal with an agent that knows these ways to sign in.
+async fn start(args: &[&str], methods: Value) -> (Gateway, Agent) {
+    let mut gateway = Gateway::at_terminal(&Workspace::empty(), args).await;
+    let agent = greet(&mut gateway, methods).await;
+    (gateway, agent)
+}
+
+/// Takes the gateway's next agent as far as its first request.
+async fn greet(gateway: &mut Gateway, methods: Value) -> Agent {
+    let mut agent = gateway.agent().await;
+    let request = agent.expect("initialize").await;
+    let said = &request["params"]["clientCapabilities"];
+    assert_eq!(said["auth"], json!({ "terminal": true }));
+    let answer = json!({ "protocolVersion": 1, "authMethods": methods });
+    agent.answer(&request, answer).await;
+    agent
+}
+
+/// The check at the end of every sign-in: a new agent that accepts a session.
+async fn accept(mut gateway: Gateway) -> Finished {
+    let mut agent = greet(&mut gateway, json!([])).await;
+    let request = agent.expect("session/new").await;
+    agent.answer(&request, json!({ "sessionId": "s" })).await;
+    agent.gone().await;
+    let finished = gateway.finish().await;
+    assert_eq!(finished.code, Some(0), "{}", finished.stderr);
+    finished
+}
+
+async fn refuse(agent: &mut Agent, request: &Value, message: &str) {
+    let error = json!({ "code": -32000, "message": message });
+    agent
+        .say(json!({ "jsonrpc": "2.0", "id": request["id"], "error": error }))
+        .await;
+}
+
+fn browser() -> Value {
+    json!([{ "id": "browser", "name": "Browser" }])
+}
+
+#[tokio::test]
+async fn a_terminal_sign_in_is_chosen_and_has_the_terminal() {
+    let methods = json!([
+        { "id": "browser", "name": "Browser" },
+        { "id": "tty", "name": "Terminal", "type": "terminal", "args": ["--sign-in"], "env": { "HOW": "here" } },
+    ]);
+    let (mut gateway, mut agent) = start(&["--login"], methods).await;
+    gateway.says("  2. Terminal (tty) [terminal login]").await;
+    gateway
+        .says("[auth] Choose a method [1-2, default 1]: ")
+        .await;
+    gateway.type_("3\r");
+    gateway
+        .says("[auth] \"3\" is not one of the listed methods.\n[auth] Choose")
+        .await;
+    gateway.type_("2\r");
+    let mut login = gateway.agent().await;
+    assert_eq!(login.args, ["--sign-in"]);
+    assert_eq!(login.env("HOW"), Some("here"));
+    gateway.type_("my name\n");
+    assert_eq!(login.line().await, "my name");
+    login.complain("Welcome").await;
+    gateway.says("Welcome").await;
+    login.exit(0).await;
+    agent.gone().await;
+    let finished = accept(gateway).await;
+    let said = "[auth] Logged in with \"Terminal\" (tty): the agent accepts a session.";
+    assert!(finished.stderr.contains(said), "{}", finished.stderr);
+}
+
+#[tokio::test]
+async fn a_terminal_sign_in_that_fails_says_so() {
+    let methods = json!([{ "id": "tty", "name": "Terminal", "type": "terminal" }]);
+    let (gateway, mut agent) = start(&["--login"], methods).await;
+    let mut gateway = gateway;
+    gateway.agent().await.exit(3).await;
+    agent.gone().await;
+    let finished = gateway.finish().await;
+    assert_eq!(finished.code, Some(1));
+    for said in [
+        "Terminal login \"tty\" failed (",
+        "run the same --login again",
+    ] {
+        assert!(finished.stderr.contains(said), "{}", finished.stderr);
+    }
+}
+
+#[tokio::test]
+async fn giving_up_the_choice_ends_it() {
+    let methods = json!([{ "id": "a", "name": "A" }, { "id": "b", "name": "B" }]);
+    let (mut gateway, mut agent) = start(&["--login"], methods).await;
+    gateway.says("Choose a method").await;
+    for answer in ["c", "0"] {
+        gateway.type_(&format!("{answer}\r"));
+        let refused = format!("\"{answer}\" is not one of the listed methods.\n[auth] Choose");
+        gateway.says(&refused).await;
+    }
+    gateway.type_("3\r");
+    agent.gone().await;
+    let finished = gateway.finish().await;
+    assert_eq!(finished.code, Some(1));
+    assert!(
+        finished.stderr.contains("No usable authentication method."),
+        "{}",
+        finished.stderr
+    );
+}
+
+#[tokio::test]
+async fn an_empty_answer_takes_the_first() {
+    let methods = json!([{ "id": "a", "name": "A" }, { "id": "b", "name": "B" }]);
+    let (mut gateway, mut agent) = start(&["--login"], methods).await;
+    gateway.says("default 1]: ").await;
+    gateway.type_("\r");
+    let request = agent.expect("authenticate").await;
+    assert_eq!(request["params"]["methodId"], "a");
+    agent.answer(&request, json!({})).await;
+    agent.gone().await;
+    accept(gateway).await;
+}
+
+/// A server on this machine for a browser to come back to, and the line an
+/// agent shows that names it.
+async fn redirect() -> (TcpListener, String, String) {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = server.local_addr().unwrap().to_string();
+    let line = format!(
+        "Open https://sign.in/?client=x&redirect_uri=http%3A%2F%2F{}%2Fback&state=s",
+        address.replace(':', "%3A")
+    );
+    (server, address, line)
+}
+
+#[tokio::test]
+async fn a_browser_elsewhere_is_carried_back() {
+    let (server, address, line) = redirect().await;
+    let (mut gateway, mut agent) = start(&["--login"], browser()).await;
+    let request = agent.expect("authenticate").await;
+    agent.complain(&line).await;
+    gateway.says(PASTE).await;
+    gateway.type_("http://elsewhere.example/back?code=1\r");
+    gateway
+        .says(&format!(
+            "[auth] That is not an address on {address}/back with a code in it.\n{PASTE}"
+        ))
+        .await;
+    // Longer than a terminal takes as one line.
+    let code = "c".repeat(6000);
+    gateway.type_(&format!("http://{address}/back?code={code}&state=s\r"));
+    let (mut browser, _) = within("the redirect", server.accept()).await.unwrap();
+    let mut asked = Vec::new();
+    while !asked.ends_with(b"\r\n\r\n") {
+        asked.push(within("the request", browser.read_u8()).await.unwrap());
+    }
+    let asked = String::from_utf8(asked).unwrap();
+    assert!(
+        asked.starts_with(&format!("GET /back?code={code}&state=s HTTP/1.1\r\n")),
+        "{asked}"
+    );
+    let elsewhere =
+        "HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:1/\r\ncontent-length: 0\r\n\r\n";
+    browser.write_all(elsewhere.as_bytes()).await.unwrap();
+    gateway
+        .says("[auth] Handed the sign-in to the agent; waiting for it to finish.")
+        .await;
+    agent.answer(&request, json!({})).await;
+    agent.gone().await;
+    accept(gateway).await;
+}
+
+#[tokio::test]
+async fn a_browser_here_needs_no_help() {
+    let (server, address, line) = redirect().await;
+    let (mut gateway, mut agent) = start(&["--login"], browser()).await;
+    let request = agent.expect("authenticate").await;
+    agent.complain(&line).await;
+    gateway.says(PASTE).await;
+    agent.answer(&request, json!({})).await;
+    agent.gone().await;
+    accept(gateway).await;
+
+    // Whoever does not want to paste can go on without.
+    let (mut gateway, mut agent) = start(&["--login"], browser()).await;
+    let request = agent.expect("authenticate").await;
+    agent.complain(&line).await;
+    gateway.says(PASTE).await;
+    gateway.type_("\x03");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    agent.answer(&request, json!({})).await;
+    agent.gone().await;
+    accept(gateway).await;
+
+    // One that hangs up at once.
+    tokio::spawn(async move { while server.accept().await.is_ok() {} });
+    let (mut gateway, mut agent) = start(&["--login"], browser()).await;
+    let request = agent.expect("authenticate").await;
+    agent.complain(&line).await;
+    gateway.says(PASTE).await;
+    gateway.type_(&format!("http://{address}/back?code=1\r"));
+    gateway
+        .says(&format!("[auth] Could not reach the agent at {address} ("))
+        .await;
+    agent.answer(&request, json!({})).await;
+    agent.gone().await;
+    accept(gateway).await;
+}
+
+#[tokio::test]
+async fn a_page_to_sign_in_at_is_waited_for() {
+    let (mut gateway, mut agent) = start(&["--login"], browser()).await;
+    let request = agent.expect("authenticate").await;
+    for (id, keys, action) in [
+        ("a", "\r", "accept"),
+        ("b", "\x03", "cancel"),
+        ("c", "", "accept"),
+    ] {
+        let url = format!("https://sign.in/{id}");
+        let params = json!({ "mode": "url", "message": "Code 12-34", "url": url, "elicitationId": id, "requestId": request["id"] });
+        agent
+            .say(json!({ "jsonrpc": "2.0", "id": id, "method": "elicitation/create", "params": params }))
+            .await;
+        let said = gateway.says(&format!("    {url}\n\n{PROMPT}")).await;
+        assert!(
+            said.contains("[auth] Code 12-34\n[auth] Open this URL to continue:"),
+            "{said}"
+        );
+        if keys.is_empty() {
+            // One nobody waits for changes nothing.
+            for id in ["other", id] {
+                let params = json!({ "elicitationId": id });
+                agent
+                    .say(json!({ "jsonrpc": "2.0", "method": "elicitation/complete", "params": params }))
+                    .await;
+            }
+            gateway
+                .says("[auth] The agent reports this login as finished.")
+                .await;
+        }
+        gateway.type_(keys);
+        let answer = agent.message().await;
+        assert_eq!(
+            (&answer["id"], &answer["result"]),
+            (&json!(id), &json!({ "action": action }))
+        );
+    }
+    agent.answer(&request, json!({})).await;
+    agent.gone().await;
+    accept(gateway).await;
+}
+
+#[tokio::test]
+async fn the_command_a_method_names_runs_first() {
+    let methods = json!([{ "id": "cli", "name": "CLI", "description": "Run `fake-agent login` in the terminal" }]);
+    let (mut gateway, mut agent) = start(&["--login", "cli"], methods).await;
+    let mut login = gateway.agent().await;
+    assert_eq!(login.args, ["login"]);
+    login.exit(0).await;
+    let request = agent.expect("authenticate").await;
+    agent.answer(&request, json!({})).await;
+    agent.gone().await;
+    accept(gateway).await;
+}
+
+#[tokio::test]
+async fn the_command_a_refusal_names_runs_once() {
+    for accepted in [true, false] {
+        let (mut gateway, mut agent) = start(&["--login"], browser()).await;
+        let request = agent.expect("authenticate").await;
+        agent.answer(&request, json!({})).await;
+        agent.gone().await;
+        let mut second = greet(&mut gateway, json!([])).await;
+        let request = second.expect("session/new").await;
+        let refusal = "Authentication required: run `fake-agent login`";
+        refuse(&mut second, &request, refusal).await;
+        second.gone().await;
+        gateway.agent().await.exit(0).await;
+        if accepted {
+            accept(gateway).await;
+            continue;
+        }
+        let mut third = greet(&mut gateway, json!([])).await;
+        let request = third.expect("session/new").await;
+        refuse(&mut third, &request, refusal).await;
+        third.gone().await;
+        let finished = gateway.finish().await;
+        assert_eq!(finished.code, Some(1));
+        let said = format!("The agent still refuses to start a session after the login: {refusal}");
+        assert!(finished.stderr.contains(&said), "{}", finished.stderr);
+    }
+}
+
+#[tokio::test]
+async fn listing_models_says_why_it_still_cannot() {
+    let (gateway, mut agent) = start(&["--list-models"], browser()).await;
+    let request = agent.expect("session/new").await;
+    refuse(&mut agent, &request, "Authentication required").await;
+    let request = agent.expect("authenticate").await;
+    agent.answer(&request, json!({})).await;
+    let request = agent.expect("session/new").await;
+    refuse(&mut agent, &request, "Auth again").await;
+    agent.gone().await;
+    let finished = gateway.finish().await;
+    assert_eq!((finished.code, &*finished.stdout), (Some(1), ""));
+    assert!(
+        finished.stderr.contains("[acp-gateway] Auth again"),
+        "{}",
+        finished.stderr
+    );
+}
+
+#[tokio::test]
+async fn listing_models_signs_in_where_that_is_needed() {
+    for named in [false, true] {
+        let (mut gateway, mut agent) = start(&["--list-models"], browser()).await;
+        let request = agent.expect("session/new").await;
+        refuse(&mut agent, &request, "Authentication required").await;
+        let request = agent.expect("authenticate").await;
+        agent.answer(&request, json!({})).await;
+        let mut request = agent.expect("session/new").await;
+        if named {
+            refuse(&mut agent, &request, "Auth needed, run 'fake-agent login'").await;
+            gateway.agent().await.exit(0).await;
+            request = agent.expect("session/new").await;
+        }
+        agent.answer(&request, json!({ "sessionId": "s" })).await;
+        agent.gone().await;
+        let finished = gateway.finish().await;
+        assert_eq!(finished.code, Some(0), "{}", finished.stderr);
+        assert!(
+            finished
+                .stdout
+                .starts_with("No configurable models advertised by")
+        );
+        let said = "[auth] Logged in with \"Browser\" (browser): the agent accepts a session.";
+        assert!(finished.stderr.contains(said), "{}", finished.stderr);
+    }
+}

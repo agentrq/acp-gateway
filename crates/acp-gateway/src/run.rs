@@ -1,7 +1,6 @@
 //! Runs a [`Bridge`]: tells it what the agent, AgentRQ and the clock do, and
 //! does what it answers.
 
-mod process;
 mod signals;
 mod socket;
 
@@ -18,8 +17,8 @@ use crate::endpoint::preflight_url;
 use crate::http;
 use crate::launch::Launch;
 use crate::log::{debug, is_verbose, say};
+use crate::process::Process;
 
-use self::process::Process;
 use self::signals::Signals;
 use self::socket::Socket;
 

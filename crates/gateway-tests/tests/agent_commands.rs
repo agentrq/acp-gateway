@@ -226,10 +226,17 @@ async fn refuses_a_sign_in_it_cannot_do() {
             "key",
             "\"Key\" (key) is an API key: set API_KEY, ORG in the agent's environment, then start it again.",
         ),
+        (
+            "bare",
+            "\"Bare\" (bare) is an API key: set its variables in the agent's environment, then start it again.",
+        ),
     ] {
+        let mut known = methods();
+        let bare = json!({ "id": "bare", "name": "Bare", "type": "env_var" });
+        known.as_array_mut().unwrap().push(bare);
         let (gateway, agent) = ask(
             &["--login", method],
-            json!({ "protocolVersion": 1, "authMethods": methods() }),
+            json!({ "protocolVersion": 1, "authMethods": known }),
         )
         .await;
         let finished = end(gateway, agent).await;
@@ -277,4 +284,261 @@ async fn fails_when_the_agent_dies_at_once() {
     // whichever it sees first.
     assert_eq!((finished.code, &*finished.stdout), (Some(1), ""));
     assert_ne!(finished.stderr, "");
+}
+
+#[tokio::test]
+async fn refuses_what_it_has_nobody_to_ask() {
+    let (mut gateway, mut agent) = ask(
+        &["--login", "browser"],
+        json!({ "protocolVersion": 1, "authMethods": methods() }),
+    )
+    .await;
+    let request = agent.expect("authenticate").await;
+    for (method, params, answer) in [
+        (
+            "elicitation/create",
+            json!({ "mode": "url", "message": "Code 12", "url": "https://sign.in", "elicitationId": "e", "requestId": request["id"] }),
+            json!({ "action": "cancel" }),
+        ),
+        (
+            "elicitation/create",
+            json!({ "mode": "form", "message": "Your name?", "requestId": request["id"], "requestedSchema": { "type": "object", "properties": {} } }),
+            json!({ "action": "cancel" }),
+        ),
+        (
+            "session/request_permission",
+            json!({ "sessionId": "s", "toolCall": { "toolCallId": "t" }, "options": [] }),
+            json!({ "outcome": { "outcome": "cancelled" } }),
+        ),
+    ] {
+        agent
+            .say(json!({ "jsonrpc": "2.0", "id": 7, "method": method, "params": params }))
+            .await;
+        let said = agent.message().await;
+        assert_eq!(said["result"], answer, "{method}: {said}");
+    }
+    gateway.says("    https://sign.in\n").await;
+    gateway
+        .says("[acp] Cannot answer a \"form\" elicitation here, cancelling: Your name?")
+        .await;
+    let params = json!({ "sessionId": "s", "path": "/etc/passwd" });
+    agent
+        .say(json!({ "jsonrpc": "2.0", "id": 8, "method": "fs/read_text_file", "params": params }))
+        .await;
+    // No file is read for it. The TypeScript gateway answers with nothing.
+    let answer = agent.message().await;
+    assert_eq!(
+        (&answer["id"], &answer["result"]["content"]),
+        (&json!(8), &Value::Null)
+    );
+    agent
+        .say(json!({ "jsonrpc": "2.0", "id": request["id"], "error": { "code": -32603, "message": "No browser" } }))
+        .await;
+    let finished = end(gateway, agent).await;
+    assert_eq!(finished.code, Some(1));
+    assert!(
+        finished.stderr.contains("[acp-gateway] No browser"),
+        "{}",
+        finished.stderr
+    );
+}
+
+#[tokio::test]
+async fn a_sign_in_that_changed_nothing_is_an_error() {
+    let (mut gateway, mut agent) = ask(
+        &["--login"],
+        json!({ "protocolVersion": 1, "authMethods": methods() }),
+    )
+    .await;
+    let request = agent.expect("authenticate").await;
+    agent.answer(&request, json!({})).await;
+    agent.gone().await;
+    let mut second = gateway.agent().await;
+    let request = second.expect("initialize").await;
+    second
+        .answer(&request, json!({ "protocolVersion": 1 }))
+        .await;
+    let request = second.expect("session/new").await;
+    let error = json!({ "code": -32000, "message": "Authentication required", "data": { "details": "run `fake-agent login`" } });
+    second
+        .say(json!({ "jsonrpc": "2.0", "id": request["id"], "error": error }))
+        .await;
+    let finished = end(gateway, second).await;
+    assert_eq!(finished.code, Some(1));
+    let said = "The agent still refuses to start a session after the login: Authentication required: run `fake-agent login`. Run \"fake-agent login\" for this agent in a terminal, or this --login from one.";
+    assert!(finished.stderr.contains(said), "{}", finished.stderr);
+}
+
+#[tokio::test]
+async fn an_agent_without_models_may_take_providers() {
+    let said = json!({ "protocolVersion": 1, "agentCapabilities": { "providers": {} } });
+    let none = format!(
+        "No configurable models advertised by \"{}\".\n",
+        fake_agent()
+    );
+    let some = format!(
+        "Configurable providers for \"{}\":\n\n  * main (anthropic, openai)\n",
+        fake_agent()
+    );
+    for (providers, shown) in [
+        (
+            json!([{ "providerId": "main", "supported": ["anthropic", "openai"], "required": true }]),
+            some,
+        ),
+        (json!([]), none),
+    ] {
+        let (gateway, mut agent) = ask(&["--list-models"], said.clone()).await;
+        let request = agent.expect("session/new").await;
+        agent.answer(&request, json!({ "sessionId": "s" })).await;
+        let request = agent.expect("providers/list").await;
+        agent
+            .answer(&request, json!({ "providers": providers }))
+            .await;
+        assert_eq!(end(gateway, agent).await.stdout, shown);
+    }
+}
+
+#[tokio::test]
+async fn a_session_that_does_not_close_holds_nothing_up() {
+    let said = json!({ "protocolVersion": 1, "agentCapabilities": { "sessionCapabilities": { "close": {} } } });
+    for (answers, why) in [
+        (true, "[acp] Failed to cleanly close session s:"),
+        (
+            false,
+            "[acp] session/close for s did not complete in 2000ms",
+        ),
+    ] {
+        let (gateway, mut agent) = ask(&["--list-models"], said.clone()).await;
+        let request = agent.expect("session/new").await;
+        agent.answer(&request, json!({ "sessionId": "s" })).await;
+        let request = agent.expect("session/close").await;
+        if answers {
+            agent
+                .say(json!({ "jsonrpc": "2.0", "id": request["id"], "error": { "code": -32603, "message": "Busy" } }))
+                .await;
+        }
+        let finished = end(gateway, agent).await;
+        assert_eq!(finished.code, Some(0));
+        assert!(finished.stderr.contains(why), "{}", finished.stderr);
+    }
+}
+
+#[tokio::test]
+async fn shows_why_an_agent_failed() {
+    let mut gateway = Gateway::bridge(&Workspace::empty(), &["--agent-info"]).await;
+    let mut agent = gateway.agent().await;
+    agent.expect("initialize").await;
+    agent.complain("no licence found").await;
+    agent.exit(7).await;
+    let finished = gateway.finish().await;
+    assert_eq!(finished.code, Some(1));
+    let said = "[acp] Agent process for agent-info exited (code=7, signal=null)\n[acp] The agent's last output:\nno licence found\n[acp-gateway] ACP connection closed\n";
+    assert!(finished.stderr.contains(said), "{}", finished.stderr);
+}
+
+#[tokio::test]
+async fn tells_all_when_asked_to() {
+    let mut gateway = Gateway::bridge(&Workspace::empty(), &["--login", "--verbose"]).await;
+    let mut agent = gateway.agent().await;
+    let request = agent.expect("initialize").await;
+    agent.complain("starting up").await;
+    agent
+        .answer(
+            &request,
+            json!({ "protocolVersion": 1, "authMethods": methods() }),
+        )
+        .await;
+    let request = agent.expect("authenticate").await;
+    let update = json!({ "sessionUpdate": "available_commands_update", "availableCommands": [] });
+    let update = json!({ "sessionId": "s", "update": update });
+    agent
+        .say(json!({ "jsonrpc": "2.0", "method": "session/update", "params": update }))
+        .await;
+    let call = json!({ "sessionId": "s", "toolCall": { "toolCallId": "t", "title": "rm" }, "options": [] });
+    agent
+        .say(json!({ "jsonrpc": "2.0", "id": 7, "method": "session/request_permission", "params": call }))
+        .await;
+    agent.message().await;
+    agent.answer(&request, json!({})).await;
+    agent.gone().await;
+    // One that leaves of its own accord before it answers.
+    let mut second = gateway.agent().await;
+    second.expect("initialize").await;
+    second.exit(0).await;
+    let finished = gateway.finish().await;
+    assert_eq!(finished.code, Some(1));
+    for said in [
+        "[acp] Spawning agent for login: ",
+        "starting up\n",
+        "[acp] Connected to agent for login (protocol v1)",
+        "[acp] Refusing permission request outside a task: rm",
+        "[auth] Sign-in with \"Browser\" (browser) finished.",
+        "[acp] Agent process for login check exited (code=0, signal=null)",
+        "[acp-gateway] ACP connection closed",
+    ] {
+        assert!(
+            finished.stderr.contains(said),
+            "{said:?} is not in {}",
+            finished.stderr
+        );
+    }
+}
+
+#[tokio::test]
+async fn checks_an_agent_that_knows_no_way_to_sign_in() {
+    for failing in [false, true] {
+        let (mut gateway, mut agent) = ask(&["--login"], json!({ "protocolVersion": 1 })).await;
+        agent.gone().await;
+        let mut second = gateway.agent().await;
+        let request = second.expect("initialize").await;
+        second
+            .answer(&request, json!({ "protocolVersion": 1 }))
+            .await;
+        let request = second.expect("session/new").await;
+        let answer = if failing {
+            json!({ "error": { "code": -32603, "message": "Out of space", "data": { "left": 0 } } })
+        } else {
+            json!({ "result": { "sessionId": "s" } })
+        };
+        let mut message = json!({ "jsonrpc": "2.0", "id": request["id"] });
+        let fields = answer.as_object().unwrap().clone();
+        message.as_object_mut().unwrap().extend(fields);
+        second.say(message).await;
+        let finished = end(gateway, second).await;
+        let said = [
+            "[auth] Logged in: the agent accepts a session.",
+            "[acp-gateway] Out of space",
+        ];
+        let (code, said) = (i32::from(failing), said[usize::from(failing)]);
+        assert_eq!(finished.code, Some(code));
+        for said in ["[auth] The agent advertises no login methods.", said] {
+            assert!(finished.stderr.contains(said), "{}", finished.stderr);
+        }
+    }
+}
+
+#[tokio::test]
+async fn cursor_is_told_to_trust_only_the_empty_folder() {
+    let workspace = Workspace::empty();
+    let name = format!("cursor-agent{}", std::env::consts::EXE_SUFFIX);
+    let cursor = workspace.dir.join(name);
+    std::fs::copy(fake_agent(), &cursor).unwrap();
+    let cursor = cursor.to_str().unwrap();
+    let mut gateway = Gateway::start(&workspace, &["--login", "--", cursor, "acp"]).await;
+    let mut agent = gateway.agent().await;
+    assert_eq!(agent.args, ["acp"]);
+    let request = agent.expect("initialize").await;
+    agent
+        .answer(&request, json!({ "protocolVersion": 1 }))
+        .await;
+    agent.gone().await;
+    let mut second = gateway.agent().await;
+    assert_eq!(second.args, ["--trust", "acp"]);
+    let request = second.expect("initialize").await;
+    second
+        .answer(&request, json!({ "protocolVersion": 1 }))
+        .await;
+    let request = second.expect("session/new").await;
+    second.answer(&request, json!({ "sessionId": "s" })).await;
+    assert_eq!(end(gateway, second).await.code, Some(0));
 }

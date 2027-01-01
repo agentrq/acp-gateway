@@ -2,7 +2,7 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 
 use tokio::process::{Child, Command};
 
@@ -25,21 +25,33 @@ pub struct Launch {
 impl Launch {
     /// Starts the agent with its three streams to this process.
     pub fn start(&self) -> std::io::Result<Child> {
+        let mut command = self.command()?;
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    }
+
+    /// Runs it with this process's own terminal until it ends.
+    pub async fn at_terminal(&self) -> std::io::Result<ExitStatus> {
+        self.command()?.status().await
+    }
+
+    fn command(&self) -> std::io::Result<Command> {
         let (program, args) = self.command.split_first().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "there is no command")
         })?;
         // On Windows a name can stand for a batch file, which only its full
         // name starts. Elsewhere the system looks the name up itself.
         let found = if cfg!(windows) { find(program) } else { None };
-        Command::new(found.unwrap_or_else(|| program.into()))
+        let mut command = Command::new(found.unwrap_or_else(|| program.into()));
+        command
             .args(args)
             .envs(self.env.iter().map(|(name, value)| (name, value)))
             .env_remove(MACHINE_SESSION_ENV)
-            .current_dir(&self.folder)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .current_dir(&self.folder);
+        Ok(command)
     }
 }
 
@@ -65,9 +77,20 @@ pub fn find(command: &str) -> Option<PathBuf> {
     if is_path {
         return Some(PathBuf::from(command)).filter(|path| path.exists());
     }
-    let endings = std::env::var("PATHEXT").unwrap_or_else(|_| WINDOWS_ENDINGS.into());
-    let endings = if cfg!(windows) { &*endings } else { "" };
-    along(&std::env::var_os("PATH")?, command, endings)
+    along(&std::env::var_os("PATH")?, command, &endings())
+}
+
+/// The program called `name` in the folder that `program` is in.
+pub fn beside(program: &Path, name: &str) -> Option<PathBuf> {
+    along(program.parent()?.as_os_str(), name, &endings())
+}
+
+/// What this machine adds to a program's name.
+fn endings() -> String {
+    if !cfg!(windows) {
+        return String::new();
+    }
+    std::env::var("PATHEXT").unwrap_or_else(|_| WINDOWS_ENDINGS.into())
 }
 
 /// Looks for `command` in the folders of `path`, with each of `endings` unless

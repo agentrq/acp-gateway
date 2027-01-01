@@ -7,6 +7,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{Child, ChildStderr, ChildStdout};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Utf8Bytes;
 
@@ -20,7 +21,7 @@ const LAST_WORDS: Duration = Duration::from_secs(1);
 const READ_AT_ONCE: usize = 64 * 1024;
 
 /// An agent process and its streams.
-pub(super) struct Process {
+pub(crate) struct Process {
     child: Child,
     stdin: UnboundedSender<Utf8Bytes>,
     stdout: Reader<ChildStdout>,
@@ -66,7 +67,7 @@ impl<S: AsyncRead + Unpin> Reader<S> {
 }
 
 impl Process {
-    pub(super) fn start(launch: &Launch) -> std::io::Result<Self> {
+    pub(crate) fn start(launch: &Launch) -> std::io::Result<Self> {
         let mut child = launch.start()?;
         let (stdin, mut lines) = unbounded_channel::<Utf8Bytes>();
         if let Some(mut pipe) = child.stdin.take() {
@@ -94,14 +95,14 @@ impl Process {
         })
     }
 
-    pub(super) fn tell(&self, line: Utf8Bytes) {
+    pub(crate) fn tell(&self, line: Utf8Bytes) {
         // Without a reader the agent is gone, which its exit will tell.
         let _gone = self.stdin.send(line);
     }
 
     /// Asks it to end. What it still says is read and dropped: writing to
-    /// nobody could end it before it has tidied up.
-    pub(super) fn end(mut self) {
+    /// nobody could end it before it has tidied up. Done once it is gone.
+    pub(crate) fn end(mut self) -> JoinHandle<()> {
         launch::end(&mut self.child);
         drop(self.stdin);
         tokio::spawn(async move {
@@ -113,12 +114,12 @@ impl Process {
                 _gone = self.child.wait() => {}
                 () = unheard => {}
             }
-        });
+        })
     }
 
     /// What happens next. Its messages are left unread while `held`.
     /// Nothing is lost when this is dropped before it is done.
-    pub(super) async fn next(&mut self, held: bool) -> Event {
+    pub(crate) async fn next(&mut self, held: bool) -> Event {
         loop {
             if let Some(event) = self.ready.pop_front() {
                 return event;
@@ -171,7 +172,7 @@ fn exited(status: ExitStatus) -> Event {
 
 /// A signal as Node names it, which is how AgentRQ knows them.
 #[cfg(unix)]
-pub(super) fn signal_name(signal: i32) -> String {
+pub(crate) fn signal_name(signal: i32) -> String {
     use rustix::process::Signal;
     let names = [
         (Signal::HUP, "SIGHUP"),
