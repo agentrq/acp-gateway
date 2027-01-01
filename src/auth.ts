@@ -284,6 +284,38 @@ export async function askOnTerminalUntil(question: string, signal: AbortSignal):
   }
 }
 
+/**
+ * Whether a question can be asked while the gateway goes on with its work. The
+ * system suspends one that runs in a shell's background, bridge and all, when
+ * it touches the terminal.
+ */
+export function inForeground(
+  isTTY: boolean = process.stdin.isTTY,
+  platform: string = process.platform,
+  run: typeof spawnSync = spawnSync,
+): boolean {
+  if (!isTTY || platform === "win32") return true;
+  const args = ["-o", "pgid=", "-o", "tpgid=", "-p", String(process.pid)];
+  const said = run("ps", args, { stdio: ["ignore", "pipe", "ignore"], encoding: "utf8" }).stdout ?? "";
+  const [own, foreground] = said.trim().split(/\s+/).map(Number);
+  // A ps that cannot tell, or a terminal that suspends nobody.
+  return !(foreground > 0) || own === foreground;
+}
+
+/** Forgets what was typed at the terminal before there was anything to answer. */
+export async function dropTyped(stdin: NodeJS.ReadStream = process.stdin): Promise<void> {
+  if (!stdin.isTTY) return;
+  try {
+    stdin.setRawMode(true);
+    stdin.resume();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    stdin.pause();
+    stdin.setRawMode(false);
+  } catch {
+    // The terminal is gone, and nothing will be typed.
+  }
+}
+
 /** Hosts that only mean something on the machine the agent runs on. */
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 

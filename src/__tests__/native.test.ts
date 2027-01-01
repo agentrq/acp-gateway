@@ -747,10 +747,54 @@ describe("runNative", () => {
       let finish!: () => void;
       const t = await connected({ login: vi.fn(() => new Promise<void>((r) => (finish = r))) });
       refuse(t);
+      await flush();
       process.emit("SIGTERM");
       finish();
       await flush();
       expect(t.children).toHaveLength(1);
+    });
+
+    it("waits a moment for the old agent, which may hold what the login needs", async () => {
+      const login = vi.fn(async () => {});
+      const t = await connected({ login });
+      t.children[0].kill.mockImplementation(() => true);
+      refuse(t);
+      await flush();
+      expect(login).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(2000);
+      await flush();
+      expect(login).toHaveBeenCalledTimes(1);
+
+      // Told to stop meanwhile, it does not begin.
+      vi.advanceTimersByTime(6 * 60_000);
+      const u = await connected({ login });
+      u.children[0].kill.mockImplementation(() => true);
+      refuse(u);
+      process.emit("SIGTERM");
+      vi.advanceTimersByTime(2000);
+      await flush();
+      expect(login).toHaveBeenCalledTimes(1);
+    });
+
+    it("is logged in when it exits before AgentRQ hangs up", async () => {
+      const login = vi.fn(async () => {});
+      const t = await connected({ login });
+      t.ws().receive(JSON.stringify({ agentrqBridge: "error", code: "auth_required", message: "sign in" }));
+      t.children[0].emit("exit", 1, null);
+      await flush();
+      expect(login).toHaveBeenCalledTimes(1);
+      expect(t.children[0].kill).not.toHaveBeenCalled();
+      expect(t.children).toHaveLength(2);
+      expect(printed()).not.toMatch(/Starting it again/);
+    });
+
+    it("stops with AgentRQ's instructions in a shell's background", async () => {
+      const login = vi.fn(async () => {});
+      const t = await connected({ login, inForeground: () => false });
+      refuse(t);
+      await t.done;
+      expect(login).not.toHaveBeenCalled();
+      expect(printed()).toMatch(/run --login on this machine/);
     });
 
     it("stops with AgentRQ's instructions when there is no terminal", async () => {
@@ -1882,6 +1926,69 @@ describe("runNative", () => {
     expect(write).not.toHaveBeenCalled();
 
     write.mockRestore();
+  });
+
+  describe("a browser sign-in", () => {
+    const page = (port: number) => `Open https://x/?redirect_uri=http%3A%2F%2F127.0.0.1%3A${port}%2Fcb\n`;
+    const asks = (t: Awaited<ReturnType<typeof start>>, id: number, method: string) =>
+      t.ws().receive(JSON.stringify({ jsonrpc: "2.0", id, method, params: { mcpServers: [] } }));
+    const signals: AbortSignal[] = [];
+    const askUntil = (_q: string, signal: AbortSignal) => {
+      signals.push(signal);
+      return new Promise<string>((_, reject) => signal.addEventListener("abort", () => reject(new Error("aborted"))));
+    };
+    const asked = () => signals.map((signal) => !signal.aborted);
+
+    beforeEach(() => {
+      signals.length = 0;
+      vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    });
+    afterEach(() => void vi.mocked(process.stderr.write).mockRestore());
+
+    it("is asked about only for as long as its own request, and the latest counts", async () => {
+      const t = await connected({ askUntil });
+      asks(t, 1, "session/new");
+      asks(t, 2, "authenticate");
+      // Much may follow it at once.
+      t.children[0].stderr.write(page(1) + "x\n".repeat(9000));
+      await flush();
+      expect(asked()).toEqual([true]);
+      t.children[0].stdout.write('{"jsonrpc":"2.0","id":2,"error":{"code":1,"message":"timed out"}}\n');
+      await flush();
+      expect(asked()).toEqual([false]);
+      asks(t, 3, "authenticate");
+      t.children[0].stderr.write(page(2));
+      await flush();
+      t.children[0].stderr.write(page(3));
+      await flush();
+      expect(asked()).toEqual([false, false, true]);
+      expect(printed()).toContain("Its last page, on 127.0.0.1:3,");
+    });
+
+    it("outlives the connection it came on", async () => {
+      const t = await connected({ askUntil });
+      asks(t, 1, "session/new");
+      t.children[0].stderr.write(page(1));
+      await flush();
+      t.ws().drop(4001, "grace expired");
+      vi.advanceTimersByTime(1000);
+      t.ws().open();
+      t.ws().welcome();
+      await flush();
+      expect(asked()).toEqual([true]);
+      t.children[0].stdout.write('{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s"}}\n');
+      await flush();
+      expect(asked()).toEqual([false]);
+    });
+
+    it("is only told of in a shell's background, where asking would suspend the gateway", async () => {
+      const t = await connected({ askUntil, inForeground: () => false });
+      asks(t, 1, "session/new");
+      t.children[0].stderr.write(page(1));
+      await flush();
+      expect(asked()).toEqual([]);
+      expect(printed()).toContain("no interactive terminal is attached");
+    });
   });
 
   it("clears OAuth relay and session stall watches before terminal login and ignores replaced-agent stderr", async () => {

@@ -24,7 +24,9 @@ import { LocalACPClient } from "./localClient.js";
 import {
   cliLoginCommand,
   describeAuthMethods,
+  dropTyped,
   errorText,
+  inForeground,
   isAuthRequiredError,
   listAuthMethods,
   login,
@@ -1387,8 +1389,12 @@ export function nativeOptionsFor(
     // shell, or agentrqd's browser terminal — the bridge runs it instead of
     // stopping.
     login: interactive
-      ? () => runAgentCommand("login", acpCmdArgs, agentrqConfig.env, options.authMethodId)
+      ? async () => {
+          await dropTyped();
+          await runAgentCommand("login", acpCmdArgs, agentrqConfig.env, options.authMethodId);
+        }
       : undefined,
+    inForeground,
   };
 }
 
