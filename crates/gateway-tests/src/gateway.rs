@@ -1,0 +1,288 @@
+//! The gateway under test, and the folder it runs in.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::net::TcpListener;
+use tokio::process::{Child, Command};
+use tokio::sync::watch;
+
+use crate::{Agent, Server, root, within};
+
+/// Variables that would change what the gateway does.
+const UNSET: [&str; 4] = [
+    "NODE_ENV",
+    "ACP_GATEWAY_MCP_BRIDGE",
+    "AGENTRQ_MACHINE_SESSION",
+    "NODE_OPTIONS",
+];
+
+/// The fake agent's program.
+pub fn fake_agent() -> String {
+    let mut dir = std::env::current_exe().unwrap();
+    // target/<profile>/deps/<test>, beside which cargo puts the binaries.
+    dir.pop();
+    dir.pop();
+    dir.join(format!("fake-agent{}", std::env::consts::EXE_SUFFIX))
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// A folder to run the gateway in, with a home of its own.
+pub struct Workspace {
+    temp: Arc<TempDir>,
+    /// The folder itself, four levels below anything it shares.
+    pub dir: PathBuf,
+}
+
+impl Workspace {
+    /// A folder with no `.mcp.json` in reach.
+    pub fn empty() -> Self {
+        Self::named("workspace")
+    }
+
+    /// The same, with this name.
+    pub fn named(name: &str) -> Self {
+        let temp = TempDir::with_prefix("gateway-tests-").unwrap();
+        let dir = temp.path().join("a").join("b").join("c").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(temp.path().join("home")).unwrap();
+        // As the gateway sees it: macOS's temporary folder is behind a link.
+        let dir = dunce(&dir);
+        Self {
+            temp: Arc::new(temp),
+            dir,
+        }
+    }
+
+    /// A folder whose `.mcp.json` names `server` as the workspace's.
+    pub fn of(server: &Server) -> Self {
+        Self::with(json!({ "agentrq-workspace": entry(server) }))
+    }
+
+    /// A folder with these MCP servers.
+    pub fn with(servers: Value) -> Self {
+        let workspace = Self::empty();
+        workspace.write(".mcp.json", &json!({ "mcpServers": servers }).to_string());
+        workspace
+    }
+
+    /// Writes a file, by its path from the folder.
+    pub fn write(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    /// The home folder the gateway is given.
+    pub fn home(&self) -> PathBuf {
+        self.temp.path().join("home")
+    }
+}
+
+/// `.mcp.json`'s entry for a fake AgentRQ.
+pub fn entry(server: &Server) -> Value {
+    json!({ "type": "http", "url": format!("http://{}/mcp/workspace?token=secret-token", server.addr) })
+}
+
+/// The path with its links followed, without Windows' `\\?\` in front.
+fn dunce(path: &Path) -> PathBuf {
+    let path = std::fs::canonicalize(path).unwrap();
+    let text = path.to_string_lossy();
+    text.strip_prefix(r"\\?\")
+        .map_or(path.clone(), PathBuf::from)
+}
+
+/// What one of its streams has said so far.
+struct Output {
+    text: Arc<Mutex<String>>,
+    grew: watch::Receiver<bool>,
+}
+
+impl Output {
+    fn of(mut stream: impl AsyncRead + Unpin + Send + 'static) -> Self {
+        let text = Arc::new(Mutex::new(String::new()));
+        let (more, grew) = watch::channel(false);
+        let said = Arc::clone(&text);
+        tokio::spawn(async move {
+            let mut bytes = Vec::new();
+            let mut chunk = vec![0; 16 * 1024];
+            while let Ok(n @ 1..) = stream.read(&mut chunk).await {
+                bytes.extend_from_slice(&chunk[..n]);
+                *said.lock().unwrap() = String::from_utf8_lossy(&bytes).into_owned();
+                more.send(false).ok();
+            }
+            more.send(true).ok();
+        });
+        Self { text, grew }
+    }
+
+    fn now(&self) -> String {
+        self.text.lock().unwrap().clone()
+    }
+
+    /// Waits for `text`, and returns everything said so far.
+    async fn until(&mut self, text: &str) -> String {
+        loop {
+            self.grew.borrow_and_update();
+            let now = self.now();
+            if now.contains(text) {
+                return now;
+            }
+            assert!(
+                self.grew.changed().await.is_ok(),
+                "never said {text:?}, only:\n{now}"
+            );
+        }
+    }
+
+    async fn all(mut self) -> String {
+        while !*self.grew.borrow_and_update() {
+            if self.grew.changed().await.is_err() {
+                break;
+            }
+        }
+        self.now()
+    }
+}
+
+/// What is left of a gateway that has ended.
+#[derive(Debug)]
+pub struct Finished {
+    /// Its exit code, which a process ended by a signal does not have.
+    pub code: Option<i32>,
+    /// All it wrote to stdout.
+    pub stdout: String,
+    /// All it wrote to stderr.
+    pub stderr: String,
+}
+
+/// A running gateway.
+pub struct Gateway {
+    child: Child,
+    stdout: Output,
+    stderr: Output,
+    agents: TcpListener,
+    /// Its folder, which has to outlive it.
+    _folder: Arc<TempDir>,
+}
+
+impl Gateway {
+    /// Runs the gateway in `workspace` with `args`.
+    pub async fn start(workspace: &Workspace, args: &[&str]) -> Self {
+        Self::start_with(workspace, args, &[]).await
+    }
+
+    /// Runs the gateway in `workspace` with the fake agent after `args`.
+    pub async fn bridge(workspace: &Workspace, args: &[&str]) -> Self {
+        let agent = fake_agent();
+        Self::start(workspace, &[args, &["--", &agent]].concat()).await
+    }
+
+    /// Runs the gateway with these variables besides its usual ones.
+    pub async fn start_with(workspace: &Workspace, args: &[&str], env: &[(&str, &str)]) -> Self {
+        let agents = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let program = std::env::var("GATEWAY_UNDER_TEST")
+            .map_or_else(|_| root().join("dist").join("index.js"), PathBuf::from);
+        assert!(
+            program.exists(),
+            "{} is not there: run `npm run build`",
+            program.display()
+        );
+        let mut command = if program.extension().is_some_and(|e| e == "js") {
+            let mut node = Command::new("node");
+            node.arg(&program);
+            node
+        } else {
+            Command::new(&program)
+        };
+        let home = workspace.home();
+        for name in UNSET {
+            command.env_remove(name);
+        }
+        for name in [
+            "HOME",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME",
+        ] {
+            command.env(name, &home);
+        }
+        let mut child = command
+            .args(args)
+            .envs(env.iter().copied())
+            .env("FAKE_AGENT_ADDR", agents.local_addr().unwrap().to_string())
+            .current_dir(&workspace.dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdout = Output::of(child.stdout.take().unwrap());
+        let stderr = Output::of(child.stderr.take().unwrap());
+        Self {
+            child,
+            stdout,
+            stderr,
+            agents,
+            _folder: Arc::clone(&workspace.temp),
+        }
+    }
+
+    /// The next agent the gateway starts.
+    pub async fn agent(&mut self) -> Agent {
+        let accepted = tokio::time::timeout(crate::patience(), self.agents.accept()).await;
+        let Ok(accepted) = accepted else {
+            panic!(
+                "the gateway started no agent. It said:\n{}",
+                self.stderr.now()
+            );
+        };
+        let (socket, _) = accepted.unwrap();
+        Agent::greet(socket).await
+    }
+
+    /// Waits for `text` on stderr, and returns all of stderr so far.
+    pub async fn says(&mut self, text: &str) -> String {
+        within(&format!("{text:?} on stderr"), self.stderr.until(text)).await
+    }
+
+    /// What it has written to stderr so far.
+    pub fn said(&self) -> String {
+        self.stderr.now()
+    }
+
+    /// Asks it to stop, as a supervisor does.
+    #[cfg(unix)]
+    pub async fn terminate(&self) {
+        let pid = self.child.id().expect("it is still running").to_string();
+        let killed = Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .await
+            .unwrap();
+        assert!(killed.success());
+    }
+
+    /// Waits for it to end.
+    pub async fn finish(mut self) -> Finished {
+        let status = within("the gateway to end", self.child.wait())
+            .await
+            .unwrap();
+        let stdout = within("the end of stdout", self.stdout.all()).await;
+        let stderr = within("the end of stderr", self.stderr.all()).await;
+        Finished {
+            code: status.code(),
+            stdout,
+            stderr,
+        }
+    }
+}
