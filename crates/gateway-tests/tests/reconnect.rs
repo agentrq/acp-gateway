@@ -15,8 +15,8 @@ async fn start_turn(connection: &mut Connection, agent: &mut Agent) -> Value {
     agent.expect("session/prompt").await
 }
 
-/// Gives the gateway time to read what the agent complained of: its two outputs
-/// have no order between them.
+/// Gives the gateway time to read what the agent wrote: that has no order with
+/// what the agent writes to its other output, or with what AgentRQ says.
 async fn settle() {
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 }
@@ -251,6 +251,7 @@ async fn hands_the_running_turn_to_a_new_connection() {
         .say(json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": "s1", "update": { "sessionUpdate": "current_mode_update", "currentModeId": "code" } } }))
         .await;
     agent.say(chunk("s1", "three")).await;
+    settle().await;
     connection
         .control(json!({ "agentrqBridge": "welcome", "connectionId": "c2", "resumed": false }))
         .await;
@@ -312,6 +313,7 @@ async fn a_turn_that_ended_meanwhile_is_handed_over_with_its_answer() {
     agent
         .answer(&prompt, json!({ "stopReason": "end_turn" }))
         .await;
+    settle().await;
     connection
         .control(json!({ "agentrqBridge": "welcome", "connectionId": "c2", "resumed": false }))
         .await;
