@@ -517,12 +517,21 @@ async fn checks_an_agent_that_knows_no_way_to_sign_in() {
     }
 }
 
+/// Puts the fake agent at `path`. A copy cannot be run while another test
+/// starts a process, which has the copy open for writing for a moment.
+fn place_agent(path: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(fake_agent(), path).expect("a link");
+    #[cfg(not(unix))]
+    std::fs::copy(fake_agent(), path).expect("a copy");
+}
+
 #[tokio::test]
 async fn cursor_is_told_to_trust_only_the_empty_folder() {
     let workspace = Workspace::empty();
     let name = format!("cursor-agent{}", std::env::consts::EXE_SUFFIX);
     let cursor = workspace.dir.join(name);
-    std::fs::copy(fake_agent(), &cursor).unwrap();
+    place_agent(&cursor);
     let cursor = cursor.to_str().unwrap();
     let mut gateway = Gateway::start(&workspace, &["--login", "--", cursor, "acp"]).await;
     let mut agent = gateway.agent().await;
@@ -547,7 +556,7 @@ async fn cursor_is_told_to_trust_only_the_empty_folder() {
 async fn an_agent_beside_it_runs_in_the_empty_folder_too() {
     let workspace = Workspace::empty();
     let name = format!("my-agent{}", std::env::consts::EXE_SUFFIX);
-    std::fs::copy(fake_agent(), workspace.dir.join(&name)).unwrap();
+    place_agent(&workspace.dir.join(&name));
     let agent = format!("./{name}");
     let args = ["--list-models", "--json", "--", &agent];
     let mut gateway = Gateway::start(&workspace, &args).await;
