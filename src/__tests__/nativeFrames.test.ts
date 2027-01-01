@@ -28,6 +28,7 @@ import {
   noteCommand,
   commandsLeftNote,
 } from "../nativeFrames.js";
+import { bridgeAcpServers } from "../mcpServers.js";
 
 describe("LineSplitter", () => {
   it("splits a chunk into complete lines and keeps the rest", () => {
@@ -265,6 +266,22 @@ describe("headerSafeCwd", () => {
   });
 });
 
+describe("the names upgradeHeaders sends", () => {
+  it("can be in any script, which a WebSocket would refuse", () => {
+    const base = { token: "t", bridgeVersion: "1", cwd: "/", platform: "linux/x64" };
+    const names = { agentId: "ajan-日本", modelId: "é", effort: "ü", modeId: "ğ 100%", authMethodId: "ß" };
+    const headers = upgradeHeaders({ ...base, ...names });
+    expect(headers).toMatchObject({
+      "X-AgentRQ-Agent": "ajan-%E6%97%A5%E6%9C%AC",
+      "X-AgentRQ-Agent-Model": "%C3%A9",
+      "X-AgentRQ-Agent-Effort": "%C3%BC",
+      "X-AgentRQ-Agent-Mode": "%C4%9F 100%25",
+      "X-AgentRQ-Auth-Method": "%C3%9F",
+    });
+    expect(upgradeHeaders({ ...base, agentId: "100%" })["X-AgentRQ-Agent"]).toBe("100%");
+  });
+});
+
 describe("rpcShape", () => {
   it("reads requests, notifications and responses", () => {
     expect(rpcShape('{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/"}}')).toEqual({
@@ -335,6 +352,17 @@ describe("prepareSessionRequest", () => {
   it("gives the servers to a request that names none", () => {
     const out = prepareSessionRequest('{"id":1,"method":"session/new","params":{}}', "/mine", [{ name: "a" }]);
     expect(JSON.parse(out).params).toEqual({ cwd: "/mine", mcpServers: [{ name: "a" }] });
+  });
+
+  it("bridges a server whose name and headers are numbers JavaScript cannot hold", () => {
+    const server = '{"type":"http","name":1.0,"url":"http://w/mcp","headers":[{"name":"X-Org","value":12345678901234567890}]}';
+    const frame = `{"id":1,"method":"session/new","params":{"mcpServers":[${server}]}}`;
+    const out = prepareSessionRequest(frame, "/mine", [], (servers) =>
+      bridgeAcpServers(servers, {}, { bridge: { command: "node", args: [] }, env: {} }),
+    );
+    const [bridged] = JSON.parse(out).params.mcpServers;
+    expect(bridged.name).toBe("1.0");
+    expect(bridged.env.at(-1).value).toBe('{"X-Org":"12345678901234567890"}');
   });
 
   it("leaves everything else exactly as it was", () => {

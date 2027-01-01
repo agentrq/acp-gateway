@@ -139,6 +139,12 @@ export function mapMcpServers(
     });
 }
 
+/** A value as text, also a number that was kept as it was written, which has no toString. */
+function textOf(value: unknown): string {
+  const { isRawJSON } = JSON as unknown as { isRawJSON?(value: unknown): value is { rawJSON: string } };
+  return isRawJSON?.(value) ? value.rawJSON : String(value);
+}
+
 /**
  * The servers AgentRQ itself names in a session request (agentrqd starts the
  * gateway with no .mcp.json of its own), under the same rule: an http or sse
@@ -155,11 +161,11 @@ export function bridgeAcpServers(
     if ((server?.type !== "http" && server?.type !== "sse") || typeof server.url !== "string") return [s];
     const headers = Array.isArray(server.headers)
       ? Object.fromEntries(
-          (server.headers as { name?: unknown; value?: unknown }[]).map((h) => [String(h?.name), String(h?.value)]),
+          (server.headers as { name?: unknown; value?: unknown }[]).map((h) => [textOf(h?.name), textOf(h?.value)]),
         )
       : {};
     return mapMcpServers(
-      [{ type: server.type, name: String(server.name), url: server.url, headers }],
+      [{ type: server.type, name: textOf(server.name), url: server.url, headers }],
       agentCapabilities,
       options,
     );

@@ -307,6 +307,11 @@ export function headerSafeCwd(cwd: string): string {
   return cwd.replace(/[^\x20-\x24\x26-\x7e]+/gu, (run) => encodeURIComponent(run));
 }
 
+/** What may be typed in any script, spelled so that a header can carry it; plain ASCII stays as it is. */
+function headerSafe(value: string): string {
+  return /[^\x20-\x7e]/.test(value) ? headerSafeCwd(value) : value;
+}
+
 export function upgradeHeaders(o: NativeHeaderOptions): Record<string, string> {
   const h: Record<string, string> = {
     Authorization: `Bearer ${o.token}`,
@@ -314,12 +319,12 @@ export function upgradeHeaders(o: NativeHeaderOptions): Record<string, string> {
     "X-AgentRQ-Cwd": headerSafeCwd(o.cwd),
     "X-AgentRQ-Platform": o.platform,
   };
-  if (o.agentId) h["X-AgentRQ-Agent"] = o.agentId;
-  if (o.modelId) h["X-AgentRQ-Agent-Model"] = o.modelId;
-  if (o.effort) h["X-AgentRQ-Agent-Effort"] = o.effort;
-  if (o.modeId) h["X-AgentRQ-Agent-Mode"] = o.modeId;
+  if (o.agentId) h["X-AgentRQ-Agent"] = headerSafe(o.agentId);
+  if (o.modelId) h["X-AgentRQ-Agent-Model"] = headerSafe(o.modelId);
+  if (o.effort) h["X-AgentRQ-Agent-Effort"] = headerSafe(o.effort);
+  if (o.modeId) h["X-AgentRQ-Agent-Mode"] = headerSafe(o.modeId);
   if (o.permissionTimeoutMinutes !== undefined) h["X-AgentRQ-Permission-Timeout"] = String(o.permissionTimeoutMinutes);
-  if (o.authMethodId) h["X-AgentRQ-Auth-Method"] = o.authMethodId;
+  if (o.authMethodId) h["X-AgentRQ-Auth-Method"] = headerSafe(o.authMethodId);
   if (o.agentInstance) h["X-AgentRQ-Agent-Instance"] = o.agentInstance;
   if (o.machineSession) h["X-AgentRQ-Machine-Session"] = o.machineSession;
   if (o.resume) h["X-AgentRQ-Resume"] = `${o.resume.connectionId}:${o.resume.received}`;
