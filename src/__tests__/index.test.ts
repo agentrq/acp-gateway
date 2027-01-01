@@ -180,6 +180,15 @@ describe("index", () => {
       // It dies of the signal itself, which nobody listens to any more.
       expect(process.listenerCount("SIGTERM")).toBe(before);
       expect(kill).toHaveBeenCalledWith(process.pid, "SIGTERM");
+      // A bridge that is signing in listens too, and does the rest itself.
+      allGone();
+      kill.mockClear();
+      const bridge = vi.fn();
+      process.on("SIGTERM", bridge);
+      await open("for the bridge");
+      listener("SIGTERM");
+      expect(kill).not.toHaveBeenCalled();
+      process.off("SIGTERM", bridge);
       kill.mockRestore();
       allGone();
       await open("third");

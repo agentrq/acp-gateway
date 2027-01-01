@@ -364,14 +364,14 @@ export function spawnArgsFor(
   return [escapeCmdCommand(command), args.map((arg) => quoteForCmd(arg, doubleEscape))];
 }
 
-/** The agents of one-shot commands that are running now. */
+/** The agents and sign-in programs of one-shot commands that are running now. */
 const runningAgents = new Set<ReturnType<typeof spawn>>();
 
 /**
  * Ends `child` when the gateway itself is told to end, which would otherwise
  * leave behind an agent that does not mind its stdin being closed.
  */
-function endWithGateway(child: ReturnType<typeof spawn>): void {
+export function endWithGateway(child: ReturnType<typeof spawn>): void {
   if (runningAgents.size === 0) {
     for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const) process.on(signal, endAgentsAndExit);
   }
@@ -396,7 +396,8 @@ function endAgentsAndExit(signal: NodeJS.Signals): void {
   }
   // Ended by the signal itself: a shell script goes on after a command that
   // only exits with a code of its own.
-  process.kill(process.pid, signal);
+  // While a running bridge signs in, its own listener sees to the rest.
+  if (process.listenerCount(signal) === 0) process.kill(process.pid, signal);
 }
 
 function stopListening(): void {

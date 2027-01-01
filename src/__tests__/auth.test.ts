@@ -382,6 +382,22 @@ describe("auth", () => {
       expect(spawnMock).toHaveBeenCalledWith("gemini", ["--acp"], expect.anything());
     });
 
+    it("ends the login when the gateway is told to end", async () => {
+      const child = Object.assign(new EventEmitter(), { kill: vi.fn() });
+      spawnMock.mockReturnValue(child as any);
+      const raise = vi.spyOn(process, "kill").mockReturnValue(true);
+      const before = process.listeners("SIGHUP");
+
+      const pending = runTerminalAuth(terminalMethod, launch);
+      const listener = process.listeners("SIGHUP").find((l) => !before.includes(l)) as (signal: string) => void;
+      listener("SIGHUP");
+      expect(child.kill).toHaveBeenCalled();
+      expect(raise).toHaveBeenCalledTimes(before.length ? 0 : 1);
+      raise.mockRestore();
+      child.emit("exit", null, "SIGTERM");
+      await expect(pending).rejects.toThrow("signal=SIGTERM");
+    });
+
     it("fails when the login process exits non-zero", async () => {
       const child = new EventEmitter();
       spawnMock.mockReturnValue(child as any);

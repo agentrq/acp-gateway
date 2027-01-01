@@ -13,7 +13,7 @@ import { existsSync } from "node:fs";
 import * as path from "node:path";
 import { createInterface } from "node:readline/promises";
 import type * as acp from "@agentclientprotocol/sdk";
-import { needsShell, spawnArgsFor, spawnTarget } from "./index.js";
+import { endWithGateway, needsShell, spawnArgsFor, spawnTarget } from "./index.js";
 import { AGENT_STDERR_TAIL_LENGTH, debug, showingAgentStderr } from "./log.js";
 
 /** JSON-RPC code ACP reserves for "the user must authenticate first". */
@@ -497,6 +497,9 @@ export async function runTerminalAuth(
     shell: needsShell(target),
     env: { ...process.env, ...launch.env, ...extraEnv } as NodeJS.ProcessEnv,
   });
+
+  // Left running, it would go on taking what is typed in the shell.
+  endWithGateway(child);
 
   await new Promise<void>((resolve, reject) => {
     child.on("error", (err: Error) =>
