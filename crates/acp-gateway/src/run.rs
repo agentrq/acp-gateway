@@ -18,7 +18,6 @@ use crate::http;
 use crate::launch::Launch;
 use crate::log::{debug, is_verbose, say};
 use crate::process::{PARTING, Process};
-use crate::prompt;
 use crate::signals::Signals;
 
 use self::socket::Socket;
@@ -148,7 +147,6 @@ impl World {
                         // It may hold what the sign-in needs, such as a port.
                         let _gone = tokio::time::timeout(PARTING, parting).await;
                     }
-                    prompt::forget_typed();
                     auth::sign_in(SignIn {
                         launch: &launch,
                         method: method.as_deref(),
@@ -158,7 +156,6 @@ impl World {
                 }));
             }
             Action::Relay(redirect) => {
-                prompt::forget_typed();
                 self.relaying = Some(Box::pin(async move { auth::relay(&redirect).await }));
             }
             Action::StopRelaying => self.relaying = None,
@@ -210,7 +207,7 @@ impl World {
                 }
                 () = happens(relaying.as_mut(), |relaying| relaying) => {
                     self.relaying = None;
-                    continue;
+                    Event::Relayed
                 }
                 event = happens(socket.as_mut(), Socket::next) => {
                     if matches!(event, Event::Closed(..)) {

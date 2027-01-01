@@ -26,16 +26,9 @@ fn in_foreground() -> bool {
     true
 }
 
-/// Forgets what was typed before there was anything to answer.
-pub fn forget_typed() {
-    // A Windows console that is read by lines offers no such thing.
-    #[cfg(unix)]
-    let _gone = rustix::termios::tcflush(std::io::stdin(), rustix::termios::QueueSelector::IFlush);
-}
-
 /// Shows `question` and waits for a line. Nothing comes back when the person
 /// gave up. The question is over when this is dropped, and a second one waits
-/// until the first is answered.
+/// until the first is answered. What was typed before counts for nothing.
 pub async fn ask(question: &str) -> Option<String> {
     let mut lines = lines::LINES.lock().await;
     // The terminal has to be ready first: what is typed into a terminal that
@@ -79,8 +72,10 @@ impl Drop for Asked {
 mod lines {
     use std::time::Duration;
 
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use rustix::termios::{
-        LocalModes, OptionalActions, SpecialCodeIndex, Termios, tcgetattr, tcsetattr,
+        LocalModes, OptionalActions, QueueSelector, SpecialCodeIndex, Termios, tcflush, tcgetattr,
+        tcsetattr,
     };
     use tokio::sync::Mutex;
 
@@ -99,6 +94,7 @@ mod lines {
             clippy::unused_self
         )] // As on Windows.
         pub(super) async fn hand_over(&mut self) -> Option<Keys> {
+            let _gone = tcflush(std::io::stdin(), QueueSelector::IFlush);
             tcgetattr(std::io::stdin()).ok().map(Keys)
         }
 
@@ -112,6 +108,12 @@ mod lines {
             let mut line = Line::default();
             let mut read = [0; 1024];
             loop {
+                // Another program may have the terminal take lines again, where
+                // reading waits for one, and everything else with it.
+                if !typed() {
+                    tokio::time::sleep(TICK).await;
+                    continue;
+                }
                 match rustix::io::read(std::io::stdin(), &mut read) {
                     Ok(0) | Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => {
                         tokio::time::sleep(TICK).await;
@@ -133,6 +135,13 @@ mod lines {
         }
     }
 
+    /// Whether there is something to read, if only that the terminal is gone.
+    fn typed() -> bool {
+        let stdin = std::io::stdin();
+        let mut waits = [PollFd::new(&stdin, PollFlags::IN)];
+        poll(&mut waits, Some(&Timespec::default())) != Ok(0)
+    }
+
     /// How the terminal was before it handed over every key as it is pressed,
     /// and is again once this is dropped.
     pub(super) struct Keys(Termios);
@@ -146,7 +155,7 @@ mod lines {
             // A read comes back at once, with nothing when no key was pressed.
             keys.special_codes[SpecialCodeIndex::VMIN] = 0;
             keys.special_codes[SpecialCodeIndex::VTIME] = 0;
-            tcsetattr(std::io::stdin(), OptionalActions::Now, &keys).ok()?;
+            tcsetattr(std::io::stdin(), OptionalActions::Flush, &keys).ok()?;
             Some(Self(usual))
         }
     }

@@ -355,22 +355,53 @@ fn the_latest_browser_sign_in_is_the_one_that_is_helped() {
     let mut bench = Bench::at_terminal();
     bench.welcomes("A");
     open(&mut bench, 1);
-    bench.says(&request(2, "authenticate", json!({})));
     bench.take_did();
+    bench.take_said();
     // Much may follow it at once.
     bench.stderr(&format!("{}{}", page(1), "x\n".repeat(9000)));
     assert_eq!(bench.take_did(), "relay http://127.0.0.1:1/back");
-    bench.agent([failure(2, json!({ "message": "timed out" }))]);
-    assert_eq!(
-        bench.take_did(),
-        "stop relaying",
-        "session/new had no part in it"
-    );
-    bench.says(&request(3, "authenticate", json!({})));
+    assert!(bench.take_said().starts_with(&page(1)), "it has to be seen");
+    bench.says(&request(2, "authenticate", json!({})));
     bench.stderr(&(page(2) + &page(3)));
     assert_eq!(bench.take_did(), "relay http://127.0.0.1:3/back");
-    bench.stderr(&page(4));
-    assert_eq!(bench.take_did(), "relay http://127.0.0.1:4/back");
+    bench.stderr(&page(3));
+    assert_eq!(bench.take_did(), "");
+    bench.agent([answer(2, json!({}))]);
+    assert_eq!(bench.take_did(), "stop relaying", "the agent is signed in");
+}
+
+#[test]
+fn a_browser_sign_in_is_over_with_the_last_that_waits() {
+    let mut bench = Bench::at_terminal();
+    bench.welcomes("A");
+    open(&mut bench, 1);
+    bench.stderr(&page(1));
+    bench.take_did();
+    // These may wait for the same one, whose page the agent shows once.
+    open(&mut bench, 2);
+    bench.says(&request(3, "authenticate", json!({})));
+    bench.says(&notification("$/cancel_request", json!({ "requestId": 1 })));
+    bench.agent([failure(2, json!({ "message": "sign in" }))]);
+    assert_eq!(bench.take_did(), "");
+    bench.agent([failure(3, json!({ "message": "timed out" }))]);
+    assert_eq!(bench.take_did(), "stop relaying");
+}
+
+#[test]
+fn a_page_that_is_shown_again_is_asked_about_again() {
+    let mut bench = Bench::at_terminal();
+    bench.welcomes("A");
+    bench.on(Event::Relayed);
+    bench.says(&request(1, "authenticate", json!({})));
+    bench.stderr(&page(1));
+    bench.take_did();
+    bench.on(Event::Relayed);
+    assert_eq!(bench.take_did(), "");
+    bench.stderr(&page(1));
+    assert_eq!(bench.take_did(), "relay http://127.0.0.1:1/back");
+    bench.on(Event::Relayed);
+    bench.agent([answer(1, json!({}))]);
+    assert_eq!(bench.take_did(), "", "nothing is asked any more");
 }
 
 #[test]
@@ -383,6 +414,12 @@ fn a_browser_sign_in_outlives_the_connection_it_came_on() {
     bench.wait(1.0);
     bench.welcomes("B");
     assert!(!bench.take_did().contains("stop"));
+    bench.take_said();
+    bench.stderr(&page(2));
+    assert_eq!(bench.take_did(), "relay http://127.0.0.1:2/back");
+    assert!(bench.take_said().starts_with(&page(2)));
+    bench.stderr("quiet\n");
+    assert_eq!(bench.take_said(), "");
     bench.agent([answer(1, json!({}))]);
     assert_eq!(bench.take_did(), "stop relaying");
 }

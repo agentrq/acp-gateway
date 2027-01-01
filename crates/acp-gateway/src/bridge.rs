@@ -117,6 +117,8 @@ pub enum Event {
     Exited(Option<i32>, Option<String>),
     /// The sign-in at the terminal is over, or why it did not work.
     SignedIn(Result<(), String>),
+    /// The person answered [`Action::Relay`]'s question, or gave up.
+    Relayed,
     /// The gateway is told to end, by this signal.
     Signal(&'static str),
     /// A time [`Bridge::deadline`] named has come.
@@ -384,6 +386,7 @@ impl Bridge {
             }
             Event::Exited(code, signal) => self.agent_exited(code, signal.as_deref()),
             Event::SignedIn(outcome) => self.signed_in(outcome),
+            Event::Relayed => self.relayed(),
             Event::Signal(signal) => {
                 self.say(format!(
                     "\n[acp-gateway] Received {signal}, shutting down..."

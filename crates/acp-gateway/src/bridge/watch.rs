@@ -38,11 +38,20 @@ pub(super) struct Watch {
 struct Browser {
     /// Where the browser is sent back to, on this machine.
     redirect: Url,
-    /// The requests the agent may be doing this for: it is over with them.
-    /// AgentRQ may have forgotten them, with the connection they came on.
+    /// The requests that were open meanwhile: it is over with the last of
+    /// them. AgentRQ may have forgotten them, with the connection they came on.
     requests: Vec<Id>,
-    /// Whether the person here is asked for the address.
-    asking: bool,
+    question: Question,
+}
+
+/// The question for the address the browser ended up on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Question {
+    Asked,
+    /// It was answered, or the person gave up.
+    Over,
+    /// Nobody is here to answer it.
+    Impossible,
 }
 
 /// A request to open a session.
@@ -92,8 +101,7 @@ pub(super) fn error_text(error: &Object<'_>) -> String {
 }
 
 /// Keeps the end of what was said.
-fn keep(kept: &mut Vec<u8>, bytes: &[u8]) {
-    kept.extend_from_slice(bytes);
+fn trim(kept: &mut Vec<u8>) {
     let over = kept.len().saturating_sub(STDERR_KEPT);
     kept.drain(..over);
 }
@@ -121,8 +129,23 @@ impl Bridge {
 
     /// Takes back the question for the browser's address, if it is asked.
     pub(super) fn stop_relaying(&mut self) {
-        if let Some(Browser { asking: true, .. }) = self.talk.watch.browser.take() {
+        let browser = self.talk.watch.browser.take();
+        if browser.is_some_and(|browser| browser.question == Question::Asked) {
             self.actions.push(Action::StopRelaying);
+        }
+    }
+
+    /// The question is over. The agent may show its page again.
+    pub(super) fn relayed(&mut self) {
+        if let Some(browser) = &mut self.talk.watch.browser {
+            browser.question = Question::Over;
+        }
+    }
+
+    /// This request came while the agent may wait for a browser.
+    fn browser_for(&mut self, id: &Id) {
+        if let Some(browser) = &mut self.talk.watch.browser {
+            browser.requests.push(id.clone());
         }
     }
 
@@ -141,46 +164,51 @@ impl Bridge {
     fn watch_for_browser(&mut self, bytes: &[u8]) {
         let watch = &mut self.talk.watch;
         let asked_to = !watch.signing_in.is_empty();
-        if !asked_to && watch.opening.is_empty() {
+        if !asked_to && watch.opening.is_empty() && watch.browser.is_none() {
             return;
         }
         watch.heard.extend_from_slice(bytes);
         let whole = watch.heard.iter().rposition(|&byte| byte == b'\n');
         let lines: Vec<u8> = watch.heard.drain(..whole.map_or(0, |at| at + 1)).collect();
-        keep(&mut watch.heard, &[]);
+        trim(&mut watch.heard);
         let lines = String::from_utf8_lossy(&lines);
         // The latest is the one that is waited for.
         let Some(redirect) = lines.lines().rev().find_map(loopback_redirect) else {
             return;
         };
-        let known = watch.browser.as_ref().map(|browser| &browser.redirect);
-        if known == Some(&redirect) {
-            return;
-        }
-        let asking = (self.settings.interactive)();
-        let signing_in = watch.signing_in.iter().map(|(id, _)| id);
-        let opening = watch.opening.iter().map(|opening| &opening.id);
-        let requests = if asked_to {
-            signing_in.cloned().collect()
-        } else {
-            opening.cloned().collect()
+        let requests = match watch.browser.take() {
+            Some(known) if known.redirect == redirect && known.question != Question::Over => {
+                watch.browser = Some(known);
+                return;
+            }
+            Some(earlier) => earlier.requests,
+            None => {
+                let signing_in = watch.signing_in.iter().map(|(id, _)| id);
+                let opening = watch.opening.iter().map(|opening| &opening.id);
+                signing_in.chain(opening).cloned().collect()
+            }
         };
+        let here = (self.settings.interactive)();
         watch.browser = Some(Browser {
             redirect: redirect.clone(),
             requests,
-            asking,
+            question: if here {
+                Question::Asked
+            } else {
+                Question::Impossible
+            },
         });
         if !asked_to {
             // AgentRQ did not ask for it, so nobody knows yet.
-            watch.showing = true;
+            watch.showing = !watch.opening.is_empty();
             self.show_kept();
-            self.say_everywhere(if asking {
+            self.say_everywhere(if here {
                 "[auth] The agent started browser sign-in during session setup; waiting for sign-in..."
             } else {
                 "[auth] The agent started browser sign-in during session setup, but no interactive terminal is attached; run `acp-gateway --login` to re-authenticate."
             }.into());
         }
-        if asking {
+        if here {
             self.actions.push(Action::Relay(redirect));
         }
     }
@@ -193,6 +221,7 @@ impl Bridge {
             "[auth] The agent requires authentication ({method}); waiting for sign-in..."
         ));
         self.talk.watch.signing_in.push((id.clone(), method));
+        self.browser_for(id);
     }
 
     pub(super) fn watch_opening(&mut self, id: &Id, method: &str) {
@@ -203,6 +232,7 @@ impl Bridge {
             stalled: false,
             said_something: false,
         });
+        self.browser_for(id);
     }
 
     /// The agent answered a request, with this error if it failed.
@@ -211,6 +241,9 @@ impl Bridge {
         let watch = &mut self.talk.watch;
         if let Some(at) = watch.signing_in.iter().position(|(asked, _)| asked == id) {
             let (_, method) = watch.signing_in.remove(at);
+            if error.is_none() {
+                self.stop_relaying();
+            }
             self.say(match error {
                 Some(error) => format!(
                     "[auth] Authentication failed ({method}): {}",
@@ -295,10 +328,12 @@ impl Bridge {
         }
         if verbose || watch.showing || !watch.signing_in.is_empty() {
             self.actions.push(Action::Show(bytes.to_vec()));
-        } else if !watch.opening.is_empty() {
-            keep(&mut watch.unshown, bytes);
+        } else if !watch.opening.is_empty() || watch.browser.is_some() {
+            watch.unshown.extend_from_slice(bytes);
         }
+        // It shows all that was kept, so only the rest is cut.
         self.watch_for_browser(bytes);
+        trim(&mut self.talk.watch.unshown);
     }
 
     fn show_kept(&mut self) {
