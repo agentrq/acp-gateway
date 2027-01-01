@@ -164,7 +164,7 @@ impl Bridge {
         talk.closing.clear();
         talk.prompts.clear();
         talk.prompts.extend(told);
-        talk.watch.clear();
+        self.stop_watching();
         self.let_go();
     }
 

@@ -248,3 +248,100 @@ fn everything_is_shown_once_when_asked_for() {
     bench.agent([failure(1, json!({ "code": 1 }))]);
     assert_eq!(bench.said, "said\n[acp-gateway] session/new failed: 1\n");
 }
+
+const PAGE: &str = "Open https://sign.in/?redirect_uri=http%3A%2F%2F127.0.0.1%3A9%2Fback&state=s";
+const RELAY: &str = "relay http://127.0.0.1:9/back";
+
+#[test]
+fn a_browser_sign_in_is_helped_along() {
+    let mut bench = Bench::at_terminal();
+    bench.welcomes("A");
+    bench.take_did();
+    // Nobody is signing in, so this is about something else.
+    bench.stderr(&format!("{PAGE}\n"));
+    bench.says(&request(1, "authenticate", json!({ "methodId": "web" })));
+    bench.stderr("\n");
+    assert_eq!(bench.take_did(), "");
+    let (start, end) = PAGE.split_at(40);
+    bench.stderr(start);
+    bench.stderr(end);
+    assert_eq!(bench.take_did(), "", "the address may go on");
+    bench.stderr("\n");
+    assert_eq!(bench.take_did(), RELAY);
+    bench.stderr(&format!("{PAGE}\n"));
+    assert_eq!(bench.take_did(), "", "once is enough");
+    assert_eq!(reported(&bench), "", "AgentRQ asked for it");
+    bench.take_said();
+    bench.agent([answer(1, json!({}))]);
+    assert_eq!(bench.take_said(), "[auth] Logged in with \"web\".\n");
+    assert_eq!(bench.take_did(), "stop relaying");
+
+    // What was said before counts for nothing now.
+    bench.says(&request(2, "authenticate", json!({})));
+    bench.stderr("\n");
+    assert_eq!(bench.take_did(), "");
+    bench.stderr(&format!("{PAGE}\n"));
+    assert_eq!(bench.take_did(), RELAY);
+    bench.says(&notification("$/cancel_request", json!({ "requestId": 2 })));
+    assert_eq!(bench.take_did(), "stop relaying");
+}
+
+#[test]
+fn a_session_that_waits_for_a_browser_says_so() {
+    let mut bench = Bench::at_terminal();
+    bench.welcomes("A");
+    open(&mut bench, 1);
+    open(&mut bench, 2);
+    bench.take_did();
+    bench.take_said();
+    bench.stderr(&format!("{PAGE}\n"));
+    let hint =
+        "[auth] The agent started browser sign-in during session setup; waiting for sign-in...";
+    assert_eq!(bench.take_said(), format!("{PAGE}\n{hint}\n"));
+    assert_eq!(
+        reported(&bench),
+        json!([PAGE]).to_string() + &json!([hint]).to_string()
+    );
+    assert_eq!(bench.take_did(), RELAY);
+    bench.wait(15.0);
+    assert!(
+        bench
+            .take_said()
+            .contains("waiting on the agent after 15 s (waiting for browser sign-in).\n")
+    );
+    bench.agent([answer(1, json!({}))]);
+    assert_eq!(bench.take_did(), "", "the other one still waits");
+    bench.agent([answer(2, json!({}))]);
+    assert_eq!(bench.take_did(), "stop relaying");
+
+    // An agent that goes takes the question with it.
+    for (gone, did) in [
+        (Event::Exited(Some(1), None), "stop relaying, close"),
+        (
+            Event::Frame(json!({ "agentrqBridge": "restart" }).to_string().into()),
+            "kill, stop relaying, start, close, connect",
+        ),
+    ] {
+        let mut bench = Bench::at_terminal();
+        bench.welcomes("A");
+        open(&mut bench, 1);
+        bench.stderr(&format!("{PAGE}\n"));
+        bench.take_did();
+        bench.on(gone);
+        assert_eq!(bench.take_did(), did);
+    }
+}
+
+#[test]
+fn a_browser_sign_in_without_a_terminal_is_only_told_of() {
+    let mut bench = bound();
+    open(&mut bench, 1);
+    bench.take_did();
+    bench.take_said();
+    bench.stderr(&format!("{PAGE}\n"));
+    assert!(bench.take_said().ends_with(
+        "no interactive terminal is attached; run `acp-gateway --login` to re-authenticate.\n"
+    ));
+    bench.agent([answer(1, json!({}))]);
+    assert_eq!(bench.take_did(), "");
+}

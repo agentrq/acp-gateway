@@ -433,6 +433,7 @@ fn settings(endpoint: String) -> Settings {
         program: String::new(),
         bridging: true,
         agent: "agent".into(),
+        interactive: false,
     }
 }
 

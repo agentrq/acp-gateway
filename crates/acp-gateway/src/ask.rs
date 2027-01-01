@@ -34,13 +34,15 @@ async fn carry_out(options: &Options, launch: &Launch) -> Result<(), String> {
         method: options.auth_method.as_deref(),
         interactive,
     };
+    if options.command == Command::Login {
+        return auth::sign_in(sign_in).await;
+    }
     let name = launch.command.join(" ");
     let (label, folder) = match options.command {
         Command::ListModels => ("list-models", Some(EmptyFolder::new()?)),
         Command::ListAuthMethods => ("list-auth-methods", None),
         Command::AgentInfo => ("agent-info", None),
-        Command::Logout => ("logout", None),
-        _ => ("login", None),
+        _ => ("logout", None),
     };
     let terminal = Terminal {
         interactive,
@@ -53,29 +55,19 @@ async fn carry_out(options: &Options, launch: &Launch) -> Result<(), String> {
     let done = match (options.command, &folder) {
         (Command::AgentInfo, _) => {
             log::print(&agent_info::describe(&agent.said, &name));
-            Ok(None)
+            Ok(())
         }
         (Command::ListAuthMethods, _) => {
             list_methods(&agent.said, &name, options.json);
-            Ok(None)
+            Ok(())
         }
         (Command::ListModels, Some(folder)) => {
-            list_models(&agent, folder, &name, options.json, sign_in)
-                .await
-                .map(|()| None)
+            list_models(&agent, folder, &name, options.json, sign_in).await
         }
-        (Command::Logout, _) => auth::sign_out(&agent)
-            .await
-            .map(|()| None)
-            .map_err(String::from),
-        _ => sign_in.run(&agent).await.map(Some),
+        _ => auth::sign_out(&agent).await.map_err(String::from),
     };
-    // The agent that signed in goes first, so that the check starts afresh.
     agent.end().await;
-    match done? {
-        Some(method) => sign_in.check(method.as_deref()).await,
-        None => Ok(()),
-    }
+    done
 }
 
 fn list_methods(said: &Value, name: &str, json: bool) {

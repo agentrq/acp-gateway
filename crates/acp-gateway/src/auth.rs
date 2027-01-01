@@ -160,6 +160,19 @@ pub struct SignIn<'a> {
     pub interactive: bool,
 }
 
+/// Signs the agent in, and makes sure that it is.
+pub async fn sign_in(sign_in: SignIn<'_>) -> Result<(), String> {
+    let terminal = Terminal {
+        interactive: sign_in.interactive,
+        offered: sign_in.interactive,
+    };
+    let agent = Agent::start(sign_in.launch, "login", terminal).await?;
+    let done = sign_in.run(&agent).await;
+    // The agent that signed in goes first, so that the check starts afresh.
+    agent.end().await;
+    sign_in.check(done?.as_deref()).await
+}
+
 impl SignIn<'_> {
     /// Signs the agent in, and returns what with: nothing when it knows no way.
     pub async fn run(&self, agent: &Agent) -> Result<Option<String>, String> {
@@ -479,7 +492,7 @@ async fn pick(methods: &[Method]) -> Option<&Method> {
 /// The address on this machine that a sign-in an agent shows sends the browser
 /// back to. A browser on another computer is sent to its own, where nobody
 /// listens, and the sign-in waits until it gives up.
-fn loopback_redirect(said: &str) -> Option<Url> {
+pub(crate) fn loopback_redirect(said: &str) -> Option<Url> {
     let ends = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>');
     said.split(ends).find_map(|word| {
         let start = [word.find("http://"), word.find("https://")];
@@ -514,7 +527,7 @@ fn to_deliver(answer: &str, redirect: &Url) -> Option<Url> {
 
 /// Takes the browser's last address from the person to the agent, as a browser
 /// on this machine would have.
-async fn relay(redirect: &Url) {
+pub(crate) async fn relay(redirect: &Url) {
     let host = redirect.host_str().unwrap_or_default();
     let port = redirect
         .port()
