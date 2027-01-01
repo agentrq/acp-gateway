@@ -390,9 +390,9 @@ describe("withSessionId and withRequestId", () => {
   it("leaves numbers no double can hold as they were written", () => {
     const frame = '{"params":{"sessionId":"a","n":12345678901234567890,"e":1e400,"f":1.5,"s":"12345678901234567890"}}';
     expect(withSessionId(frame, "b")).toBe(frame.replace('"a"', '"b"'));
-    expect(withRequestId('{"params":{"requestId":1,"n":9007199254740993}}', 2)).toBe(
-      '{"params":{"requestId":2,"n":9007199254740993}}',
-    );
+    for (const n of ["9007199254740993", "1735689600.123456789", "900719925474099.25", "0.12345678901234567", "1E5", "-0", "-0.0"]) {
+      expect(withRequestId(`{"params":{"requestId":1,"n":${n}}}`, 2)).toBe(`{"params":{"requestId":2,"n":${n}}}`);
+    }
   });
 
   it("replaces only the session id", () => {

@@ -466,8 +466,8 @@ export function rpcShape(frame: string): RpcShape | undefined {
   return { id, method, params, result: m.result, error, isResponse: method === undefined && id !== undefined };
 }
 
-/** What may be a number that a double cannot hold: a long one, or one with an exponent. */
-const LONG_NUMBER = /\d{16}|\d[eE]/;
+/** What may be a number that a double cannot hold: 16 digits or more, an exponent, or minus zero. */
+const LONG_NUMBER = /\d(?:\.?\d){15}|\d[eE]|-0(?!\d)/;
 
 /**
  * Parses a frame that is changed and written again. A number that a double
