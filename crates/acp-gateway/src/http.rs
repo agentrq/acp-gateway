@@ -5,37 +5,123 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
-use rustls::pki_types::CertificateDer;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{VerifierBuilderError, WebPkiServerVerifier};
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tokio_tungstenite::tungstenite::http::Uri;
 
-/// Whom the gateway trusts: this machine's certificates, as a company's own
-/// are only there, and Mozilla's, for a machine that has none. Node's variable
-/// for more of them counts as well. They are read once.
+/// Whom the gateway trusts: Mozilla's certificates, those Node's variable for
+/// more of them names, and this machine's, as a company's own may only be there.
 pub fn tls() -> Result<Arc<ClientConfig>, String> {
     static READ: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
     let extra = || std::env::var_os("NODE_EXTRA_CA_CERTS");
-    READ.get_or_init(|| tls_with(extra().as_deref().map(Path::new)))
+    READ.get_or_init(|| tls_with(extra().as_deref().map(Path::new), machines))
         .clone()
 }
 
-fn tls_with(extra: Option<&Path>) -> Result<Arc<ClientConfig>, String> {
+fn machines() -> Vec<CertificateDer<'static>> {
+    rustls_native_certs::load_native_certs().certs
+}
+
+fn tls_with(extra: Option<&Path>, machines: Certificates) -> Result<Arc<ClientConfig>, String> {
     let mut roots = RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
     if let Some(file) = extra {
         roots.add_parsable_certificates(extra_certificates(file));
     }
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let trust = Trust {
+        known: verifier(roots.clone(), Arc::clone(&provider)).map_err(|error| error.to_string())?,
+        all: OnceLock::new(),
+        roots,
+        machines,
+        provider: Arc::clone(&provider),
+    };
     let config =
         ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions();
     Ok(Arc::new(
         config
             .map_err(|error| error.to_string())?
-            .with_root_certificates(roots)
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(trust))
             .with_no_client_auth(),
     ))
+}
+
+type Certificates = fn() -> Vec<CertificateDer<'static>>;
+type Verifier = Result<Arc<WebPkiServerVerifier>, VerifierBuilderError>;
+
+fn verifier(roots: RootCertStore, provider: Arc<CryptoProvider>) -> Verifier {
+    WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider).build()
+}
+
+/// Checks servers as rustls does by itself, but reads this machine's
+/// certificates only for a server that is not trusted without them: on a Mac
+/// that takes longer than all else at the start.
+#[derive(Debug)]
+struct Trust {
+    known: Arc<WebPkiServerVerifier>,
+    /// With this machine's certificates, once they were needed.
+    all: OnceLock<Option<Arc<WebPkiServerVerifier>>>,
+    roots: RootCertStore,
+    machines: Certificates,
+    provider: Arc<CryptoProvider>,
+}
+
+impl Trust {
+    fn all(&self) -> Option<&Arc<WebPkiServerVerifier>> {
+        let all = self.all.get_or_init(|| {
+            let mut roots = self.roots.clone();
+            roots.add_parsable_certificates((self.machines)());
+            verifier(roots, Arc::clone(&self.provider)).ok()
+        });
+        all.as_ref()
+    }
+}
+
+impl ServerCertVerifier for Trust {
+    fn verify_server_cert(
+        &self,
+        server: &CertificateDer<'_>,
+        between: &[CertificateDer<'_>],
+        name: &ServerName<'_>,
+        ocsp: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let known = self
+            .known
+            .verify_server_cert(server, between, name, ocsp, now);
+        known.or_else(|error| {
+            self.all().map_or(Err(error), |all| {
+                all.verify_server_cert(server, between, name, ocsp, now)
+            })
+        })
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        server: &CertificateDer<'_>,
+        signed: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.known.verify_tls12_signature(message, server, signed)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        server: &CertificateDer<'_>,
+        signed: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.known.verify_tls13_signature(message, server, signed)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.known.supported_verify_schemes()
+    }
 }
 
 /// The certificates of a PEM file; none when it cannot be read.
@@ -214,7 +300,91 @@ pub fn because(error: &dyn std::error::Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+    use rustls::{ProtocolVersion, ServerConfig, SupportedProtocolVersion};
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
+
     use super::*;
+
+    type Issuer = CertifiedIssuer<'static, KeyPair>;
+
+    /// Somebody who signs certificates. They all have the same name.
+    fn issuer() -> Issuer {
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap()
+    }
+
+    /// Connects to `name`, which shows a certificate for `localhost` by `issuer`.
+    async fn shake_hands(
+        config: &Arc<ClientConfig>,
+        issuer: &Issuer,
+        name: &'static str,
+        version: &'static SupportedProtocolVersion,
+    ) -> Result<ProtocolVersion, String> {
+        let key = KeyPair::generate().unwrap();
+        let shown = CertificateParams::new(["localhost".to_owned()]).unwrap();
+        let shown = shown.signed_by(&key, issuer).unwrap().der().clone();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![shown], key.into())
+            .unwrap();
+        let (here, there) = tokio::io::duplex(64 * 1024);
+        let connector = TlsConnector::from(Arc::clone(config));
+        let (client, _server) = tokio::join!(
+            connector.connect(ServerName::try_from(name).unwrap(), here),
+            TlsAcceptor::from(Arc::new(server)).accept(there),
+        );
+        let client = client.map_err(|error| error.to_string())?;
+        Ok(client.get_ref().1.protocol_version().unwrap())
+    }
+
+    #[tokio::test]
+    async fn this_machines_certificates_count_but_are_read_only_when_needed() {
+        static MACHINES: OnceLock<Issuer> = OnceLock::new();
+        static READ: AtomicUsize = AtomicUsize::new(0);
+        let machines = || {
+            READ.fetch_add(1, Ordering::Relaxed);
+            vec![MACHINES.get_or_init(issuer).der().clone()]
+        };
+        let named = issuer();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), named.pem()).unwrap();
+        let config = tls_with(Some(file.path()), machines).unwrap();
+
+        let (new, old) = (&rustls::version::TLS13, &rustls::version::TLS12);
+        let met = shake_hands(&config, &named, "localhost", new).await;
+        assert_eq!(met, Ok(ProtocolVersion::TLSv1_3));
+        assert_eq!(READ.load(Ordering::Relaxed), 0);
+
+        let company = MACHINES.get_or_init(issuer);
+        for (version, spoken) in [
+            (new, ProtocolVersion::TLSv1_3),
+            (old, ProtocolVersion::TLSv1_2),
+        ] {
+            let met = shake_hands(&config, company, "localhost", version).await;
+            assert_eq!(met, Ok(spoken));
+        }
+        // Nobody else is trusted, nor somebody known under another name.
+        let met = shake_hands(&config, &issuer(), "localhost", new).await;
+        assert!(met.unwrap_err().contains("invalid peer certificate"));
+        for known in [&named, company] {
+            let met = shake_hands(&config, known, "elsewhere", new).await;
+            assert!(met.unwrap_err().contains("not valid for name"));
+        }
+        assert_eq!(READ.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn this_machines_certificates_can_be_read() {
+        // There may be none, as on a small server.
+        let _some = machines();
+    }
 
     fn proxies(variables: &[(&str, &str)]) -> Proxies {
         let on = [("NODE_USE_ENV_PROXY", "1")];
@@ -312,7 +482,7 @@ mod tests {
     #[test]
     fn a_client_can_be_made() {
         assert!(client().is_ok());
-        assert!(tls_with(Some("/gone".as_ref())).is_ok());
+        assert!(tls_with(Some("/gone".as_ref()), Vec::new).is_ok());
     }
 
     #[test]
