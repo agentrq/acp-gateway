@@ -1,9 +1,10 @@
 //! The test's end of a running fake agent.
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::tcp::OwnedWriteHalf;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use crate::within;
 
@@ -14,7 +15,7 @@ pub struct Agent {
     /// The directory it was started in.
     pub cwd: String,
     env: Value,
-    reports: Lines<BufReader<OwnedReadHalf>>,
+    reports: UnboundedReceiver<String>,
     orders: OwnedWriteHalf,
 }
 
@@ -25,11 +26,21 @@ impl Agent {
         let hello = within("the agent's hello", reports.next_line()).await;
         let hello: Value = serde_json::from_str(&hello.unwrap().unwrap()).unwrap();
         let hello = &hello["hello"];
+        // Taken at once, even while the test does not look: a socket that is
+        // full one way may hold up the other way too.
+        let (taken, reported) = unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok(Some(report)) = reports.next_line().await {
+                if taken.send(report).is_err() {
+                    break;
+                }
+            }
+        });
         Self {
             args: serde_json::from_value(hello["args"].clone()).unwrap(),
             cwd: hello["cwd"].as_str().unwrap().to_owned(),
             env: hello["env"].clone(),
-            reports,
+            reports: reported,
             orders,
         }
     }
@@ -40,7 +51,7 @@ impl Agent {
     }
 
     async fn report(&mut self) -> Option<Value> {
-        let line = self.reports.next_line().await.ok().flatten()?;
+        let line = self.reports.recv().await?;
         Some(serde_json::from_str(&line).unwrap())
     }
 

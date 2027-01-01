@@ -28,6 +28,7 @@ webpki-roots.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
 tempfile.workspace = true
 
 [lints]

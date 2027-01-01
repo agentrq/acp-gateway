@@ -1,0 +1,5 @@
+[env]
+# AWS-LC would else gather randomness of its own before its first random number,
+# which takes 20 to 40 ms at every start. Without, it takes the system's and the
+# processor's, as other libraries do.
+AWS_LC_SYS_NO_JITTER_ENTROPY = "1"

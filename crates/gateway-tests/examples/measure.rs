@@ -335,6 +335,12 @@ async fn soak(seconds: u64, seed: u64) {
             if random.below(3) == 0 {
                 connection.close(1012, "restarting").await;
             } else {
+                // Some of these are still unread when the connection goes.
+                for _ in 0..random.below(2) * 500 {
+                    ticks += 1;
+                    connection.send(&tick(ticks)).await;
+                    out.push(Some(ticks));
+                }
                 connection.cut();
             }
             connection = server.connection().await;
