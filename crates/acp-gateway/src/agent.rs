@@ -17,15 +17,13 @@ use tokio::time::Instant;
 
 use crate::bridge::Event;
 use crate::launch::Launch;
-use crate::process::Process;
+use crate::process::{PARTING, Process};
 use crate::{json, log, prompt};
 
 /// How much of an agent's stderr is kept to explain a failure, in bytes.
 const TAIL: usize = 8 * 1024;
 /// What an agent asks for a sign-in with. Agents use it for other refusals too.
 const AUTH_REQUIRED: i64 = -32000;
-/// How long an agent may take to go once it was asked to.
-const PARTING: Duration = Duration::from_secs(2);
 /// How long an agent that will write no more may take to exit, which says more.
 const SILENCE: Duration = Duration::from_secs(1);
 

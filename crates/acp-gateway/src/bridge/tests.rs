@@ -40,7 +40,7 @@ fn settings() -> Settings {
         program: "/gateway".into(),
         bridging: true,
         agent: "agent".into(),
-        interactive: false,
+        interactive: || false,
     }
 }
 
@@ -64,7 +64,7 @@ impl Bench {
     /// One at a terminal where someone can sign the agent in.
     fn at_terminal() -> Self {
         let settings = Settings {
-            interactive: true,
+            interactive: || true,
             ..settings()
         };
         let mut bench = Self::with(settings, false);
@@ -506,6 +506,17 @@ fn an_agent_is_signed_in_at_the_terminal() {
     bench.closes(4003, "");
     assert_eq!(bench.take_said(), "[acp-gateway] No.\n");
     assert_eq!(bench.take_did(), "start, connect, close, kill, exit 1");
+}
+
+#[test]
+fn an_agent_that_is_gone_already_is_signed_in_too() {
+    let mut bench = Bench::at_terminal();
+    bench.says(&json!({ "agentrqBridge": "error", "code": "auth_required" }));
+    bench.take_did();
+    bench.on(Event::Exited(Some(1), None));
+    assert_eq!(bench.take_did(), "close, sign in");
+    bench.wait(100.0);
+    assert_eq!(bench.take_did(), "", "it is not started again meanwhile");
 }
 
 #[test]

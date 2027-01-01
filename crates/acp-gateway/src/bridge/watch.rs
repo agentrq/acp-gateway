@@ -3,6 +3,8 @@
 
 use std::time::{Duration, Instant};
 
+use url::Url;
+
 use super::{Action, Bridge};
 use crate::auth::loopback_redirect;
 use crate::json::Object;
@@ -24,12 +26,23 @@ pub(super) struct Watch {
     unshown: Vec<u8>,
     /// Whether that took so long that stderr is shown as it comes.
     showing: bool,
-    /// What the agent said on stderr meanwhile, until that names a sign-in.
+    /// The line the agent has not finished on stderr, which may name a sign-in.
     heard: Vec<u8>,
-    /// Whether the agent waits for a browser to come back to it.
-    in_browser: bool,
+    browser: Option<Browser>,
     /// What the agent called its latest tool calls, newest last.
     titles: Vec<(String, String)>,
+}
+
+/// A sign-in in a browser that the agent waits for.
+#[derive(Debug)]
+struct Browser {
+    /// Where the browser is sent back to, on this machine.
+    redirect: Url,
+    /// The requests the agent may be doing this for: it is over with them.
+    /// AgentRQ may have forgotten them, with the connection they came on.
+    requests: Vec<Id>,
+    /// Whether the person here is asked for the address.
+    asking: bool,
 }
 
 /// A request to open a session.
@@ -103,8 +116,22 @@ impl Bridge {
         watch.showing = false;
         if watch.signing_in.is_empty() {
             watch.heard.clear();
-            if std::mem::take(&mut watch.in_browser) && self.settings.interactive {
-                self.actions.push(Action::StopRelaying);
+        }
+    }
+
+    /// Takes back the question for the browser's address, if it is asked.
+    pub(super) fn stop_relaying(&mut self) {
+        if let Some(Browser { asking: true, .. }) = self.talk.watch.browser.take() {
+            self.actions.push(Action::StopRelaying);
+        }
+    }
+
+    /// This request is over, and with the last of them the browser's sign-in.
+    fn browser_done(&mut self, id: &Id) {
+        if let Some(browser) = &mut self.talk.watch.browser {
+            browser.requests.retain(|request| request != id);
+            if browser.requests.is_empty() {
+                self.stop_relaying();
             }
         }
     }
@@ -113,31 +140,47 @@ impl Bridge {
     /// in or opens a session.
     fn watch_for_browser(&mut self, bytes: &[u8]) {
         let watch = &mut self.talk.watch;
-        if watch.in_browser || (watch.signing_in.is_empty() && watch.opening.is_empty()) {
+        let asked_to = !watch.signing_in.is_empty();
+        if !asked_to && watch.opening.is_empty() {
             return;
         }
-        keep(&mut watch.heard, bytes);
-        // The last line may still go on.
-        let Some(end) = watch.heard.iter().rposition(|&byte| byte == b'\n') else {
+        watch.heard.extend_from_slice(bytes);
+        let whole = watch.heard.iter().rposition(|&byte| byte == b'\n');
+        let lines: Vec<u8> = watch.heard.drain(..whole.map_or(0, |at| at + 1)).collect();
+        keep(&mut watch.heard, &[]);
+        let lines = String::from_utf8_lossy(&lines);
+        // The latest is the one that is waited for.
+        let Some(redirect) = lines.lines().rev().find_map(loopback_redirect) else {
             return;
         };
-        let heard = String::from_utf8_lossy(&watch.heard[..end]);
-        let Some(redirect) = loopback_redirect(&heard) else {
+        let known = watch.browser.as_ref().map(|browser| &browser.redirect);
+        if known == Some(&redirect) {
             return;
+        }
+        let asking = (self.settings.interactive)();
+        let signing_in = watch.signing_in.iter().map(|(id, _)| id);
+        let opening = watch.opening.iter().map(|opening| &opening.id);
+        let requests = if asked_to {
+            signing_in.cloned().collect()
+        } else {
+            opening.cloned().collect()
         };
-        watch.in_browser = true;
-        let interactive = self.settings.interactive;
-        if watch.signing_in.is_empty() {
+        watch.browser = Some(Browser {
+            redirect: redirect.clone(),
+            requests,
+            asking,
+        });
+        if !asked_to {
             // AgentRQ did not ask for it, so nobody knows yet.
             watch.showing = true;
             self.show_kept();
-            self.say_everywhere(if interactive {
+            self.say_everywhere(if asking {
                 "[auth] The agent started browser sign-in during session setup; waiting for sign-in..."
             } else {
                 "[auth] The agent started browser sign-in during session setup, but no interactive terminal is attached; run `acp-gateway --login` to re-authenticate."
             }.into());
         }
-        if interactive {
+        if asking {
             self.actions.push(Action::Relay(redirect));
         }
     }
@@ -164,6 +207,7 @@ impl Bridge {
 
     /// The agent answered a request, with this error if it failed.
     pub(super) fn watched_answered(&mut self, id: &Id, error: Option<&Object<'_>>) {
+        self.browser_done(id);
         let watch = &mut self.talk.watch;
         if let Some(at) = watch.signing_in.iter().position(|(asked, _)| asked == id) {
             let (_, method) = watch.signing_in.remove(at);
@@ -197,6 +241,7 @@ impl Bridge {
 
     /// AgentRQ took a request back.
     pub(super) fn watched_cancelled(&mut self, id: &Id) {
+        self.browser_done(id);
         let watch = &mut self.talk.watch;
         watch.signing_in.retain(|(asked, _)| asked != id);
         if let Some(opening) = self.talk.watch.take_opening(id) {
@@ -216,7 +261,7 @@ impl Bridge {
         for opening in &mut watch.opening {
             if !opening.stalled && opening.since + STALLED <= now {
                 opening.stalled = true;
-                let hint = if watch.in_browser {
+                let hint = if watch.browser.is_some() {
                     " (waiting for browser sign-in)."
                 } else if opening.said_something {
                     "."

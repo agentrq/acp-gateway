@@ -54,8 +54,8 @@ pub struct Settings {
     pub bridging: bool,
     /// What to call an agent that does not say its name.
     pub agent: String,
-    /// Whether someone is at the terminal, who can sign the agent in.
-    pub interactive: bool,
+    /// Tells whether someone is at the terminal now, who can sign the agent in.
+    pub interactive: fn() -> bool,
 }
 
 /// The time, by two clocks. The steady one never goes back, but stands still
@@ -160,7 +160,8 @@ pub enum Action {
     /// Sign the agent in at the terminal, while none runs.
     SignIn,
     /// Ask at the terminal for the address the browser ended up on, and hand
-    /// it to the agent, which waits for it here.
+    /// it to the agent, which waits for it here. Takes the place of an earlier
+    /// such question.
     Relay(Url),
     /// Stop asking for that.
     StopRelaying,

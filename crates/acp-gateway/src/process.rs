@@ -18,6 +18,8 @@ use crate::lines::{Line, LineSplitter, MAX_LINE_BYTES};
 /// How long what an agent said last may take to arrive once it is gone. A
 /// process it started may hold its streams open for ever.
 const LAST_WORDS: Duration = Duration::from_secs(1);
+/// How long an agent may take to go once it was asked to.
+pub(crate) const PARTING: Duration = Duration::from_secs(2);
 const READ_AT_ONCE: usize = 64 * 1024;
 
 /// An agent process and its streams.

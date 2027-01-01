@@ -8,6 +8,31 @@ pub fn is_interactive() -> bool {
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
+/// Whether a question can be asked while the gateway goes on with its work. The
+/// system suspends one that runs in the background when it touches the terminal.
+pub fn can_ask() -> bool {
+    is_interactive() && in_foreground()
+}
+
+#[cfg(unix)]
+fn in_foreground() -> bool {
+    // A terminal that does not know of jobs suspends nobody.
+    rustix::termios::tcgetpgrp(std::io::stdin())
+        .map_or(true, |group| group == rustix::process::getpgrp())
+}
+
+#[cfg(not(unix))]
+fn in_foreground() -> bool {
+    true
+}
+
+/// Forgets what was typed before there was anything to answer.
+pub fn forget_typed() {
+    // A Windows console that is read by lines offers no such thing.
+    #[cfg(unix)]
+    let _gone = rustix::termios::tcflush(std::io::stdin(), rustix::termios::QueueSelector::IFlush);
+}
+
 /// Shows `question` and waits for a line. Nothing comes back when the person
 /// gave up. The question is over when this is dropped, and a second one waits
 /// until the first is answered.

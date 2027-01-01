@@ -73,7 +73,7 @@ pub(super) struct Link {
     /// Whether AgentRQ said that it will not have this gateway.
     refused: bool,
     /// Whether it said that the agent has to be signed in, and that can be done here.
-    sign_in: bool,
+    pub(super) sign_in: bool,
 }
 
 #[derive(Debug)]
@@ -371,11 +371,14 @@ impl Bridge {
     }
 
     /// Has the agent signed in here, as AgentRQ cannot.
-    fn sign_in(&mut self) {
+    pub(super) fn sign_in(&mut self) {
         self.say("[acp-gateway] The agent needs a login AgentRQ cannot run; logging it in at this terminal.".into());
         self.stop_watching();
-        self.process = None;
-        self.actions.extend([Action::Kill, Action::SignIn]);
+        self.stop_relaying();
+        if self.process.take().is_some() {
+            self.actions.push(Action::Kill);
+        }
+        self.actions.push(Action::SignIn);
     }
 
     pub(super) fn signed_in(&mut self, outcome: Result<(), String>) {
@@ -391,7 +394,7 @@ impl Bridge {
     /// Whether signing in at the terminal may help.
     fn can_sign_in(&self) -> bool {
         let lately = |at| self.now.since(at) <= SIGN_IN_AGAIN;
-        self.settings.interactive && !self.signed_in.is_some_and(lately)
+        !self.signed_in.is_some_and(lately) && (self.settings.interactive)()
     }
 
     /// The agent is gone, and the connection with it until the next one runs.

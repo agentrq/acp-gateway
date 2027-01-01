@@ -345,3 +345,44 @@ fn a_browser_sign_in_without_a_terminal_is_only_told_of() {
     bench.agent([answer(1, json!({}))]);
     assert_eq!(bench.take_did(), "");
 }
+
+fn page(port: u16) -> String {
+    format!("Open https://x/?redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}%2Fback\n")
+}
+
+#[test]
+fn the_latest_browser_sign_in_is_the_one_that_is_helped() {
+    let mut bench = Bench::at_terminal();
+    bench.welcomes("A");
+    open(&mut bench, 1);
+    bench.says(&request(2, "authenticate", json!({})));
+    bench.take_did();
+    // Much may follow it at once.
+    bench.stderr(&format!("{}{}", page(1), "x\n".repeat(9000)));
+    assert_eq!(bench.take_did(), "relay http://127.0.0.1:1/back");
+    bench.agent([failure(2, json!({ "message": "timed out" }))]);
+    assert_eq!(
+        bench.take_did(),
+        "stop relaying",
+        "session/new had no part in it"
+    );
+    bench.says(&request(3, "authenticate", json!({})));
+    bench.stderr(&(page(2) + &page(3)));
+    assert_eq!(bench.take_did(), "relay http://127.0.0.1:3/back");
+    bench.stderr(&page(4));
+    assert_eq!(bench.take_did(), "relay http://127.0.0.1:4/back");
+}
+
+#[test]
+fn a_browser_sign_in_outlives_the_connection_it_came_on() {
+    let mut bench = Bench::at_terminal();
+    bench.welcomes("A");
+    open(&mut bench, 1);
+    bench.stderr(&page(1));
+    bench.closes(4001, "");
+    bench.wait(1.0);
+    bench.welcomes("B");
+    assert!(!bench.take_did().contains("stop"));
+    bench.agent([answer(1, json!({}))]);
+    assert_eq!(bench.take_did(), "stop relaying");
+}

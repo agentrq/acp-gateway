@@ -17,7 +17,8 @@ use crate::endpoint::preflight_url;
 use crate::http;
 use crate::launch::Launch;
 use crate::log::{debug, is_verbose, say};
-use crate::process::Process;
+use crate::process::{PARTING, Process};
+use crate::prompt;
 use crate::signals::Signals;
 
 use self::socket::Socket;
@@ -43,6 +44,8 @@ struct World {
     /// The way to sign in that was asked for, and the sign-in at the terminal.
     method: Option<String>,
     signing_in: Option<Pending<Result<(), String>>>,
+    /// The last agent, while it ends on its own.
+    parting: Option<JoinHandle<()>>,
     /// Asking the person for where the agent's sign-in left the browser.
     relaying: Option<Pending<()>>,
     /// What went wrong at once as something was done.
@@ -64,6 +67,7 @@ pub async fn run(settings: Settings, launch: Launch) -> u8 {
         asking: None,
         method: settings.introduction.auth_method.clone(),
         signing_in: None,
+        parting: None,
         relaying: None,
         failed: VecDeque::new(),
         held: false,
@@ -133,12 +137,18 @@ impl World {
             }
             Action::Kill => {
                 if let Some(agent) = self.agent.take() {
-                    agent.end();
+                    self.parting = Some(agent.end());
                 }
             }
             Action::SignIn => {
                 let (launch, method) = (self.launch.clone(), self.method.clone());
+                let parting = self.parting.take();
                 self.signing_in = Some(Box::pin(async move {
+                    if let Some(parting) = parting {
+                        // It may hold what the sign-in needs, such as a port.
+                        let _gone = tokio::time::timeout(PARTING, parting).await;
+                    }
+                    prompt::forget_typed();
                     auth::sign_in(SignIn {
                         launch: &launch,
                         method: method.as_deref(),
@@ -148,6 +158,7 @@ impl World {
                 }));
             }
             Action::Relay(redirect) => {
+                prompt::forget_typed();
                 self.relaying = Some(Box::pin(async move { auth::relay(&redirect).await }));
             }
             Action::StopRelaying => self.relaying = None,
