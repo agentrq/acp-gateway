@@ -240,13 +240,20 @@ mod socket {
         let mut plain = Socket::connect(&url.replace("ws:", "wss:"), vec![]).unwrap();
         answer(&listener, "400 Bad Request").await;
         assert_ne!(closed(&mut plain).await.1, "");
-        // Held, so that no other test listens there, but nobody listens.
-        let held = tokio::net::TcpSocket::new_v4().unwrap();
-        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let url = format!("ws://{}/", held.local_addr().unwrap());
-        let mut gone = Socket::connect(&url, vec![]).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_server_that_is_not_there_is_told() {
+        // A port of its own is no use here: once free, another test may get it,
+        // and macOS may answer nothing while it is held without listening.
+        let url = "ws://127.0.0.1:1/";
+        let mut gone = Socket::connect(url, vec![]).unwrap();
         let (_, reason) = closed(&mut gone).await;
         assert!(reason.to_lowercase().contains("refused"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn a_name_without_an_address_is_told() {
         let mut nowhere = Socket::connect("ws://no-such-host.invalid/", vec![]).unwrap();
         assert_ne!(closed(&mut nowhere).await.1, "");
     }
