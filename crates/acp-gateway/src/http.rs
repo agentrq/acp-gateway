@@ -128,10 +128,10 @@ impl Proxies {
         let named = |name| either(name).filter(|proxy| !proxy.is_empty());
         let http = named("http_proxy");
         let direct = either("no_proxy").unwrap_or_default();
-        if direct == "*" {
+        let direct = direct.split(|c: char| c == ',' || c.is_whitespace());
+        if direct.clone().any(|entry| entry == "*") {
             return Self::default();
         }
-        let direct = direct.split(|c: char| c == ',' || c.is_whitespace());
         Self {
             https: named("https_proxy").or_else(|| http.clone()),
             http,
@@ -249,6 +249,8 @@ mod tests {
             ("*.example", false),
             ("*.h.example", true),
             ("*", false),
+            ("* ", false),
+            ("x,*", false),
             ("ample", true),
             ("[::1]:443 ::1", true),
         ] {
