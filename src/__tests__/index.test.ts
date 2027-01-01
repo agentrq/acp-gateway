@@ -486,6 +486,12 @@ describe("index", () => {
       expect(opened[0].acpClient.dispose).toHaveBeenCalled();
     });
 
+    it("has Cursor trust the empty directory the check runs in, which nobody can have trusted", async () => {
+      const { open } = agentThat("ok");
+      await verifyLogin(["cursor-agent", "acp"], undefined, undefined, false, open);
+      expect(open).toHaveBeenCalledWith(expect.objectContaining({ acpCmdArgs: ["cursor-agent", "--trust", "acp"] }));
+    });
+
     it("runs the sign-in command the refusal names, once, and checks again", async () => {
       const { open } = agentThat(refusal("Please run `node login`"), "ok");
       const pending = verifyLogin(["node", "agent.js"], { A: "1" }, undefined, true, open);
