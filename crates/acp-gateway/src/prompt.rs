@@ -66,7 +66,7 @@ mod lines {
 
     impl Lines {
         /// A question that is over reads no more.
-        #[expect(clippy::unused_self, reason = "as on Windows")]
+        #[allow(clippy::unused_async, clippy::unused_self)] // As on Windows.
         pub(super) async fn hand_over(&mut self) {}
 
         /// Has the terminal hand over keys for as long as this is kept.
