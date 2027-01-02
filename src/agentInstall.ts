@@ -121,7 +121,7 @@ export function assertChecksum(agent: RegistryAgent, target: BinaryTarget, data:
   if (actual.toLowerCase() !== target.sha256.toLowerCase()) {
     throw new Error(
       `Checksum mismatch for "${agent.id}": the registry expects ${target.sha256.toLowerCase()} ` +
-        `but ${target.archive} produced ${actual}. Refusing to run it.`,
+        `but ${shownAddress(target.archive)} produced ${actual}. Refusing to run it.`,
     );
   }
 }
@@ -347,7 +347,7 @@ export async function installBinaryAgent({
 
   assertVerifiable(agent, target, allowUnverified);
 
-  console.error(`[registry] Downloading ${agent.id} ${agent.version} from ${target.archive}`);
+  console.error(`[registry] Downloading ${agent.id} ${agent.version} from ${shownAddress(target.archive)}`);
   const data = await withProgress(progress, `[registry] ${agent.id} ${agent.version}`, (bar) =>
     downloadArchive(target.archive, fetchImpl, bar),
   );
