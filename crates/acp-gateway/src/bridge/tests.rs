@@ -40,6 +40,7 @@ fn settings() -> Settings {
         program: "/gateway".into(),
         bridging: true,
         agent: "agent".into(),
+        interactive: || false,
     }
 }
 
@@ -57,6 +58,17 @@ impl Bench {
         };
         let first = bench.bridge.start();
         bench.note(first);
+        bench
+    }
+
+    /// One at a terminal where someone can sign the agent in.
+    fn at_terminal() -> Self {
+        let settings = Settings {
+            interactive: || true,
+            ..settings()
+        };
+        let mut bench = Self::with(settings, false);
+        bench.answers_http(426, "");
         bench
     }
 
@@ -83,6 +95,9 @@ impl Bench {
                 Action::Close => self.did.push("close".into()),
                 Action::Start => self.did.push("start".into()),
                 Action::Kill => self.did.push("kill".into()),
+                Action::SignIn => self.did.push("sign in".into()),
+                Action::Relay(redirect) => self.did.push(format!("relay {redirect}")),
+                Action::StopRelaying => self.did.push("stop relaying".into()),
                 Action::Exit(code) => self.did.push(format!("exit {code}")),
             }
         }
@@ -457,6 +472,75 @@ fn a_refusal_ends_the_gateway() {
         assert_eq!(bench.take_did(), "close, kill, exit 1");
         bench.closes(1006, "");
         assert_eq!(bench.take_did(), "", "nothing happens after the end");
+    }
+}
+
+#[test]
+fn an_agent_is_signed_in_at_the_terminal() {
+    let needed = json!({ "agentrqBridge": "error", "code": "auth_required", "message": "No." });
+    let mut bench = Bench::at_terminal();
+    bench.welcomes("A");
+    bench.take_did();
+    bench.take_said();
+    bench.says(&needed);
+    bench.closes(4003, "");
+    assert_eq!(bench.take_did(), "close, kill, sign in");
+    let said = "[native] No.\n[acp-gateway] The agent needs a login AgentRQ cannot run; logging it in at this terminal.\n";
+    assert_eq!(bench.take_said(), said);
+    bench.wait(1000.0);
+    assert_eq!(bench.take_did(), "", "nothing runs meanwhile");
+
+    bench.on(Event::SignedIn(Ok(())));
+    assert_eq!(bench.take_did(), "start, connect");
+    assert!(!bench.headers.contains_key("X-AgentRQ-Resume"));
+    bench.welcomes("B");
+    // It was of no use, or so long ago that it may be by now.
+    bench.now.steady += Duration::from_secs(301);
+    bench.take_did();
+    bench.says(&needed);
+    bench.closes(4003, "");
+    assert_eq!(bench.take_did(), "close, kill, sign in");
+    bench.on(Event::SignedIn(Ok(())));
+    bench.take_said();
+    bench.says(&needed);
+    bench.closes(4003, "");
+    assert_eq!(bench.take_said(), "[acp-gateway] No.\n");
+    assert_eq!(bench.take_did(), "start, connect, close, kill, exit 1");
+}
+
+#[test]
+fn an_agent_that_is_gone_already_is_signed_in_too() {
+    let mut bench = Bench::at_terminal();
+    bench.says(&json!({ "agentrqBridge": "error", "code": "auth_required" }));
+    bench.take_did();
+    bench.on(Event::Exited(Some(1), None));
+    assert_eq!(bench.take_did(), "close, sign in");
+    bench.wait(100.0);
+    assert_eq!(bench.take_did(), "", "it is not started again meanwhile");
+}
+
+#[test]
+fn a_sign_in_that_does_not_work_ends_the_gateway() {
+    for (event, said, did) in [
+        (
+            Event::SignedIn(Err("no".into())),
+            "[acp-gateway] The login did not work: no\n",
+            "exit 1",
+        ),
+        (
+            Event::Signal("SIGINT"),
+            "\n[acp-gateway] Received SIGINT, shutting down...\n",
+            "exit 0",
+        ),
+    ] {
+        let mut bench = Bench::at_terminal();
+        bench.says(&json!({ "agentrqBridge": "error", "code": "auth_required" }));
+        bench.closes(4003, "");
+        bench.take_did();
+        bench.take_said();
+        bench.on(event);
+        assert_eq!(bench.take_said(), said);
+        assert_eq!(bench.take_did(), did);
     }
 }
 

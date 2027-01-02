@@ -101,6 +101,7 @@ struct Update<'a> {
 
 impl Bridge {
     pub(super) fn start_agent(&mut self) {
+        self.stop_relaying();
         self.talk = Talk::default();
         self.process = Some(Process::new());
         self.actions.push(Action::Start);
@@ -126,7 +127,8 @@ impl Bridge {
         if !process.partial.is_empty() {
             process.end_line();
         }
-        self.talk.watch.clear();
+        self.stop_watching();
+        self.stop_relaying();
         self.say(format!(
             "[acp-gateway] The agent exited (code={}, signal={}).",
             code.map_or_else(|| "null".into(), |code| code.to_string()),
@@ -136,6 +138,10 @@ impl Bridge {
         self.control("stderr", json!({ "lines": tail }));
         self.control("exit", json!({ "code": code, "signal": signal }));
         self.disconnect();
+        if self.link.sign_in {
+            // It did not wait for AgentRQ to hang up.
+            return self.sign_in();
+        }
 
         let now = self.now.steady;
         self.exits

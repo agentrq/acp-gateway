@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+#[cfg(unix)]
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -199,7 +201,7 @@ pub struct Gateway {
     #[cfg(unix)]
     keys: Option<std::fs::File>,
     #[cfg(unix)]
-    typing: Option<std::sync::mpsc::Sender<String>>,
+    typing: Option<(Sender<String>, Receiver<()>)>,
     /// Its folder, which has to outlive it.
     _folder: Arc<TempDir>,
 }
@@ -241,27 +243,31 @@ impl Gateway {
         let mut gateway = Self::spawn(workspace, &args, &[], stdin.into(), stderr.into()).await;
         gateway.stderr = Output::of(tokio::fs::File::from_std(ours.try_clone().unwrap()));
         let mut terminal = ours.try_clone().unwrap();
-        let (typing, typed) = std::sync::mpsc::channel::<String>();
+        let (typing, to_type) = channel::<String>();
+        let (done, typed) = channel();
         // A terminal takes only so much at once, on macOS a thousand keys. The
         // test has to go on reading meanwhile, or the gateway could not show them.
         std::thread::spawn(move || {
             use std::io::Write as _;
-            while let Ok(keys) = typed.recv() {
-                if terminal.write_all(keys.as_bytes()).is_err() {
+            while let Ok(keys) = to_type.recv() {
+                if terminal.write_all(keys.as_bytes()).is_err() || done.send(()).is_err() {
                     break;
                 }
             }
         });
         gateway.keys = Some(ours);
-        gateway.typing = Some(typing);
+        gateway.typing = Some((typing, typed));
         gateway
     }
 
-    /// Types at its terminal.
+    /// Types at its terminal. What it cannot take at once follows as it can.
     #[cfg(unix)]
     pub fn type_(&self, keys: &str) {
-        let typing = self.typing.as_ref().expect("it has a terminal");
+        let (typing, typed) = self.typing.as_ref().expect("it has a terminal");
+        // What was not waited for before.
+        while typed.try_recv().is_ok() {}
         typing.send(keys.to_owned()).unwrap();
+        let _all = typed.recv_timeout(std::time::Duration::from_millis(200));
     }
 
     /// Whether its terminal takes whole lines and shows them, as a shell leaves it.
@@ -271,6 +277,17 @@ impl Gateway {
         let terminal = self.keys.as_ref().expect("it has a terminal");
         let modes = rustix::termios::tcgetattr(terminal).unwrap().local_modes;
         modes.contains(LocalModes::ICANON | LocalModes::ECHO | LocalModes::ISIG)
+    }
+
+    /// Has its terminal hand over keys as they are pressed, as a program that
+    /// runs there may.
+    #[cfg(unix)]
+    pub fn take_keys(&self) {
+        use rustix::termios::{OptionalActions, tcgetattr, tcsetattr};
+        let terminal = self.keys.as_ref().expect("it has a terminal");
+        let mut modes = tcgetattr(terminal).unwrap();
+        modes.make_raw();
+        tcsetattr(terminal, OptionalActions::Now, &modes).unwrap();
     }
 
     /// Runs the gateway with these variables besides its usual ones.

@@ -2,10 +2,10 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 
-use gateway_tests::{Agent, Finished, Gateway, Workspace, within};
+use gateway_tests::{Agent, Connection, Finished, Gateway, Server, Workspace, within};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 
 const PROMPT: &str = "[auth] Press Enter once you have finished signing in: ";
 const PASTE: &str = "[auth] Address the browser ended up on: ";
@@ -143,6 +143,26 @@ async fn redirect() -> (TcpListener, String, String) {
     (server, address, line)
 }
 
+/// The next request to that server, and the connection to answer it on.
+async fn take_request(server: &TcpListener) -> (TcpStream, String) {
+    let (mut browser, _) = within("the redirect", server.accept()).await.unwrap();
+    let mut asked = Vec::new();
+    while !asked.ends_with(b"\r\n\r\n") {
+        asked.push(within("the request", browser.read_u8()).await.unwrap());
+    }
+    (browser, String::from_utf8(asked).unwrap())
+}
+
+/// Waits until the terminal takes whole lines, or keys.
+async fn takes_lines(gateway: &Gateway, lines: bool) {
+    within("the terminal", async {
+        while gateway.takes_lines() != lines {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_browser_elsewhere_is_carried_back() {
     let (server, address, line) = redirect().await;
@@ -159,12 +179,7 @@ async fn a_browser_elsewhere_is_carried_back() {
     // Longer than a terminal takes as one line.
     let code = "c".repeat(6000);
     gateway.type_(&format!("http://{address}/back?code={code}&state=s\r"));
-    let (mut browser, _) = within("the redirect", server.accept()).await.unwrap();
-    let mut asked = Vec::new();
-    while !asked.ends_with(b"\r\n\r\n") {
-        asked.push(within("the request", browser.read_u8()).await.unwrap());
-    }
-    let asked = String::from_utf8(asked).unwrap();
+    let (mut browser, asked) = take_request(&server).await;
     assert!(
         asked.starts_with(&format!("GET /back?code={code}&state=s HTTP/1.1\r\n")),
         "{asked}"
@@ -382,8 +397,161 @@ async fn a_sign_in_program_ends_with_the_gateway() {
     let methods = json!([{ "id": "tty", "name": "Terminal", "type": "terminal" }]);
     let (mut gateway, mut agent) = start(&["--login"], methods).await;
     let mut login = gateway.agent().await;
+    gateway.take_keys();
     gateway.terminate().await;
     login.gone().await;
     agent.gone().await;
+    takes_lines(&gateway, true).await;
     assert_eq!(gateway.finish().await.code, None);
+}
+
+/// A gateway at a terminal that is connected to AgentRQ.
+async fn bridged() -> (Server, Connection, Gateway, Agent) {
+    let mut server = Server::start_old().await;
+    let mut gateway = Gateway::at_terminal(&Workspace::of(&server), &[]).await;
+    let connection = server.welcome("c1").await;
+    let agent = gateway.agent().await;
+    (server, connection, gateway, agent)
+}
+
+async fn needs_sign_in(mut connection: Connection) {
+    let error = json!({ "agentrqBridge": "error", "code": "auth_required", "message": "Sign in." });
+    connection.control(error).await;
+    connection.close(4003, "sign in").await;
+}
+
+#[tokio::test]
+async fn a_connected_agent_is_signed_in_at_the_terminal() {
+    let (mut server, connection, mut gateway, mut agent) = bridged().await;
+    needs_sign_in(connection).await;
+    gateway
+        .says("[acp-gateway] The agent needs a login AgentRQ cannot run; logging it in at this terminal.")
+        .await;
+    agent.gone().await;
+
+    let methods =
+        json!([{ "id": "tty", "name": "Terminal", "type": "terminal", "args": ["--sign-in"] }]);
+    let mut agent = greet(&mut gateway, methods).await;
+    let mut login = gateway.agent().await;
+    assert_eq!(login.args, ["--sign-in"]);
+    gateway.type_("my name\n");
+    assert_eq!(login.line().await, "my name");
+    login.exit(0).await;
+    agent.gone().await;
+    let mut agent = greet(&mut gateway, json!([])).await;
+    let request = agent.expect("session/new").await;
+    agent.answer(&request, json!({ "sessionId": "s" })).await;
+    agent.gone().await;
+
+    // It goes on with an agent of its own, and does not ask twice.
+    let connection = server.welcome("c2").await;
+    let mut agent = gateway.agent().await;
+    needs_sign_in(connection).await;
+    agent.gone().await;
+    let finished = gateway.finish().await;
+    assert_eq!(finished.code, Some(1));
+    assert!(
+        finished.stderr.contains("[acp-gateway] Sign in."),
+        "{}",
+        finished.stderr
+    );
+}
+
+#[tokio::test]
+async fn a_sign_in_that_fails_ends_the_bridge() {
+    let (_server, connection, mut gateway, mut agent) = bridged().await;
+    needs_sign_in(connection).await;
+    agent.gone().await;
+    let mut agent = greet(&mut gateway, browser()).await;
+    let request = agent.expect("authenticate").await;
+    refuse(&mut agent, &request, "no such user").await;
+    agent.gone().await;
+    let finished = gateway.finish().await;
+    assert_eq!(finished.code, Some(1));
+    let said = finished.stderr.split("The login did not work: ").nth(1);
+    assert!(
+        said.unwrap().contains("no such user"),
+        "{}",
+        finished.stderr
+    );
+}
+
+#[tokio::test]
+async fn a_bridge_told_to_end_ends_its_sign_in() {
+    let (_server, connection, mut gateway, mut agent) = bridged().await;
+    needs_sign_in(connection).await;
+    agent.gone().await;
+    let methods = json!([{ "id": "tty", "name": "Terminal", "type": "terminal" }]);
+    let mut agent = greet(&mut gateway, methods).await;
+    let mut login = gateway.agent().await;
+    gateway.take_keys();
+    gateway.terminate().await;
+    login.gone().await;
+    agent.gone().await;
+    takes_lines(&gateway, true).await;
+    assert_eq!(gateway.finish().await.code, Some(0));
+}
+
+#[tokio::test]
+async fn a_connected_agents_browser_is_carried_back() {
+    let (server, address, line) = redirect().await;
+    let (_agentrq, mut connection, mut gateway, mut agent) = bridged().await;
+    connection
+        .request(json!(1), "authenticate", json!({ "methodId": "web" }))
+        .await;
+    let request = agent.expect("authenticate").await;
+    agent.complain(&line).await;
+    gateway.says(PASTE).await;
+    gateway.type_(&format!("http://{address}/back?code=1\r"));
+    let (mut browser, asked) = take_request(&server).await;
+    assert!(
+        asked.starts_with("GET /back?code=1 HTTP/1.1\r\n"),
+        "{asked}"
+    );
+    let ok = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+    browser.write_all(ok.as_bytes()).await.unwrap();
+    gateway.says("[auth] Handed the sign-in to the agent").await;
+    agent.answer(&request, json!({})).await;
+    gateway.says("[auth] Logged in with \"web\".").await;
+    connection.message().await;
+
+    // One that the browser here finishes takes the question back.
+    connection
+        .request(
+            json!(2),
+            "session/new",
+            json!({ "cwd": "/", "mcpServers": [] }),
+        )
+        .await;
+    let request = agent.expect("session/new").await;
+    agent.complain(&line).await;
+    gateway
+        .says(
+            "[auth] The agent started browser sign-in during session setup; waiting for sign-in...",
+        )
+        .await;
+    gateway.says(PASTE).await;
+    takes_lines(&gateway, false).await;
+    agent.answer(&request, json!({ "sessionId": "s" })).await;
+    takes_lines(&gateway, true).await;
+    gateway.terminate().await;
+    agent.gone().await;
+    assert_eq!(gateway.finish().await.code, Some(0));
+}
+
+#[tokio::test]
+async fn what_was_typed_before_answers_nothing() {
+    let (_server, connection, mut gateway, mut agent) = bridged().await;
+    gateway.type_("\n");
+    needs_sign_in(connection).await;
+    agent.gone().await;
+    let methods = json!([{ "id": "a", "name": "A" }, { "id": "b", "name": "B" }]);
+    let mut agent = greet(&mut gateway, methods).await;
+    gateway.says("default 1]: ").await;
+    takes_lines(&gateway, false).await;
+    gateway.type_("2\r");
+    let request = agent.expect("authenticate").await;
+    assert_eq!(request["params"]["methodId"], "b");
+    agent.exit(1).await;
+    assert_eq!(gateway.finish().await.code, Some(1));
 }

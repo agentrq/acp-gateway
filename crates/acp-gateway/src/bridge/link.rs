@@ -25,6 +25,10 @@ const UNKNOWN_CONNECTION: u16 = 4001;
 /// What a connection that just ended is said to have been closed with.
 const ABNORMAL: u16 = 1006;
 
+/// An agent that asks for a sign-in again within this long of one is not
+/// helped by another.
+const SIGN_IN_AGAIN: Duration = Duration::from_secs(5 * 60);
+
 const ASKED: &str = "AgentRQ asked for it";
 
 /// So many frames are acknowledged at once, and fewer after a second.
@@ -68,6 +72,8 @@ pub(super) struct Link {
     outage: Option<String>,
     /// Whether AgentRQ said that it will not have this gateway.
     refused: bool,
+    /// Whether it said that the agent has to be signed in, and that can be done here.
+    pub(super) sign_in: bool,
 }
 
 #[derive(Debug)]
@@ -243,6 +249,7 @@ impl Bridge {
             ..self.settings.introduction.clone()
         };
         self.link.refused = false;
+        self.link.sign_in = false;
         self.link.socket = Some(Socket {
             protocol: None,
             welcomed: false,
@@ -341,6 +348,9 @@ impl Bridge {
         } else {
             format!("({code}): {reason}")
         };
+        if self.link.sign_in {
+            return self.sign_in();
+        }
         if self.link.refused || FATAL_CLOSES.contains(&code) {
             if !self.link.refused {
                 self.say(format!("[acp-gateway] AgentRQ closed the connection {why}"));
@@ -358,6 +368,33 @@ impl Bridge {
             self.link.id = None;
         }
         self.connect_later(anew);
+    }
+
+    /// Has the agent signed in here, as AgentRQ cannot.
+    pub(super) fn sign_in(&mut self) {
+        self.say("[acp-gateway] The agent needs a login AgentRQ cannot run; logging it in at this terminal.".into());
+        self.stop_watching();
+        self.stop_relaying();
+        if self.process.take().is_some() {
+            self.actions.push(Action::Kill);
+        }
+        self.actions.push(Action::SignIn);
+    }
+
+    pub(super) fn signed_in(&mut self, outcome: Result<(), String>) {
+        if let Err(why) = outcome {
+            self.say(format!("[acp-gateway] The login did not work: {why}"));
+            return self.stop(1);
+        }
+        self.signed_in = Some(self.now);
+        self.start_agent();
+        self.connect_anew();
+    }
+
+    /// Whether signing in at the terminal may help.
+    fn can_sign_in(&self) -> bool {
+        let lately = |at| self.now.since(at) <= SIGN_IN_AGAIN;
+        !self.signed_in.is_some_and(lately) && (self.settings.interactive)()
     }
 
     /// The agent is gone, and the connection with it until the next one runs.
@@ -383,6 +420,11 @@ impl Bridge {
             "error" => {
                 let code = control.text("code").or(control.text("error"));
                 let message = control.text("message").or(code).unwrap_or("unknown error");
+                if code == Some("auth_required") && self.can_sign_in() {
+                    self.debug(format!("[native] {message}"));
+                    self.link.sign_in = true;
+                    return;
+                }
                 self.say(format!("[acp-gateway] {message}"));
                 if code.is_some_and(|code| FATAL_ERRORS.contains(&code)) {
                     self.link.refused = true;

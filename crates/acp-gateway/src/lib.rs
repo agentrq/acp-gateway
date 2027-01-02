@@ -192,6 +192,7 @@ fn settings(
         cwd,
         servers: servers.to_vec(),
         program: this.to_string_lossy().into_owned(),
+        interactive: prompt::can_ask,
         bridging: std::env::var(servers::BRIDGING_ENV).as_deref() != Ok("0"),
     }
 }

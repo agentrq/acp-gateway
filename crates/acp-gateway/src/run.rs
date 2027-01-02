@@ -11,12 +11,13 @@ use std::time::Duration;
 
 use tokio::task::JoinHandle;
 
+use crate::auth::{self, SignIn};
 use crate::bridge::{Action, Answer, Bridge, Event, Now, Settings};
 use crate::endpoint::preflight_url;
 use crate::http;
 use crate::launch::Launch;
 use crate::log::{debug, is_verbose, say};
-use crate::process::Process;
+use crate::process::{PARTING, Process};
 use crate::signals::Signals;
 
 use self::socket::Socket;
@@ -27,7 +28,7 @@ const LITTLE_WAITS: usize = 1024 * 1024;
 const LOOK_AGAIN: Duration = Duration::from_millis(50);
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(15);
 
-type Asking = Pin<Box<dyn Future<Output = Result<Answer, String>>>>;
+type Pending<T> = Pin<Box<dyn Future<Output = T>>>;
 
 /// Everything outside this process that the bridge works with.
 struct World {
@@ -38,7 +39,14 @@ struct World {
     socket: Option<Socket>,
     /// A connection that is closing on its own.
     closing: Option<JoinHandle<()>>,
-    asking: Option<Asking>,
+    asking: Option<Pending<Result<Answer, String>>>,
+    /// The way to sign in that was asked for, and the sign-in at the terminal.
+    method: Option<String>,
+    signing_in: Option<Pending<Result<(), String>>>,
+    /// The last agent, while it ends on its own.
+    parting: Option<JoinHandle<()>>,
+    /// Asking the person for where the agent's sign-in left the browser.
+    relaying: Option<Pending<()>>,
     /// What went wrong at once as something was done.
     failed: VecDeque<Event>,
     /// Whether the agent is not read, as too much waits to be sent.
@@ -56,6 +64,10 @@ pub async fn run(settings: Settings, launch: Launch) -> u8 {
         socket: None,
         closing: None,
         asking: None,
+        method: settings.introduction.auth_method.clone(),
+        signing_in: None,
+        parting: None,
+        relaying: None,
         failed: VecDeque::new(),
         held: false,
         signals: Signals::new(),
@@ -124,9 +136,29 @@ impl World {
             }
             Action::Kill => {
                 if let Some(agent) = self.agent.take() {
-                    agent.end();
+                    self.parting = Some(agent.end());
                 }
             }
+            Action::SignIn => {
+                let (launch, method) = (self.launch.clone(), self.method.clone());
+                let parting = self.parting.take();
+                self.signing_in = Some(Box::pin(async move {
+                    if let Some(parting) = parting {
+                        // It may hold what the sign-in needs, such as a port.
+                        let _gone = tokio::time::timeout(PARTING, parting).await;
+                    }
+                    auth::sign_in(SignIn {
+                        launch: &launch,
+                        method: method.as_deref(),
+                        interactive: true,
+                    })
+                    .await
+                }));
+            }
+            Action::Relay(redirect) => {
+                self.relaying = Some(Box::pin(async move { auth::relay(&redirect).await }));
+            }
+            Action::StopRelaying => self.relaying = None,
             Action::Exit(code) => return Some(code),
         }
         None
@@ -152,6 +184,8 @@ impl World {
                 agent,
                 socket,
                 asking,
+                signing_in,
+                relaying,
                 held,
                 signals,
                 ..
@@ -166,6 +200,14 @@ impl World {
                 answer = happens(asking.as_mut(), |asking| asking) => {
                     self.asking = None;
                     Event::Preflight(answer)
+                }
+                outcome = happens(signing_in.as_mut(), |signing_in| signing_in) => {
+                    self.signing_in = None;
+                    Event::SignedIn(outcome)
+                }
+                () = happens(relaying.as_mut(), |relaying| relaying) => {
+                    self.relaying = None;
+                    Event::Relayed
                 }
                 event = happens(socket.as_mut(), Socket::next) => {
                     if matches!(event, Event::Closed(..)) {

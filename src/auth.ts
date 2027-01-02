@@ -202,6 +202,7 @@ export type Asker = (question: string) => Promise<string>;
 
 /** Asks on stderr so the gateway's stdout stays free for its own output. */
 async function askOnTerminal(question: string): Promise<string> {
+  await dropTyped();
   const rl = createInterface({ input: process.stdin, output: process.stderr });
   try {
     return await rl.question(question);
@@ -256,6 +257,7 @@ export async function promptUrlElicitationOnTerminal({
   url: string;
   signal: AbortSignal;
 }): Promise<{ action: "accept" | "cancel" }> {
+  await dropTyped();
   const rl = createInterface({ input: process.stdin, output: process.stderr });
   try {
     await rl.question(`[auth] Press Enter once you have finished signing in: `, { signal });
@@ -276,11 +278,44 @@ export async function promptUrlElicitationOnTerminal({
 export type AbortableAsker = (question: string, signal: AbortSignal) => Promise<string>;
 
 export async function askOnTerminalUntil(question: string, signal: AbortSignal): Promise<string> {
+  await dropTyped();
   const rl = createInterface({ input: process.stdin, output: process.stderr });
   try {
     return await rl.question(question, { signal });
   } finally {
     rl.close();
+  }
+}
+
+/**
+ * Whether a question can be asked while the gateway goes on with its work. The
+ * system suspends one that runs in a shell's background, bridge and all, when
+ * it touches the terminal.
+ */
+export function inForeground(
+  isTTY: boolean = process.stdin.isTTY,
+  platform: string = process.platform,
+  run: typeof spawnSync = spawnSync,
+): boolean {
+  if (!isTTY || platform === "win32") return true;
+  const args = ["-o", "pgid=", "-o", "tpgid=", "-p", String(process.pid)];
+  const said = run("ps", args, { stdio: ["ignore", "pipe", "ignore"], encoding: "utf8" }).stdout ?? "";
+  const [own, foreground] = said.trim().split(/\s+/).map(Number);
+  // A ps that cannot tell, or a terminal that suspends nobody.
+  return !(foreground > 0) || own === foreground;
+}
+
+/** Forgets what was typed at the terminal before there was anything to answer. */
+export async function dropTyped(stdin: NodeJS.ReadStream = process.stdin): Promise<void> {
+  if (!stdin.isTTY) return;
+  try {
+    stdin.setRawMode(true);
+    stdin.resume();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    stdin.pause();
+    stdin.setRawMode(false);
+  } catch {
+    // The terminal is gone, and nothing will be typed.
   }
 }
 
@@ -507,6 +542,7 @@ export async function runTerminalAuth(
       `[auth] Complete the login in your terminal; the gateway resumes when it exits.`,
   );
 
+  if (process.stdin.isTTY) await dropTyped();
   const restoreTerminal = keepTerminal();
   const target = spawnTarget(launch.command);
   const child = spawn(...spawnArgsFor(target, args), {

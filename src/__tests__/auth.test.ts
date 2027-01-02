@@ -26,6 +26,8 @@ import {
   redirectToDeliver,
   relayLoopbackRedirect,
   runAuthMethod,
+  dropTyped,
+  inForeground,
   keepTerminal,
   runTerminalAuth,
   supportsLogout,
@@ -381,6 +383,38 @@ describe("auth", () => {
       await pending;
 
       expect(spawnMock).toHaveBeenCalledWith("gemini", ["--acp"], expect.anything());
+    });
+
+    it("knows whether it runs in a shell's background", () => {
+      const run = vi.fn() as any;
+      for (const [stdout, foreground] of [
+        ["  70    70\n", true],
+        ["70 90", false],
+        ["70 -1", true],
+        ["", true],
+        [null, true],
+      ] as const) {
+        run.mockReturnValue({ stdout });
+        expect(inForeground(true, "linux", run), String(stdout)).toBe(foreground);
+      }
+      run.mockClear();
+      expect(inForeground(true, "win32", run)).toBe(true);
+      expect(inForeground(false, "linux", run)).toBe(true);
+      expect(run).not.toHaveBeenCalled();
+    });
+
+    it("drops what was typed before a question", async () => {
+      const stdin = { isTTY: true, setRawMode: vi.fn(), resume: vi.fn(), pause: vi.fn() } as any;
+      await dropTyped(stdin);
+      expect(stdin.setRawMode.mock.calls).toEqual([[true], [false]]);
+      expect(stdin.resume).toHaveBeenCalled();
+      expect(stdin.pause).toHaveBeenCalled();
+      stdin.setRawMode.mockImplementation(() => { throw new Error("EIO"); });
+      await dropTyped(stdin);
+      stdin.isTTY = false;
+      stdin.setRawMode.mockClear();
+      await dropTyped(stdin);
+      expect(stdin.setRawMode).not.toHaveBeenCalled();
     });
 
     it("keeps the terminal's settings, where there are any", () => {

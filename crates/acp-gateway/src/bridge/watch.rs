@@ -3,7 +3,10 @@
 
 use std::time::{Duration, Instant};
 
+use url::Url;
+
 use super::{Action, Bridge};
+use crate::auth::loopback_redirect;
 use crate::json::Object;
 use crate::rpc::Id;
 
@@ -23,8 +26,32 @@ pub(super) struct Watch {
     unshown: Vec<u8>,
     /// Whether that took so long that stderr is shown as it comes.
     showing: bool,
+    /// The line the agent has not finished on stderr, which may name a sign-in.
+    heard: Vec<u8>,
+    browser: Option<Browser>,
     /// What the agent called its latest tool calls, newest last.
     titles: Vec<(String, String)>,
+}
+
+/// A sign-in in a browser that the agent waits for.
+#[derive(Debug)]
+struct Browser {
+    /// Where the browser is sent back to, on this machine.
+    redirect: Url,
+    /// The requests that were open meanwhile: it is over with the last of
+    /// them. AgentRQ may have forgotten them, with the connection they came on.
+    requests: Vec<Id>,
+    question: Question,
+}
+
+/// The question for the address the browser ended up on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Question {
+    Asked,
+    /// It was answered, or the person gave up.
+    Over,
+    /// Nobody is here to answer it.
+    Impossible,
 }
 
 /// A request to open a session.
@@ -41,20 +68,6 @@ impl Watch {
     pub(super) fn deadline(&self) -> Option<Instant> {
         let waiting = self.opening.iter().filter(|opening| !opening.stalled);
         waiting.map(|opening| opening.since + STALLED).min()
-    }
-
-    /// Forgets what is under way. The tool calls keep their titles.
-    pub(super) fn clear(&mut self) {
-        self.signing_in.clear();
-        self.opening.clear();
-        self.tidy();
-    }
-
-    fn tidy(&mut self) {
-        if self.opening.is_empty() {
-            self.unshown.clear();
-            self.showing = false;
-        }
     }
 
     fn take_opening(&mut self, id: &Id) -> Option<Opening> {
@@ -87,7 +100,123 @@ pub(super) fn error_text(error: &Object<'_>) -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
+/// Keeps the end of what was said.
+fn trim(kept: &mut Vec<u8>) {
+    let over = kept.len().saturating_sub(STDERR_KEPT);
+    kept.drain(..over);
+}
+
 impl Bridge {
+    /// Forgets what is under way. The tool calls keep their titles.
+    pub(super) fn stop_watching(&mut self) {
+        self.talk.watch.signing_in.clear();
+        self.talk.watch.opening.clear();
+        self.tidy_watch();
+    }
+
+    /// Forgets what was only kept for what is now over.
+    fn tidy_watch(&mut self) {
+        let watch = &mut self.talk.watch;
+        if !watch.opening.is_empty() {
+            return;
+        }
+        watch.unshown.clear();
+        watch.showing = false;
+        if watch.signing_in.is_empty() {
+            watch.heard.clear();
+        }
+    }
+
+    /// Takes back the question for the browser's address, if it is asked.
+    pub(super) fn stop_relaying(&mut self) {
+        let browser = self.talk.watch.browser.take();
+        if browser.is_some_and(|browser| browser.question == Question::Asked) {
+            self.actions.push(Action::StopRelaying);
+        }
+    }
+
+    /// The question is over. The agent may show its page again.
+    pub(super) fn relayed(&mut self) {
+        if let Some(browser) = &mut self.talk.watch.browser {
+            browser.question = Question::Over;
+        }
+    }
+
+    /// This request came while the agent may wait for a browser.
+    fn browser_for(&mut self, id: &Id) {
+        if let Some(browser) = &mut self.talk.watch.browser {
+            browser.requests.push(id.clone());
+        }
+    }
+
+    /// This request is over, and with the last of them the browser's sign-in.
+    fn browser_done(&mut self, id: &Id) {
+        if let Some(browser) = &mut self.talk.watch.browser {
+            browser.requests.retain(|request| request != id);
+            if browser.requests.is_empty() {
+                self.stop_relaying();
+            }
+        }
+    }
+
+    /// Looks for a sign-in in a browser in what the agent says while it signs
+    /// in or opens a session.
+    fn watch_for_browser(&mut self, bytes: &[u8]) {
+        let watch = &mut self.talk.watch;
+        let asked_to = !watch.signing_in.is_empty();
+        if !asked_to && watch.opening.is_empty() && watch.browser.is_none() {
+            return;
+        }
+        watch.heard.extend_from_slice(bytes);
+        let whole = watch.heard.iter().rposition(|&byte| byte == b'\n');
+        let lines: Vec<u8> = watch.heard.drain(..whole.map_or(0, |at| at + 1)).collect();
+        trim(&mut watch.heard);
+        let lines = String::from_utf8_lossy(&lines);
+        // The latest is the one that is waited for.
+        let Some(redirect) = lines.lines().rev().find_map(loopback_redirect) else {
+            return;
+        };
+        let known = watch
+            .browser
+            .as_ref()
+            .filter(|browser| browser.redirect == redirect && browser.question != Question::Over);
+        let question = known.map(|browser| browser.question);
+        let here =
+            question.map_or_else(self.settings.interactive, |known| known == Question::Asked);
+        if question.is_none() {
+            let earlier = watch.browser.take().map(|browser| browser.requests);
+            let requests = earlier.unwrap_or_else(|| {
+                let signing_in = watch.signing_in.iter().map(|(id, _)| id);
+                let opening = watch.opening.iter().map(|opening| &opening.id);
+                signing_in.chain(opening).cloned().collect()
+            });
+            watch.browser = Some(Browser {
+                redirect: redirect.clone(),
+                requests,
+                question: if here {
+                    Question::Asked
+                } else {
+                    Question::Impossible
+                },
+            });
+        }
+        // A page that goes back to the same place may still be a new one.
+        let seen = question.is_some() && (self.verbose || watch.showing);
+        if !asked_to && !seen {
+            // AgentRQ did not ask for it, so nobody knows yet.
+            watch.showing = !watch.opening.is_empty();
+            self.show_kept();
+            self.say_everywhere(if here {
+                "[auth] The agent started browser sign-in during session setup; waiting for sign-in..."
+            } else {
+                "[auth] The agent started browser sign-in during session setup, but no interactive terminal is attached; run `acp-gateway --login` to re-authenticate."
+            }.into());
+        }
+        if here && question.is_none() {
+            self.actions.push(Action::Relay(redirect));
+        }
+    }
+
     pub(super) fn watch_sign_in(&mut self, id: &Id, method: Option<String>) {
         let method = method
             .filter(|method| !method.is_empty())
@@ -96,6 +225,7 @@ impl Bridge {
             "[auth] The agent requires authentication ({method}); waiting for sign-in..."
         ));
         self.talk.watch.signing_in.push((id.clone(), method));
+        self.browser_for(id);
     }
 
     pub(super) fn watch_opening(&mut self, id: &Id, method: &str) {
@@ -106,13 +236,18 @@ impl Bridge {
             stalled: false,
             said_something: false,
         });
+        self.browser_for(id);
     }
 
     /// The agent answered a request, with this error if it failed.
     pub(super) fn watched_answered(&mut self, id: &Id, error: Option<&Object<'_>>) {
+        self.browser_done(id);
         let watch = &mut self.talk.watch;
         if let Some(at) = watch.signing_in.iter().position(|(asked, _)| asked == id) {
             let (_, method) = watch.signing_in.remove(at);
+            if error.is_none() {
+                self.stop_relaying();
+            }
             self.say(match error {
                 Some(error) => format!(
                     "[auth] Authentication failed ({method}): {}",
@@ -120,6 +255,7 @@ impl Bridge {
                 ),
                 None => format!("[auth] Logged in with \"{method}\"."),
             });
+            self.tidy_watch();
         }
         let Some(opening) = self.talk.watch.take_opening(id) else {
             return;
@@ -137,29 +273,34 @@ impl Bridge {
                 "[acp-gateway] {method} completed after {seconds} s."
             ));
         }
-        self.talk.watch.tidy();
+        self.tidy_watch();
     }
 
     /// AgentRQ took a request back.
     pub(super) fn watched_cancelled(&mut self, id: &Id) {
-        self.talk.watch.signing_in.retain(|(asked, _)| asked != id);
+        self.browser_done(id);
+        let watch = &mut self.talk.watch;
+        watch.signing_in.retain(|(asked, _)| asked != id);
         if let Some(opening) = self.talk.watch.take_opening(id) {
             self.show_kept();
             self.say_everywhere(format!(
                 "[acp-gateway] {} was cancelled while waiting on the agent.",
                 opening.method
             ));
-            self.talk.watch.tidy();
         }
+        self.tidy_watch();
     }
 
     pub(super) fn warn_of_stalls(&mut self) {
         let now = self.now.steady;
         let mut stalled = Vec::new();
-        for opening in &mut self.talk.watch.opening {
+        let watch = &mut self.talk.watch;
+        for opening in &mut watch.opening {
             if !opening.stalled && opening.since + STALLED <= now {
                 opening.stalled = true;
-                let hint = if opening.said_something {
+                let hint = if watch.browser.is_some() {
+                    " (waiting for browser sign-in)."
+                } else if opening.said_something {
                     "."
                 } else {
                     " (no output on stderr; if the agent is stuck on login, run `acp-gateway --login` or pass --verbose)."
@@ -191,11 +332,12 @@ impl Bridge {
         }
         if verbose || watch.showing || !watch.signing_in.is_empty() {
             self.actions.push(Action::Show(bytes.to_vec()));
-        } else if !watch.opening.is_empty() {
+        } else if !watch.opening.is_empty() || watch.browser.is_some() {
             watch.unshown.extend_from_slice(bytes);
-            let over = watch.unshown.len().saturating_sub(STDERR_KEPT);
-            watch.unshown.drain(..over);
         }
+        // It shows all that was kept, so only the rest is cut.
+        self.watch_for_browser(bytes);
+        trim(&mut self.talk.watch.unshown);
     }
 
     fn show_kept(&mut self) {

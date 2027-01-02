@@ -22,6 +22,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Utf8Bytes;
+use url::Url;
 
 use crate::config::McpServer;
 use crate::control;
@@ -53,6 +54,8 @@ pub struct Settings {
     pub bridging: bool,
     /// What to call an agent that does not say its name.
     pub agent: String,
+    /// Tells whether someone is at the terminal now, who can sign the agent in.
+    pub interactive: fn() -> bool,
 }
 
 /// The time, by two clocks. The steady one never goes back, but stands still
@@ -112,6 +115,10 @@ pub enum Event {
     NotStarted(String),
     /// The agent exited, with a code or by a signal.
     Exited(Option<i32>, Option<String>),
+    /// The sign-in at the terminal is over, or why it did not work.
+    SignedIn(Result<(), String>),
+    /// The person answered [`Action::Relay`]'s question, or gave up.
+    Relayed,
     /// The gateway is told to end, by this signal.
     Signal(&'static str),
     /// A time [`Bridge::deadline`] named has come.
@@ -152,6 +159,14 @@ pub enum Action {
     Tell(Utf8Bytes),
     /// End the agent, and report nothing more of it.
     Kill,
+    /// Sign the agent in at the terminal, while none runs.
+    SignIn,
+    /// Ask at the terminal for the address the browser ended up on, and hand
+    /// it to the agent, which waits for it here. Takes the place of an earlier
+    /// such question.
+    Relay(Url),
+    /// Stop asking for that.
+    StopRelaying,
     /// End the gateway with this code.
     Exit(u8),
 }
@@ -172,6 +187,8 @@ pub struct Bridge {
     /// When an agent exited lately, and when the next is started.
     exits: Vec<Instant>,
     respawn: Option<Instant>,
+    /// When the agent was last signed in at the terminal.
+    signed_in: Option<Now>,
     stopped: bool,
 }
 
@@ -319,6 +336,7 @@ impl Bridge {
             talk: Talk::default(),
             exits: Vec::new(),
             respawn: None,
+            signed_in: None,
             stopped: false,
         }
     }
@@ -367,6 +385,8 @@ impl Bridge {
                 self.agent_exited(None, None);
             }
             Event::Exited(code, signal) => self.agent_exited(code, signal.as_deref()),
+            Event::SignedIn(outcome) => self.signed_in(outcome),
+            Event::Relayed => self.relayed(),
             Event::Signal(signal) => {
                 self.say(format!(
                     "\n[acp-gateway] Received {signal}, shutting down..."
