@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { setVerbose } from "../log.js";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -420,19 +420,55 @@ describe("agentInstall", () => {
   });
 
   describe("moveInto", () => {
-    it("copies when the staged install cannot simply be renamed into place", async () => {
-      const from = await mkdtemp(path.join(tmpdir(), "acp-gateway-move-"));
-      await writeFile(path.join(from, "demo"), "binary");
-      // A destination whose parents do not exist: rename() fails, and the copy
-      // fallback — the same path taken when the temp dir is another mount —
-      // has to create the tree.
-      const to = path.join(cacheDir, "deep", "deeper", "install");
+    async function folder(name: string, file: string, text = ""): Promise<string> {
+      const dir = path.join(cacheDir, name);
+      await mkdir(dir, { recursive: true });
+      await writeFile(path.join(dir, file), text);
+      return dir;
+    }
 
-      await moveInto(from, to);
-
-      expect(await readFile(path.join(to, "demo"), "utf8")).toBe("binary");
-      await rm(from, { recursive: true, force: true });
+    it("replaces what has no program, and keeps what another gateway installed", async () => {
+      const to = await folder("x", "half");
+      for (const text of ["first", "second"]) {
+        await moveInto(await folder(text, "demo", text), to, "./demo", 1_000);
+        expect(await readFile(path.join(to, "demo"), "utf8")).toBe("first");
+      }
+      expect(existsSync(path.join(to, "half"))).toBe(false);
+      // The one that was not needed is its caller's to remove.
+      expect((await readdir(cacheDir)).sort()).toEqual(["second", "x"]);
     });
+
+    it("lets many gateways install at once", async () => {
+      for (let round = 0; round < 30; round++) {
+        const to = await folder(`to${round}`, "half");
+        const ready = await Promise.all([1, 2, 3, 4].map((n) => folder(`from${round}-${n}`, "demo")));
+        await Promise.all(ready.map((from) => moveInto(from, to, "demo", 1_000)));
+        expect(existsSync(path.join(to, "demo"))).toBe(true);
+      }
+    });
+
+    it("tries again for a while, and then says why it cannot", async () => {
+      const from = await folder("from", "demo");
+      const to = path.join(cacheDir, "missing", "x");
+      await expect(moveInto(from, to, "demo", 0)).rejects.toThrow(/ENOENT/);
+      const moving = moveInto(from, to, "demo", 5_000);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      await mkdir(path.dirname(to));
+      await moving;
+      expect(existsSync(path.join(to, "demo"))).toBe(true);
+    });
+  });
+
+  it("takes an unfinished folder away when the gateway is told to end", async () => {
+    const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+    const dir = path.join(cacheDir, "unpacking");
+    await mkdir(dir);
+    const unpacking = runExtractionTool("sleep", ["60"], dir).catch((err: Error) => err.message);
+    process.emit("SIGTERM", "SIGTERM");
+    expect(await unpacking).toContain('"sleep" failed to unpack');
+    expect(existsSync(dir)).toBe(false);
+    expect(kill).toHaveBeenCalledWith(process.pid, "SIGTERM");
+    kill.mockRestore();
   });
 
   describe("installBinaryAgent", () => {
@@ -471,6 +507,7 @@ describe("agentInstall", () => {
         kind: "binary",
       });
       expect(existsSync(spec.command)).toBe(true);
+      expect(await readdir(path.join(cacheDir, "demo-acp@1.2.3"))).toEqual(["darwin-aarch64"]);
       // 0o111 — executable by someone.
       expect((await stat(spec.command)).mode & 0o111).toBeGreaterThan(0);
     });

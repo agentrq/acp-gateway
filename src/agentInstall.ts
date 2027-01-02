@@ -12,9 +12,9 @@
 
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { chmod, cp, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { chmod, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { existsSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
 import * as path from "node:path";
 import { createDownloadProgress, type DownloadProgress } from "./progress.js";
 import {
@@ -28,6 +28,7 @@ import {
   type Registry,
   type RegistryAgent,
 } from "./registry.js";
+import { endWithGateway } from "./index.js";
 import { debug } from "./log.js";
 
 /**
@@ -213,13 +214,23 @@ export async function withProgress<T>(
   }
 }
 
-/** Runs an extraction tool, failing with its own diagnostics attached. */
+/**
+ * Runs an extraction tool in `cwd`, failing with its own diagnostics attached.
+ * When the gateway is told to end meanwhile, the tool and `cwd` go with it.
+ */
 export async function runExtractionTool(
   command: string,
   args: string[],
   cwd: string,
 ): Promise<void> {
   const child = spawn(command, args, { cwd, stdio: ["ignore", "ignore", "pipe"] });
+  endWithGateway(child, () => {
+    try {
+      rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    } catch {
+      // Something in it is still open, and the gateway has to go.
+    }
+  });
   let stderr = "";
   child.stderr?.on("data", (chunk: Buffer) => {
     stderr += chunk.toString();
@@ -346,9 +357,11 @@ export async function installBinaryAgent({
     );
   }
 
-  // Unpack somewhere temporary and move into place only once it succeeded, so
-  // a failed extraction never leaves a half-installed agent to be cached.
-  const staging = await mkdtemp(path.join(tmpdir(), `acp-gateway-${agent.id}-`));
+  // Unpack beside its place and move it there only once it is ready to run, so
+  // that whatever stops this never leaves a half-installed agent to be cached.
+  // Beside it, as a move from another disk is a copy, which can stop halfway.
+  await mkdir(path.dirname(dir), { recursive: true });
+  const staging = await mkdtemp(`${dir}.`);
   try {
     await extractArchive(data, archiveKind(target.archive), staging, target.cmd, platform);
     const staged = resolveExecutable(staging, target.cmd);
@@ -357,29 +370,53 @@ export async function installBinaryAgent({
         `The archive for "${agent.id}" does not contain "${target.cmd}" where the registry says it should.`,
       );
     }
-    await rm(dir, { recursive: true, force: true });
-    await mkdir(path.dirname(dir), { recursive: true });
-    await moveInto(staging, dir);
+    // Archive formats do not always carry the executable bit. Windows has no
+    // such bit — chmod there only toggles the read-only flag — so skip it.
+    if (platform !== "win32") await chmod(staged, 0o755);
+    await moveInto(staging, dir, target.cmd, platform === "win32" ? 20_000 : 1_000);
   } finally {
-    await rm(staging, { recursive: true, force: true });
-  }
-
-  // Archive formats do not always carry the executable bit. Windows has no
-  // such bit — chmod there only toggles the read-only flag — so skip it.
-  if (platform !== "win32") {
-    await chmod(executable, 0o755);
+    await rm(staging, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
   console.error(`[registry] Installed ${agent.id} ${agent.version} to ${dir}`);
   return spec;
 }
 
-/** Moves a staged install into the cache, copying across filesystems if needed. */
-export async function moveInto(from: string, to: string): Promise<void> {
+/**
+ * Moves a staged install into the cache. Another gateway may have been faster,
+ * and its agent may run already: that one stays. What is there without its
+ * program, `cmd`, is no agent, and is replaced.
+ *
+ * Tries again for `patienceMs`: another gateway may be at it, and Windows moves
+ * no folder while a virus scanner reads a file in it.
+ */
+export async function moveInto(from: string, to: string, cmd: string, patienceMs: number): Promise<void> {
+  const aside = `${from}.old`;
+  const moved = (source: string, target: string) =>
+    rename(source, target).then(
+      () => true,
+      () => false,
+    );
+  const until = Date.now() + patienceMs;
   try {
-    await rename(from, to);
-  } catch {
-    // rename() fails across devices — the temp dir is often a different mount.
-    await cp(from, to, { recursive: true });
+    for (;;) {
+      let failure: unknown;
+      try {
+        return await rename(from, to);
+      } catch (err) {
+        failure = err;
+      }
+      if (existsSync(resolveExecutable(to, cmd))) return;
+      // Moved and looked at again, not deleted where it is: the other gateway
+      // may have put its agent there just now.
+      if (await moved(to, aside)) {
+        if (existsSync(resolveExecutable(aside, cmd)) && (await moved(aside, to))) return;
+        if (await moved(from, to)) return;
+      }
+      if (Date.now() >= until) throw failure;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  } finally {
+    await rm(aside, { recursive: true, force: true });
   }
 }
 
