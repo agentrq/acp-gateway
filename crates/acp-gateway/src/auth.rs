@@ -382,7 +382,10 @@ impl EmptyFolder {
                 .unwrap_or_default()
                 .as_nanos()
         );
-        let folder = std::env::temp_dir().join(name);
+        // Of this person alone, where the system has such a folder.
+        let own = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from);
+        let own = own.filter(|folder| cfg!(unix) && folder.is_absolute() && folder.is_dir());
+        let folder = own.unwrap_or_else(std::env::temp_dir).join(name);
         let made = make_private(&folder);
         made.map_err(|error| format!("Could not make {}: {error}", folder.display()))?;
         Ok(Self(folder))

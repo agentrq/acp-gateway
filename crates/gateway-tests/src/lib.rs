@@ -24,7 +24,7 @@ use std::time::Duration;
 
 pub use agent::Agent;
 pub use gateway::{Finished, Gateway, Workspace, entry, fake_agent};
-pub use http::{Answer, FileServer, Head};
+pub use http::{Answer, FileServer, Files, Head};
 pub use server::{Connection, Frame, Server};
 
 /// How long anything a test waits for may take. It only matters when the test

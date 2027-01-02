@@ -252,7 +252,7 @@ impl Agent {
         }
         Some(Self {
             name: text(entry, "name").unwrap_or_else(|| id.clone()),
-            version: text(entry, "version").unwrap_or_default(),
+            version: entry.get("version").map(plain).unwrap_or_default(),
             distribution: Distribution {
                 npx: package("npx"),
                 uvx: package("uvx"),
@@ -338,6 +338,8 @@ pub(crate) mod tests {
             assert!(Registry::read(other).is_none());
         }
         assert_eq!(registry().find("mac").unwrap().name, "Mac");
+        let numbered = Registry::read(r#"{"agents":[{"id":"a","version":2}]}"#).unwrap();
+        assert_eq!(numbered.find("a").unwrap().version, "2");
         assert!(registry().find("gone").is_none());
     }
 

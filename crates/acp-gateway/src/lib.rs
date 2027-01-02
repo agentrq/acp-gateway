@@ -13,13 +13,16 @@ pub mod config;
 pub mod control;
 pub mod endpoint;
 pub mod http;
+pub mod install;
 pub mod json;
 pub mod launch;
 pub mod lines;
 pub mod log;
 pub mod models;
+mod npx;
 pub mod options;
 mod process;
+mod progress;
 mod prompt;
 pub mod registry;
 pub mod replay;
@@ -31,9 +34,11 @@ mod signals;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use crate::launch::Launch;
 use crate::options::{Command, Options};
 use crate::registry::Registry;
 pub use crate::signals::Exit;
+use crate::signals::Signals;
 
 /// The npm package's own description, which has the name and version the
 /// gateway gives itself.
@@ -120,12 +125,10 @@ async fn carry_out(options: &Options, folder: &Path) -> Result<Exit, String> {
         log::print(&format!("Starting [acp-gateway] {} v{}", name(), version()));
     }
     if options.command.needs_no_workspace() {
-        let launch = launch::Launch {
-            command: command(options)?,
-            env: Vec::new(),
-            folder: folder.to_owned(),
+        return match launch(options, folder, Vec::new()).await? {
+            Ok((launch, signals)) => ask::run(options, &launch, signals).await,
+            Err(exit) => Ok(exit),
         };
-        return ask::run(options, &launch).await;
     }
     let servers = config::load(folder, options.mcp_json.as_deref())?;
     let workspace = config::workspace(&servers)?;
@@ -139,23 +142,59 @@ async fn carry_out(options: &Options, folder: &Path) -> Result<Exit, String> {
             given.unwrap_or(url)
         )
     })?;
-    let launch = launch::Launch {
-        command: command(options)?,
-        env: workspace.env.clone(),
-        folder: folder.to_owned(),
+    let (launch, signals) = match launch(options, folder, workspace.env.clone()).await? {
+        Ok(ready) => ready,
+        Err(exit) => return Ok(exit),
     };
     let settings = settings(options, folder, endpoint, token, &servers);
-    Ok(Exit::Code(run::run(settings, launch).await))
+    Ok(Exit::Code(run::run(settings, launch, signals).await))
 }
 
-/// The command that starts the agent, once it is known that it can run.
-fn command(options: &Options) -> Result<Vec<String>, String> {
-    let program = options.agent_command.first();
-    let Some(program) = program.filter(|_| options.agent.is_none()) else {
-        return Err(not_yet("running an agent of the registry"));
+/// How the agent is started, once it is known that it can run, or how to exit
+/// instead. `env` is what `.mcp.json` gives it. The signals are listened to from
+/// here on: one that came between two listeners would be lost.
+async fn launch(
+    options: &Options,
+    folder: &Path,
+    mut env: Vec<(String, String)>,
+) -> Result<Result<(Launch, Signals), Exit>, String> {
+    let mut signals = None;
+    let command = if let Some(id) = &options.agent {
+        let url = options.registry_url.as_deref();
+        let registry = Registry::fetch(url.unwrap_or(registry::DEFAULT_URL)).await?;
+        let terms = install::Terms {
+            target: registry::host_target(),
+            cache: install::cache(),
+            unverified: options.allow_unverified_agent,
+            // A program that asks for the models checks the agent: to pick a
+            // name must not download hundreds of megabytes.
+            install: options.command != Command::ListModels || !options.json,
+        };
+        let signals = signals.insert(Signals::new());
+        let found = tokio::select! {
+            found = install::find(&registry, id, &terms) => found?,
+            // What was downloaded so far goes with this.
+            signal = signals.next() => return Ok(Err(Exit::Signal(signal))),
+        };
+        let Some(found) = found else {
+            let answer = serde_json::json!({ "agent": id, "models": [], "installed": false });
+            log::print(&answer.to_string());
+            return Ok(Err(Exit::Code(0)));
+        };
+        log::debug(|| format!("[registry] Running \"{id}\": {}", found.command.join(" ")));
+        env.extend(found.env);
+        found.command
+    } else {
+        options.agent_command.clone()
     };
-    launch::check(program, false)?;
-    Ok(options.agent_command.clone())
+    let program = command.first().map_or("", String::as_str);
+    launch::check(program, options.agent.is_some())?;
+    let launch = Launch {
+        command,
+        env,
+        folder: folder.to_owned(),
+    };
+    Ok(Ok((launch, signals.unwrap_or_else(Signals::new))))
 }
 
 /// What the bridge runs with.
@@ -271,13 +310,13 @@ mod tests {
             (good.clone(), &["x"], "Agent command \"x\" was not found"),
             (
                 good.clone(),
-                &["--agent", "x"],
-                "an agent of the registry is still missing",
+                &["--agent", "x", "--registry-url", "http://127.0.0.1:1/"],
+                "Failed to fetch the ACP registry from",
             ),
             (
                 good,
-                &["--agent", "x", "--", "sh"],
-                "an agent of the registry is still missing",
+                &["--agent", "x", "--registry-url", "no url", "--", "sh"],
+                "Failed to fetch the ACP registry from",
             ),
         ] {
             let error = outcome(&config, line).await.unwrap_err();

@@ -38,7 +38,7 @@ impl Launch {
         Owned::new(self.command()?.spawn()?).wait().await
     }
 
-    fn command(&self) -> std::io::Result<Command> {
+    pub(crate) fn command(&self) -> std::io::Result<Command> {
         let (program, args) = self.command.split_first().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "there is no command")
         })?;

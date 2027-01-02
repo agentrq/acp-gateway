@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { setVerbose } from "../log.js";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -18,6 +18,7 @@ import {
   installDir,
   AgentNotInstalled,
   moveInto,
+  sweepStaging,
   resolveAgentLaunch,
   runExtractionTool,
   resolveExecutable,
@@ -160,6 +161,10 @@ describe("agentInstall", () => {
       expect(installDir("/cache", "demo", "darwin-aarch64", "1.2.3")).toBe(
         path.join("/cache", "demo@1.2.3", "darwin-aarch64"),
       );
+    });
+
+    it.each([["../x", "1"], ["x", "1/../y@3"], ["x", "1\\2"]])("refuses %s@%s, which leads elsewhere", (id, version) => {
+      expect(() => installDir("/cache", id, "darwin-aarch64", version)).toThrow(/no name for a folder/);
     });
   });
 
@@ -420,19 +425,85 @@ describe("agentInstall", () => {
   });
 
   describe("moveInto", () => {
-    it("copies when the staged install cannot simply be renamed into place", async () => {
-      const from = await mkdtemp(path.join(tmpdir(), "acp-gateway-move-"));
-      await writeFile(path.join(from, "demo"), "binary");
-      // A destination whose parents do not exist: rename() fails, and the copy
-      // fallback — the same path taken when the temp dir is another mount —
-      // has to create the tree.
-      const to = path.join(cacheDir, "deep", "deeper", "install");
+    async function folder(name: string, file: string, text = ""): Promise<string> {
+      const dir = path.join(cacheDir, name);
+      await mkdir(dir, { recursive: true });
+      await writeFile(path.join(dir, file), text);
+      return dir;
+    }
 
-      await moveInto(from, to);
-
-      expect(await readFile(path.join(to, "demo"), "utf8")).toBe("binary");
-      await rm(from, { recursive: true, force: true });
+    it("goes beside what has no program, and keeps what another gateway installed", async () => {
+      const to = await folder("x", "half");
+      for (const name of ["first", "second"]) {
+        const program = await moveInto(await folder(name, "demo"), to, "./demo", 0);
+        expect(program).toBe(path.join(cacheDir, "x-2", "demo"));
+      }
+      // The one that was not needed is its caller's to remove.
+      expect((await readdir(cacheDir)).sort()).toEqual(["second", "x", "x-2"]);
+      expect(existsSync(path.join(to, "half"))).toBe(true);
     });
+
+    it("says so when no place is left", async () => {
+      const from = await folder("from", "demo");
+      for (const name of ["x", ...[2, 3, 4, 5, 6, 7, 8, 9].map((n) => `x-${n}`)]) await folder(name, "half");
+      await expect(moveInto(from, path.join(cacheDir, "x"), "demo", 0)).rejects.toThrow(/Only broken installs/);
+    });
+
+    it("tries again for a while, and then says why it cannot", async () => {
+      const from = await folder("from", "demo");
+      const to = path.join(cacheDir, "missing", "x");
+      await expect(moveInto(from, to, "demo", 0)).rejects.toThrow(/ENOENT/);
+      const moving = moveInto(from, to, "demo", 5_000);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      await mkdir(path.dirname(to));
+      expect(existsSync(await moving)).toBe(true);
+    });
+  });
+
+  it("takes a warning of unzip for no failure, and of no other tool", async () => {
+    const bin = path.join(cacheDir, "bin");
+    await mkdir(bin);
+    for (const tool of ["unzip", "other"]) {
+      await writeFile(path.join(bin, tool), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    }
+    vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+    await runExtractionTool("unzip", [], cacheDir);
+    await expect(runExtractionTool("other", [], cacheDir)).rejects.toThrow(/code=1/);
+    vi.unstubAllEnvs();
+  });
+
+  it("removes what was left long ago, and nothing else", async () => {
+    const at = (name: string) => path.join(cacheDir, "x@1", name);
+    const before = new Date(Date.now() - 48 * 60 * 60 * 1000);
+    for (const name of ["linux-x86_64", "linux-x86_64.old", "linux-x86_64.new", "darwin-aarch64.old"]) {
+      await mkdir(at(name), { recursive: true });
+    }
+    const makeOld = async () => {
+      for (const name of ["linux-x86_64", "linux-x86_64.old", "darwin-aarch64.old"]) await utimes(at(name), before, before);
+    };
+    await makeOld();
+    await writeFile(path.join(cacheDir, "a file"), "");
+    await sweepStaging(path.join(cacheDir, "missing"), "linux-x86_64");
+    // One that may be listed and not entered is none of ours.
+    const closed = path.join(cacheDir, "closed");
+    await mkdir(path.join(closed, "linux-x86_64.old"), { recursive: true });
+    await chmod(closed, 0o444);
+    await sweepStaging(cacheDir, "linux-x86_64");
+    await chmod(closed, 0o755);
+    expect(existsSync(path.join(closed, "linux-x86_64.old"))).toBe(true);
+    // One that cannot be removed is no failure.
+    const stuck = at("darwin-aarch64.old");
+    await writeFile(path.join(stuck, "file"), "");
+    await utimes(stuck, before, before);
+    await chmod(stuck, 0o555);
+    await sweepStaging(cacheDir, "darwin-aarch64");
+    await chmod(stuck, 0o755);
+    await sweepStaging(cacheDir, "linux-x86_64");
+    expect((await readdir(path.join(cacheDir, "x@1"))).sort()).toEqual([
+      "darwin-aarch64.old",
+      "linux-x86_64",
+      "linux-x86_64.new",
+    ]);
   });
 
   describe("installBinaryAgent", () => {
@@ -471,6 +542,7 @@ describe("agentInstall", () => {
         kind: "binary",
       });
       expect(existsSync(spec.command)).toBe(true);
+      expect(await readdir(path.join(cacheDir, "demo-acp@1.2.3"))).toEqual(["darwin-aarch64"]);
       // 0o111 — executable by someone.
       expect((await stat(spec.command)).mode & 0o111).toBeGreaterThan(0);
     });
@@ -506,6 +578,38 @@ describe("agentInstall", () => {
       ).rejects.toThrow(/Failed to download/);
       expect(progress.aborted).toBe(1);
       expect(progress.finished).toBe(0);
+    });
+
+    it.each([false, true])("takes its unfinished folder away when told to end (in use: %s)", async (inUse) => {
+      const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+      const beside = path.join(cacheDir, "demo-acp@1.2.3");
+      const tarball = await makeTarball("demo", "");
+      const progress = recordingProgress();
+      // The download is done, and what follows begins.
+      progress.finish = () => {
+        void (async () => {
+          while (!existsSync(beside) || (await readdir(beside)).length === 0) await new Promise(setImmediate);
+          const [staging] = await readdir(beside);
+          if (inUse) await chmod(beside, 0o555);
+          process.emit("SIGTERM", "SIGTERM");
+          left = existsSync(path.join(beside, staging));
+          await chmod(beside, 0o755);
+        })();
+      };
+      let left: boolean | undefined;
+      const target = { archive: "https://x/demo.tar.gz", sha256: sha256(tarball), cmd: "./demo" };
+      await installBinaryAgent({
+        agent,
+        target,
+        platformTarget: "darwin-aarch64",
+        cacheDir,
+        fetchImpl: vi.fn().mockResolvedValue(okResponse(tarball)) as any,
+        platform: "darwin",
+        progress,
+      }).catch(() => undefined);
+      await vi.waitFor(() => expect(left).toBe(inUse));
+      expect(kill).toHaveBeenCalledWith(process.pid, "SIGTERM");
+      kill.mockRestore();
     });
 
     it("draws no bar for a cached install, which downloads nothing", async () => {
