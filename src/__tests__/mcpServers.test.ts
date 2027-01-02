@@ -80,6 +80,8 @@ describe("mapMcpServers", () => {
     expect(names({ type: "http", name: "a", url: "http://a", headers: { Authorization: "Bearer mine" } })).not.toContain("ACP_GATEWAY_BRIDGE_TOKENS");
     expect(names({ type: "http", name: "b", url: "http://b" })).not.toContain("ACP_GATEWAY_BRIDGE_TOKENS");
     expect(names({ type: "http", name: "a", url: "http://a", headers: { Authorization: "Bearer saved" } })).toContain("ACP_GATEWAY_BRIDGE_TOKENS");
+    // Its token may be newer in the file, or still on its way.
+    expect(names({ type: "http", name: "a", url: "http://a", signedIn: true })).toContain("ACP_GATEWAY_BRIDGE_TOKENS");
   });
 
   it("tells the bridges of two workspaces on the shared URL where each one's login is", () => {

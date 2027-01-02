@@ -29,6 +29,14 @@ export interface McpServerConfig {
   headers?: Record<string, string>;
   /** The file the entry was read from, as an absolute path. */
   source?: string;
+  /** Its token is from a login the gateway keeps, which may have a newer one than `headers`. */
+  signedIn?: boolean;
+}
+
+/** Where JSON.parse found a mistake, if it says. Its message quotes the text around it, which may be a token. */
+function whereOf(err: unknown): string {
+  const where = /at position \d+(?: \(line \d+ column \d+\))?/.exec((err as Error).message);
+  return where ? ` (${where[0].replace(/^at position \d+ \((.*)\)$/, "$1")})` : "";
 }
 
 interface McpJson {
@@ -105,7 +113,7 @@ function loadGivenMcpJson(givenPath: string): McpServerConfig[] {
     // Read as an Error without checking, unlike the read above: JSON.parse
     // throws a SyntaxError and nothing else, so a fallback for other throwables
     // would be a branch that cannot be reached and so cannot be tested.
-    throw new Error(`${path} is not valid JSON: ${(err as Error).message}`);
+    throw new Error(`${path} is not valid JSON${whereOf(err)}`);
   }
 
   const servers = toServers(parsed, path);
@@ -167,7 +175,7 @@ function searchForMcpJson(startDir: string): McpServerConfig[] {
     } catch (err) {
       // Said aloud: the next one found may be of another workspace.
       console.error(
-        `[config] Passing over ${candidate}, which is not valid JSON: ${(err as Error).message}`,
+        `[config] Passing over ${candidate}, which is not valid JSON${whereOf(err)}`,
       );
       continue;
     }
