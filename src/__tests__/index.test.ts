@@ -1921,6 +1921,7 @@ describe("index", () => {
         authMethodId: "chatgpt",
         cwd: "/work",
         mcpServers: [agentrq],
+        inForeground: expect.any(Function),
       });
     });
 

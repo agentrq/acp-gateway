@@ -198,6 +198,8 @@ pub struct Gateway {
     /// Types at its terminal, if it has one.
     #[cfg(unix)]
     keys: Option<std::fs::File>,
+    #[cfg(unix)]
+    typing: Option<std::sync::mpsc::Sender<String>>,
     /// Its folder, which has to outlive it.
     _folder: Arc<TempDir>,
 }
@@ -238,16 +240,28 @@ impl Gateway {
         let (stdin, stderr) = (theirs.try_clone().unwrap(), theirs);
         let mut gateway = Self::spawn(workspace, &args, &[], stdin.into(), stderr.into()).await;
         gateway.stderr = Output::of(tokio::fs::File::from_std(ours.try_clone().unwrap()));
+        let mut terminal = ours.try_clone().unwrap();
+        let (typing, typed) = std::sync::mpsc::channel::<String>();
+        // A terminal takes only so much at once, on macOS a thousand keys. The
+        // test has to go on reading meanwhile, or the gateway could not show them.
+        std::thread::spawn(move || {
+            use std::io::Write as _;
+            while let Ok(keys) = typed.recv() {
+                if terminal.write_all(keys.as_bytes()).is_err() {
+                    break;
+                }
+            }
+        });
         gateway.keys = Some(ours);
+        gateway.typing = Some(typing);
         gateway
     }
 
     /// Types at its terminal.
     #[cfg(unix)]
-    pub fn type_(&mut self, keys: &str) {
-        use std::io::Write as _;
-        let terminal = self.keys.as_mut().expect("it has a terminal");
-        terminal.write_all(keys.as_bytes()).unwrap();
+    pub fn type_(&self, keys: &str) {
+        let typing = self.typing.as_ref().expect("it has a terminal");
+        typing.send(keys.to_owned()).unwrap();
     }
 
     /// Whether its terminal takes whole lines and shows them, as a shell leaves it.
@@ -328,6 +342,8 @@ impl Gateway {
             agents,
             #[cfg(unix)]
             keys: None,
+            #[cfg(unix)]
+            typing: None,
             _folder: Arc::clone(&workspace.temp),
         }
     }
