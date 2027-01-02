@@ -53,4 +53,15 @@ describe("gateways that install an agent at once", () => {
     const kept = readdirSync(cache).filter((name) => existsSync(path.join(cache, name, "demo")));
     expect(kept.filter((name) => name !== "from")).toEqual([place]);
   });
+
+  it("say why, if a broken install is deleted meanwhile", async () => {
+    const from = folder("from", "demo");
+    const broken = folder("x", "half");
+    meanwhile.set(path.join(broken, "demo"), () => rmSync(broken, { recursive: true }));
+    await expect(moveInto(from, broken, "demo", 0)).rejects.toThrow(/Only broken installs/);
+    // With patience it takes the place that is free now.
+    folder("x", "half");
+    meanwhile.set(path.join(broken, "demo"), () => rmSync(broken, { recursive: true }));
+    expect(await moveInto(from, broken, "demo", 5_000)).toBe(path.join(broken, "demo"));
+  });
 });

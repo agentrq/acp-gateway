@@ -433,7 +433,7 @@ export async function moveInto(from: string, to: string, cmd: string, patienceMs
       const program = resolveExecutable(place, cmd);
       if (existsSync(program)) return program;
       if (!existsSync(place)) {
-        failure = failed;
+        failure = failed ?? failure;
         break;
       }
     }
