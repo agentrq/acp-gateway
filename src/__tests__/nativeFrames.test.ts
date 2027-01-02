@@ -10,6 +10,7 @@ import {
   encodeControl,
   isControl,
   nativeEndpoint,
+  shownAddress,
   preflightUrl,
   respawnDelayMs,
   stderrTail,
@@ -173,6 +174,18 @@ describe("ReplayRing", () => {
     expect(r.resumable).toBe(true);
     r.push("a");
     expect(r.after(0)).toEqual(["a"]);
+  });
+});
+
+describe("shownAddress", () => {
+  it.each([
+    ["htps://me:pw@w.example/mcp?token=secret#x", "htps://w.example/mcp"],
+    ["//me:pw@w.example", "//w.example"],
+    ["https://w.example/a@b", "https://w.example/a@b"],
+    ["w.example?token=secret\nmore", "w.example"],
+    ["no url", "no url"],
+  ])("shows %j as %j", (url, shown) => {
+    expect(shownAddress(url)).toBe(shown);
   });
 });
 

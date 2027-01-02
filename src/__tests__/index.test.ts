@@ -2000,6 +2000,11 @@ describe("index", () => {
         nativeOptionsFor(options, ["a"], ws({ name: "x", type: "http", url: "not a url", headers: { Authorization: "Bearer t" } })),
       ).toMatch(/cannot work out the AgentRQ endpoint from "not a url"; pass --acp-url/);
 
+      const url = "//me:pw@w.example/mcp?token=secret";
+      expect(
+        nativeOptionsFor(options, ["a"], ws({ name: "x", type: "http", url, headers: { Authorization: "Bearer t" } })),
+      ).toMatch(/endpoint from "\/\/w\.example\/mcp"; pass --acp-url/);
+
       const badOverride = parseGatewayArgs(["--acp-url", "not a url"]);
       expect(
         nativeOptionsFor(badOverride, ["a"], ws(agentrq)),

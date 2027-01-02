@@ -255,6 +255,11 @@ export function nativeEndpoint(mcpUrl: string, override?: string): string {
   return u.toString();
 }
 
+/** An address as a message may show it: without the parts that can sign someone in. */
+export function shownAddress(url: string): string {
+  return url.replace(/[?#].*$/s, "").replace(/^([^/]*\/\/)?[^/]*@/, "$1");
+}
+
 /** The same endpoint over plain HTTP, for the preflight GET. */
 export function preflightUrl(endpoint: string): string {
   const u = new URL(endpoint);

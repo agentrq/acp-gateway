@@ -1079,9 +1079,10 @@ export async function runNative(o: NativeOptions): Promise<void> {
   const onFrame = (data: unknown) => {
     if (typeof data !== "string") return console.error("[acp-gateway] Dropped a binary frame from AgentRQ.");
     if (isControl(data)) return onControl(decodeControl(data));
-    if (data.includes("\n")) return console.error("[acp-gateway] Dropped a frame from AgentRQ that contains a newline.");
+    // Counted even when it is dropped: a resumed connection would send it, and all after it, again.
     received++;
     if (++unacked >= ACK_EVERY) sendAck();
+    if (data.includes("\n")) return console.error("[acp-gateway] Dropped a frame from AgentRQ that contains a newline.");
     let frame = prepareSessionRequest(data, o.cwd, sessionMcpServers(), adaptTheirs);
     const shape = rpcShape(frame);
     if (shape?.isResponse) {

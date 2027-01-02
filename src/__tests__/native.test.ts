@@ -236,6 +236,9 @@ describe("runNative", () => {
     await flush();
     expect(t.children[0].written).toEqual([]);
     expect(printed()).toMatch(/contains a newline/);
+    // AgentRQ counts it as sent: a resumed connection is not to send it, or what came after it, again.
+    for (let i = 0; i < 63; i++) t.ws().receive(`{"n":${i}}`);
+    expect(t.ws().controls()).toEqual([{ agentrqBridge: "ack", received: 64 }]);
   });
 
   it("drops a binary frame", async () => {
