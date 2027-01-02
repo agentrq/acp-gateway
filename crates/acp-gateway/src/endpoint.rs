@@ -42,31 +42,22 @@ pub fn endpoint(mcp_url: &str, given: Option<&str>) -> Option<String> {
 }
 
 /// An address as a message may show it: where it leads, without what may sign
-/// someone in. A password with a character of its own in it can make an address
-/// unreadable, and then nothing tells what is what.
+/// someone in. A password with a character of its own in it, such as a slash,
+/// makes another address of it: an @ that is left over says that nobody knows
+/// what is what.
 pub fn shown(address: &str) -> String {
-    const UNUSABLE: &str = "an address that cannot be used";
-    let Ok(url) = Url::parse(address) else {
-        let bare = address.split(['?', '#']).next().unwrap_or_default();
-        let shown = if address.contains('@') {
-            UNUSABLE
-        } else {
-            bare
-        };
-        return shown.to_owned();
-    };
-    let Some(host) = url.host_str() else {
-        return UNUSABLE.to_owned();
-    };
-    let port = url
-        .port()
-        .map_or_else(String::new, |port| format!(":{port}"));
-    let path = Some(url.path()).filter(|path| !path.contains('@'));
-    format!(
-        "{}://{host}{port}{}",
-        url.scheme(),
-        path.unwrap_or_default()
-    )
+    let mut read = Url::parse(address).ok();
+    if let Some(url) = &mut read {
+        // It fails only for an address that can have neither.
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+    }
+    let whole = read.as_ref().map_or(address, Url::as_str);
+    let hostless = read.as_ref().is_some_and(|url| !url.has_host());
+    if hostless || whole.contains('@') {
+        return "the configured address".into();
+    }
+    whole.split(['?', '#']).next().unwrap_or_default().into()
 }
 
 /// The same endpoint over plain HTTP, to ask before connecting.
@@ -306,7 +297,7 @@ mod tests {
 
     #[test]
     fn an_address_is_shown_without_what_signs_in() {
-        let unusable = "an address that cannot be used";
+        let unsure = "the configured address";
         for (url, expected) in [
             ("https://w.example:8443/mcp", "https://w.example:8443/mcp"),
             (
@@ -317,16 +308,20 @@ mod tests {
                 "htps://me:pw@w.example/mcp?token=secret",
                 "htps://w.example/mcp",
             ),
-            ("https://w.example/a@b", "https://w.example"),
             ("w.example/mcp?token=secret\nmore", "w.example/mcp"),
             ("no url", "no url"),
             ("", ""),
             // Nothing tells where the password ends.
-            ("https://me:p/w@w.example", unusable),
-            ("https://me:p#w@w.example", unusable),
-            ("https://me:p?w@w.example", unusable),
-            ("me:pw@w.example", unusable),
-            ("//me:pw@w.example", unusable),
+            ("https://w.example/a@b", unsure),
+            ("https://me:123#w@w.example/mcp", unsure),
+            ("https://me:12/3@w.example", unsure),
+            ("https://to?ken@w.example", unsure),
+            ("mailto:me", unsure),
+            ("https://me:p/w@w.example", unsure),
+            ("https://me:p#w@w.example", unsure),
+            ("https://me:p?w@w.example", unsure),
+            ("me:pw@w.example", unsure),
+            ("//me:pw@w.example", unsure),
         ] {
             assert_eq!(shown(url), expected);
         }

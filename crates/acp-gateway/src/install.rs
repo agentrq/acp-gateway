@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest;
 
-use crate::endpoint::node_platform;
+use crate::endpoint::{node_platform, shown};
 use crate::http;
 use crate::log::{debug, hex, say};
 use crate::npx;
@@ -321,15 +321,16 @@ impl Kind {
 
 /// Downloads `url` to `file`, and returns its SHA-256.
 async fn fetch(url: &str, file: &Path, label: String) -> Result<String, String> {
+    let from = shown(url);
     let failed = |error: reqwest::Error| {
         format!(
-            "Failed to download {url}: {}",
+            "Failed to download {from}: {}",
             http::because(&error.without_url())
         )
     };
     let mut response = http::client()?.get(url).send().await.map_err(failed)?;
     if !response.status().is_success() {
-        return Err(format!("Failed to download {url}: {}", response.status()));
+        return Err(format!("Failed to download {from}: {}", response.status()));
     }
     let total = response.content_length();
     let mut progress = Progress::new(label);
