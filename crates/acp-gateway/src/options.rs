@@ -215,7 +215,7 @@ mod tests {
         (options, warnings)
     }
 
-    #[allow(clippy::unnecessary_wraps, reason = "every option is one")]
+    #[expect(clippy::unnecessary_wraps, reason = "every option is one")]
     fn some(text: &str) -> Option<String> {
         Some(text.to_owned())
     }

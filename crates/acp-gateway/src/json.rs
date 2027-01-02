@@ -8,7 +8,9 @@ use serde::de::{Deserialize, DeserializeOwned, Deserializer, MapAccess, Visitor}
 use serde::ser::{Serialize, Serializer};
 use serde_json::value::{RawValue, to_raw_value};
 
-/// Reads JSON as JavaScript does: a string may hold half of a surrogate pair,
+/// Reads JSON as JavaScript does.
+///
+/// A string may hold half of a surrogate pair,
 /// which a program leaves behind that cuts a text in the middle of an emoji.
 /// That half is read as U+FFFD. A number too large for a double is infinite
 /// there, which JavaScript itself writes as null.

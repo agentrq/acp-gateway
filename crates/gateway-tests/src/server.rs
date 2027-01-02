@@ -174,7 +174,7 @@ async fn serve(
 }
 
 /// One frame from the gateway.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Frame {
     /// A control frame of the bridge's own.
     Control(Value),

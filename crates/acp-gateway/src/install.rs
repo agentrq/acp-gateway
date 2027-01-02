@@ -13,7 +13,7 @@ use aws_lc_rs::digest;
 
 use crate::endpoint::node_platform;
 use crate::http;
-use crate::log::{debug, say};
+use crate::log::{debug, hex, say};
 use crate::npx;
 use crate::process;
 use crate::progress::Progress;
@@ -320,7 +320,6 @@ impl Kind {
 }
 
 /// Downloads `url` to `file`, and returns its SHA-256.
-#[allow(clippy::format_collect)]
 async fn fetch(url: &str, file: &Path, label: String) -> Result<String, String> {
     let failed = |error: reqwest::Error| {
         format!(
@@ -346,12 +345,7 @@ async fn fetch(url: &str, file: &Path, label: String) -> Result<String, String> 
         progress.update(received, total);
     }
     progress.finish(received);
-    let sum = sum.finish();
-    Ok(sum
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(hex(sum.finish().as_ref()))
 }
 
 /// Unpacks `archive` into `folder` with the system's own tools.
@@ -445,7 +439,7 @@ fn make_runnable(folder: &Path, program: &Path) -> std::io::Result<()> {
 
 /// Windows has nothing that says so.
 #[cfg(not(unix))]
-#[allow(clippy::unnecessary_wraps)]
+#[expect(clippy::unnecessary_wraps, reason = "elsewhere it can fail")]
 fn make_runnable(_folder: &Path, _program: &Path) -> std::io::Result<()> {
     Ok(())
 }

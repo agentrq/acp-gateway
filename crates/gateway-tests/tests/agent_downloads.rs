@@ -1,5 +1,9 @@
 //! Agents of the registry: downloading, checking and starting them.
-#![allow(clippy::format_collect, clippy::unwrap_used)]
+#![allow(
+    clippy::format_collect,
+    clippy::unwrap_used,
+    reason = "a test's panic is its failure report"
+)]
 
 use std::path::{Path, PathBuf};
 

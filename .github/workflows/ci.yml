@@ -14,7 +14,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
+  CARGO_BUILD_WARNINGS: deny
 
 jobs:
   typescript:
@@ -74,8 +74,7 @@ jobs:
         env:
           ACP_GATEWAY_VERSION: 0.0.0-test.1
         run: |
-          # RUSTFLAGS would take the place of those in .cargo/config.toml.
-          env -u RUSTFLAGS cargo build --package acp-gateway --locked --target ${{ matrix.target }}
+          cargo build --package acp-gateway --locked --target ${{ matrix.target }}
           if [ "$RUNNER_OS" = Windows ] && grep -aqi 'vcruntime140.*\.dll' target/${{ matrix.target }}/debug/acp-gateway.exe; then
             echo "::error::The program needs Visual C++'s runtime"; exit 1
           fi

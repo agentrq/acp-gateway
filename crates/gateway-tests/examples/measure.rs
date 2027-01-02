@@ -8,7 +8,11 @@
 //! Build it together with the fake agent, which cargo does not do by itself:
 //! `cargo build --release -p gateway-tests --bins --examples`, and then run
 //! `target/release/examples/measure`. Needs `ps` and `kill`, so Linux or macOS.
-#![allow(clippy::cast_precision_loss, clippy::unwrap_used)]
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::unwrap_used,
+    reason = "it is a tool for tests, and shows rounded numbers"
+)]
 
 #[path = "../tests/common/mod.rs"]
 mod common;

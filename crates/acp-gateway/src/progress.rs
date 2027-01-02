@@ -80,7 +80,7 @@ fn show(text: &str) {
 }
 
 /// A number of bytes as people read it.
-#[allow(clippy::cast_precision_loss)] // One decimal is shown.
+#[expect(clippy::cast_precision_loss, reason = "one decimal is shown")]
 fn size(bytes: u64) -> String {
     let mut value = bytes as f64;
     let mut units = ["KB", "MB", "GB", "TB"].into_iter();

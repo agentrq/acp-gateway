@@ -28,7 +28,6 @@ async fn listen() -> (TcpListener, String) {
 /// Takes the next connection as AgentRQ does.
 async fn accept(listener: &TcpListener) -> Accepted {
     let (stream, _) = soon(listener.accept()).await.unwrap();
-    #[allow(clippy::result_large_err, clippy::unnecessary_wraps)]
     let pick = |_: &Request, mut response: Response| {
         let protocol = TAKEOVER_SUBPROTOCOL.parse().unwrap();
         response
