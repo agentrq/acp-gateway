@@ -112,6 +112,15 @@ fn only_the_latest_tool_calls_are_remembered() {
     bench.agent([asks(0), asks(1)]);
     assert!(bench.said.contains("requested: Unknown Tool (ID: c0)"));
     assert!(bench.said.contains("requested: T1 (ID: c1)"));
+    // One with a new title counts as new.
+    bench.agent([
+        update("S1", "tool_call_update", call(1)),
+        update("S1", "tool_call", call(1025)),
+        asks(1),
+        asks(2),
+    ]);
+    assert!(bench.said.contains("requested: Unknown Tool (ID: c2)"));
+    assert!(!bench.said.contains("requested: Unknown Tool (ID: c1)"));
 }
 
 #[test]
@@ -235,6 +244,17 @@ fn a_session_that_fails_shows_why() {
         bench.take_said(),
         "\n[acp-gateway] session/new was cancelled while waiting on the agent.\n"
     );
+
+    // The agent has its own name for a later connection's request.
+    moves_to_older(&mut bench, "B");
+    open(&mut bench, 3);
+    bench.take_said();
+    bench.says(&notification("$/cancel_request", json!({ "requestId": 3 })));
+    bench.wait(20.0);
+    assert_eq!(
+        bench.take_said(),
+        "[acp-gateway] session/new was cancelled while waiting on the agent.\n"
+    );
 }
 
 #[test]
@@ -346,6 +366,21 @@ fn a_browser_sign_in_without_a_terminal_is_only_told_of() {
     assert_eq!(bench.take_did(), "");
 }
 
+#[test]
+fn nothing_is_waited_for_while_the_agent_is_signed_in_here() {
+    let mut bench = Bench::at_terminal();
+    bench.welcomes("A");
+    open(&mut bench, 1);
+    bench.stderr(&format!("{PAGE}\n"));
+    bench.take_did();
+    bench.says(&json!({ "agentrqBridge": "error", "code": "auth_required" }));
+    bench.closes(4003, "");
+    assert_eq!(bench.take_did(), "close, stop relaying, kill, sign in");
+    bench.take_said();
+    bench.wait(100.0);
+    assert_eq!(bench.take_said(), "");
+}
+
 fn page(port: u16) -> String {
     format!("Open https://x/?redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}%2Fback\n")
 }
@@ -362,8 +397,14 @@ fn the_latest_browser_sign_in_is_the_one_that_is_helped() {
     assert_eq!(bench.take_did(), "relay http://127.0.0.1:1/back");
     assert!(bench.take_said().starts_with(&page(1)), "it has to be seen");
     bench.says(&request(2, "authenticate", json!({})));
+    bench.take_said();
     bench.stderr(&(page(2) + &page(3)));
     assert_eq!(bench.take_did(), "relay http://127.0.0.1:3/back");
+    assert_eq!(
+        bench.take_said(),
+        page(2) + &page(3),
+        "AgentRQ asked for it"
+    );
     bench.stderr(&page(3));
     assert_eq!(bench.take_did(), "");
     bench.agent([answer(2, json!({}))]);

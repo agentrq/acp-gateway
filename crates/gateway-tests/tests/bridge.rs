@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{PROMPT, bridged, handshake, open_session, ready};
+use common::{PROMPT, bridged, connect_with, handshake, open_session, ready};
 use gateway_tests::{Answer, Frame, Gateway, Server, Workspace, entry, fake_agent};
 use serde_json::json;
 
@@ -516,8 +516,9 @@ async fn gives_up_only_when_agentrq_refuses_it_for_good() {
         let finished = gateway.finish().await;
         assert_eq!(finished.code, Some(1), "{answer:?}");
         let why = format!(
-            "AgentRQ refused the workspace token (HTTP {})",
-            answer.status
+            "AgentRQ refused the workspace token (HTTP {}): {}. Giving up: ",
+            answer.status,
+            String::from_utf8_lossy(&answer.body)
         );
         assert!(
             finished.stderr.contains(&why) && finished.stderr.contains(reason),
@@ -536,6 +537,63 @@ async fn goes_on_trying_while_agentrq_is_away() {
     gateway.says("answers HTTP 503 instead of offering a WebSocket upgrade: <h1>down</h1>. Trying again until AgentRQ answers.").await;
     server.welcome("c1").await;
     gateway.says("AgentRQ answers again.").await;
+}
+
+#[tokio::test]
+async fn an_answer_that_points_elsewhere_is_not_followed() {
+    let mut server = Server::start().await;
+    let elsewhere = Answer::new(302, "").header("Location", "/sign-in");
+    server.answer_plain([elsewhere, Answer::new(426, "")]);
+    let mut gateway = Gateway::bridge(&Workspace::of(&server), &[]).await;
+    gateway
+        .says("answers HTTP 302 instead of offering a WebSocket upgrade")
+        .await;
+    server.welcome("c1").await;
+}
+
+#[tokio::test]
+async fn an_agent_faster_than_agentrq_is_held_up_until_that_reads_or_is_gone() {
+    const LINES: usize = 30;
+    let line = format!("{{\"x\":\"{}\"}}\n", "x".repeat(1024 * 1024));
+    for gone in [false, true] {
+        let (server, mut connection, mut gateway, mut agent) =
+            connect_with(Server::start().await, &["--verbose"]).await;
+        for _ in 0..LINES {
+            agent.write(&line).await;
+        }
+        agent.complain("all is written").await;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(!gateway.said().contains("all is written"));
+        if gone {
+            server.refuse_upgrades(vec![Answer::new(503, ""); 10]);
+            connection.cut();
+        } else {
+            for _ in 0..LINES {
+                assert_eq!(connection.line().await.len() + 1, line.len());
+            }
+        }
+        gateway.says("all is written").await;
+    }
+}
+
+#[tokio::test]
+async fn shows_all_its_agent_says_when_asked_to() {
+    let (_server, mut connection, mut gateway, mut agent) =
+        connect_with(Server::start().await, &["--verbose"]).await;
+    agent.complain("for nobody in particular").await;
+    gateway.says("for nobody in particular").await;
+    connection
+        .request(json!(1), "session/new", json!({ "mcpServers": [] }))
+        .await;
+    agent.expect("session/new").await;
+    let page = "Open https://sign.in/?redirect_uri=http%3A%2F%2F127.0.0.1%3A1%2Fback";
+    agent.complain(page).await;
+    gateway
+        .says("[auth] The agent started browser sign-in during session setup")
+        .await;
+    agent.complain("and more").await;
+    let said = gateway.says("and more").await;
+    assert_eq!(said.matches(page).count(), 1, "{said}");
 }
 
 #[tokio::test]
@@ -568,18 +626,17 @@ async fn ends_with_the_reason_agentrq_gave() {
 #[cfg(unix)]
 #[tokio::test]
 async fn says_goodbye_and_ends_its_agent_when_it_is_stopped() {
-    let (_server, mut connection, gateway, mut agent) = bridged().await;
-    gateway.terminate().await;
-    connection.told("bye").await;
-    assert_eq!(connection.closed().await, Some(1000));
-    agent.gone().await;
-    let finished = gateway.finish().await;
-    assert_eq!(finished.code, Some(0));
-    assert!(
-        finished
-            .stderr
-            .contains("Received SIGTERM, shutting down..."),
-        "{}",
-        finished.stderr
-    );
+    // The last is what a terminal sends that is closed.
+    for signal in ["TERM", "INT", "HUP"] {
+        let (_server, mut connection, gateway, mut agent) = bridged().await;
+        gateway.signal(signal).await;
+        connection.told("bye").await;
+        assert_eq!(connection.closed().await, Some(1000));
+        connection.cut();
+        agent.gone().await;
+        let finished = gateway.finish().await;
+        assert_eq!(finished.code, Some(0));
+        let why = format!("Received SIG{signal}, shutting down...");
+        assert!(finished.stderr.contains(&why), "{}", finished.stderr);
+    }
 }

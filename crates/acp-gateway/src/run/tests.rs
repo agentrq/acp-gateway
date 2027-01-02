@@ -454,6 +454,19 @@ async fn a_token_that_cannot_be_sent_ends_it() {
 }
 
 #[tokio::test]
+async fn an_answer_that_breaks_off_still_counts() {
+    let (listener, url) = listen().await;
+    let breaks_off = async {
+        let (mut stream, _) = soon(listener.accept()).await.unwrap();
+        let _request = stream.read(&mut [0; 4096]).await.unwrap();
+        let answer = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 100\r\n\r\nhalf";
+        stream.write_all(answer.as_bytes()).await.unwrap();
+    };
+    let (answer, ()) = tokio::join!(soon(ask(url, "t".into())), breaks_off);
+    assert_eq!(answer.unwrap().status, 503);
+}
+
+#[tokio::test]
 async fn an_agent_that_cannot_start_is_tried_again() {
     let (listener, url) = listen().await;
     let launch = Launch {

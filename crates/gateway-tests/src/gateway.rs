@@ -37,14 +37,27 @@ fn program() -> PathBuf {
 
 /// The fake agent's program.
 pub fn fake_agent() -> String {
-    let name = format!("fake-agent{}", std::env::consts::EXE_SUFFIX);
+    helper("fake-agent")
+}
+
+/// What starts a fake agent that goes on when it is asked to end, for as long
+/// as its test has it.
+#[cfg(unix)]
+pub fn stubborn_agent() -> [String; 4] {
+    let ignores = "trap '' TERM; exec \"$0\" \"$@\"";
+    ["sh".into(), "-c".into(), ignores.into(), fake_agent()]
+}
+
+/// A program of this package.
+fn helper(name: &str) -> String {
+    let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     // Cargo leaves it in the profile's folder. How deep below that it puts the
     // tests themselves differs between its versions.
     let test = std::env::current_exe().unwrap();
     let mut beside = test.ancestors().skip(1).map(|folder| folder.join(&name));
-    let agent = beside.find(|program| program.is_file());
-    agent
-        .expect("cargo builds the fake agent with the tests")
+    let program = beside.find(|program| program.is_file());
+    program
+        .expect("cargo builds it with the tests")
         .to_string_lossy()
         .into_owned()
 }
@@ -238,6 +251,33 @@ impl Gateway {
     /// someone can [`type_`](Self::type_). What it says on stderr goes there.
     #[cfg(unix)]
     pub async fn at_terminal(workspace: &Workspace, args: &[&str]) -> Self {
+        let agent = fake_agent();
+        let args = [args, &["--", &agent]].concat();
+        Self::spawn_at_terminal(workspace, &args, None).await
+    }
+
+    /// The same with [`stubborn_agent`].
+    #[cfg(unix)]
+    pub async fn at_terminal_with_stubborn_agent(workspace: &Workspace) -> Self {
+        let agent = stubborn_agent();
+        let [shell, c, script, fake] = agent.each_ref().map(String::as_str);
+        let args = ["--", shell, c, script, fake];
+        Self::spawn_at_terminal(workspace, &args, None).await
+    }
+
+    /// The same with the fake agent, in the background of a shell's terminal.
+    #[cfg(unix)]
+    pub async fn in_background(workspace: &Workspace) -> Self {
+        let args = ["--", &fake_agent()];
+        Self::spawn_at_terminal(workspace, &args, Some("in-background")).await
+    }
+
+    #[cfg(unix)]
+    async fn spawn_at_terminal(
+        workspace: &Workspace,
+        args: &[&str],
+        through: Option<&str>,
+    ) -> Self {
         use rustix::pty;
         let flags = pty::OpenptFlags::RDWR | pty::OpenptFlags::NOCTTY;
         let ours = pty::openpt(flags).unwrap();
@@ -253,10 +293,9 @@ impl Gateway {
         };
         let theirs = rustix::fs::open(&*name, options, rustix::fs::Mode::empty()).unwrap();
         let ours = std::fs::File::from(ours);
-        let agent = fake_agent();
-        let args = [args, &["--", &agent]].concat();
         let (stdin, stderr) = (theirs.try_clone().unwrap(), theirs);
-        let mut gateway = Self::spawn(workspace, &args, &[], stdin.into(), stderr.into()).await;
+        let (stdin, stderr) = (stdin.into(), stderr.into());
+        let mut gateway = Self::spawn(workspace, args, &[], stdin, stderr, through).await;
         gateway.stderr = Output::of(tokio::fs::File::from_std(ours.try_clone().unwrap()));
         let mut terminal = ours.try_clone().unwrap();
         let (typing, to_type) = channel::<String>();
@@ -308,13 +347,13 @@ impl Gateway {
 
     /// Runs the gateway with these variables besides its usual ones.
     pub async fn start_with(workspace: &Workspace, args: &[&str], env: &[(&str, &str)]) -> Self {
-        Self::spawn(workspace, args, env, Stdio::null(), Stdio::piped()).await
+        Self::spawn(workspace, args, env, Stdio::null(), Stdio::piped(), None).await
     }
 
     /// Runs it as the program that an agent starts for an MCP server.
     pub async fn stdio(workspace: &Workspace, env: &[(&str, &str)]) -> Self {
         let args = ["--mcp-bridge"];
-        Self::spawn(workspace, &args, env, Stdio::piped(), Stdio::piped()).await
+        Self::spawn(workspace, &args, env, Stdio::piped(), Stdio::piped(), None).await
     }
 
     /// Writes a line to its stdin.
@@ -346,22 +385,26 @@ impl Gateway {
         }
     }
 
+    /// `through` is the [`helper`] that starts it, if one does.
     async fn spawn(
         workspace: &Workspace,
         args: &[&str],
         env: &[(&str, &str)],
         stdin: Stdio,
         stderr: Stdio,
+        through: Option<&str>,
     ) -> Self {
         let agents = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let program = program();
-        let mut command = if program.extension().is_some_and(|e| e == "js") {
-            let mut node = Command::new("node");
-            node.arg(&program);
-            node
-        } else {
-            Command::new(&program)
-        };
+        let node = program.extension().is_some_and(|e| e == "js");
+        let started: Vec<_> = through
+            .map(|name| helper(name).into())
+            .into_iter()
+            .chain(node.then(|| "node".into()))
+            .chain([program])
+            .collect();
+        let mut command = Command::new(&started[0]);
+        command.args(&started[1..]);
         let home = workspace.home();
         for (name, _) in std::env::vars_os() {
             if changes_the_gateway(&name.to_string_lossy()) {
@@ -435,9 +478,15 @@ impl Gateway {
     /// Asks it to stop, as a supervisor does.
     #[cfg(unix)]
     pub async fn terminate(&self) {
+        self.signal("TERM").await;
+    }
+
+    /// Sends it a signal, by its name without `SIG`.
+    #[cfg(unix)]
+    pub async fn signal(&self, name: &str) {
         let pid = self.child.id().expect("it is still running").to_string();
         let killed = Command::new("kill")
-            .args(["-TERM", &pid])
+            .args([&format!("-{name}"), &pid])
             .status()
             .await
             .unwrap();
