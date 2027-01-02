@@ -412,24 +412,31 @@ function installedProgram(dir: string, cmd: string): string | undefined {
  * running from it. Another gateway may have been faster, and then its program
  * is the one.
  *
+ * One place after the other, and each as it is once it is taken: so gateways
+ * that install at once all end with the same one, and keep no second.
+ *
  * Tries again for `patienceMs`: Windows moves no folder while a virus scanner
  * reads a file in it.
  */
 export async function moveInto(from: string, to: string, cmd: string, patienceMs: number): Promise<string> {
   const until = Date.now() + patienceMs;
   for (;;) {
-    const earlier = installedProgram(to, cmd);
-    if (earlier) return earlier;
     let failure: unknown = new Error(`Only broken installs are in ${path.dirname(to)}; delete them.`);
-    const free = placesFor(to).find((place) => !existsSync(place));
-    try {
-      // At once, so that nothing takes the folder away halfway through.
-      if (free) renameSync(from, free);
-    } catch (err) {
-      failure = err;
+    for (const place of placesFor(to)) {
+      let failed: unknown;
+      try {
+        // At once, so that nothing takes the folder away halfway through.
+        if (!existsSync(place)) renameSync(from, place);
+      } catch (err) {
+        failed = err;
+      }
+      const program = resolveExecutable(place, cmd);
+      if (existsSync(program)) return program;
+      if (!existsSync(place)) {
+        failure = failed;
+        break;
+      }
     }
-    const program = installedProgram(to, cmd);
-    if (program) return program;
     if (Date.now() >= until) throw failure;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
