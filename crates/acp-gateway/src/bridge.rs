@@ -26,7 +26,7 @@ use url::Url;
 
 use crate::config::McpServer;
 use crate::control;
-use crate::endpoint::Introduction;
+use crate::endpoint::{Introduction, shown};
 use crate::mcp_login::Renewed;
 use crate::replay::ReplayRing;
 use crate::rpc::Id;
@@ -372,7 +372,7 @@ impl Bridge {
             Event::Ping => self.link.pinged(self.now),
             Event::Closed(code, reason) => self.lost(code, &reason),
             Event::Unusable(error) => {
-                let endpoint = &self.settings.endpoint;
+                let endpoint = shown(&self.settings.endpoint);
                 self.say(format!(
                     "[acp-gateway] Cannot connect to {endpoint}: {error}"
                 ));

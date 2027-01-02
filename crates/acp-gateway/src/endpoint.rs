@@ -29,6 +29,9 @@ pub fn endpoint(mcp_url: &str, given: Option<&str>) -> Option<String> {
         _ => return None,
     };
     url.set_scheme(scheme).ok()?;
+    // AgentRQ takes only the token.
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
     if given.is_some() {
         return Some(url.into());
     }
@@ -38,13 +41,32 @@ pub fn endpoint(mcp_url: &str, given: Option<&str>) -> Option<String> {
     Some(url.into())
 }
 
-/// An address as a message may show it: without the parts that can sign someone in.
-pub fn shown(url: &str) -> String {
-    let bare = url.split(['?', '#']).next().unwrap_or_default();
-    let host = bare.find("//").map_or(0, |at| at + 2);
-    let path = bare[host..].find('/').map_or(bare.len(), |at| host + at);
-    let name = bare[host..path].rfind('@').map_or(host, |at| host + at + 1);
-    format!("{}{}", &bare[..host], &bare[name..])
+/// An address as a message may show it: where it leads, without what may sign
+/// someone in. A password with a character of its own in it can make an address
+/// unreadable, and then nothing tells what is what.
+pub fn shown(address: &str) -> String {
+    const UNUSABLE: &str = "an address that cannot be used";
+    let Ok(url) = Url::parse(address) else {
+        let bare = address.split(['?', '#']).next().unwrap_or_default();
+        let shown = if address.contains('@') {
+            UNUSABLE
+        } else {
+            bare
+        };
+        return shown.to_owned();
+    };
+    let Some(host) = url.host_str() else {
+        return UNUSABLE.to_owned();
+    };
+    let port = url
+        .port()
+        .map_or_else(String::new, |port| format!(":{port}"));
+    let path = Some(url.path()).filter(|path| !path.contains('@'));
+    format!(
+        "{}://{host}{port}{}",
+        url.scheme(),
+        path.unwrap_or_default()
+    )
 }
 
 /// The same endpoint over plain HTTP, to ask before connecting.
@@ -284,17 +306,27 @@ mod tests {
 
     #[test]
     fn an_address_is_shown_without_what_signs_in() {
+        let unusable = "an address that cannot be used";
         for (url, expected) in [
+            ("https://w.example:8443/mcp", "https://w.example:8443/mcp"),
             (
-                "htps://me:pw@w.example/mcp?token=secret#x",
+                "https://me:pw@w.example/mcp?token=secret#x",
+                "https://w.example/mcp",
+            ),
+            (
+                "htps://me:pw@w.example/mcp?token=secret",
                 "htps://w.example/mcp",
             ),
-            ("//me:pw@w.example", "//w.example"),
-            ("https://w.example/a@b", "https://w.example/a@b"),
-            ("w.example?token=secret\nmore", "w.example"),
-            ("me@w.example/a", "w.example/a"),
+            ("https://w.example/a@b", "https://w.example"),
+            ("w.example/mcp?token=secret\nmore", "w.example/mcp"),
             ("no url", "no url"),
             ("", ""),
+            // Nothing tells where the password ends.
+            ("https://me:p/w@w.example", unusable),
+            ("https://me:p#w@w.example", unusable),
+            ("https://me:p?w@w.example", unusable),
+            ("me:pw@w.example", unusable),
+            ("//me:pw@w.example", unusable),
         ] {
             assert_eq!(shown(url), expected);
         }
@@ -309,12 +341,14 @@ mod tests {
             ),
             ("https://host/mcp/workspace", "wss://host/api/acp/v1"),
             ("http://localhost:8080/", "ws://localhost:8080/api/acp/v1"),
+            ("https://me:pw@h/mcp", "wss://h/api/acp/v1"),
         ] {
             assert_eq!(endpoint(mcp, None).as_deref(), Some(acp));
         }
         for (given, acp) in [
             ("https://h/api?a", Some("wss://h/api?a")),
             ("http://h:1/x", Some("ws://h:1/x")),
+            ("https://me:pw@h/x?y", Some("wss://h/x?y")),
             ("localhost:8080", None),
             ("ftp://h/", None),
         ] {

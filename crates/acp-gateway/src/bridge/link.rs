@@ -6,7 +6,7 @@ use tokio_tungstenite::tungstenite::Utf8Bytes;
 
 use super::{Action, Answer, Bridge, Now};
 use crate::control::{Control, TAKEOVER_SUBPROTOCOL};
-use crate::endpoint::{Introduction, Verdict, backoff, preflight_url, verdict};
+use crate::endpoint::{Introduction, Verdict, backoff, preflight_url, shown, verdict};
 
 /// Close codes after which connecting again cannot help: another version, a
 /// login, and a policy.
@@ -168,7 +168,7 @@ impl Bridge {
     /// and the token good. Only a refusal that will not pass says no: a server
     /// that is down or starting, or behind a proxy that fails, is tried again.
     fn may_connect(&mut self, answer: Result<Answer, String>) -> bool {
-        let url = preflight_url(&self.settings.endpoint);
+        let url = shown(&preflight_url(&self.settings.endpoint));
         let passed = std::mem::take(&mut self.link.passed);
         let before = self.link.no_access.take();
         let answer = match answer {
