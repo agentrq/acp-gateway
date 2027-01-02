@@ -113,15 +113,19 @@ fn along(path: &OsStr, command: &str, endings: &str) -> Option<PathBuf> {
         .find(|file| file.is_file())
 }
 
+/// How often to look whether the killer is done.
+#[cfg(windows)]
+const A_MOMENT: std::time::Duration = std::time::Duration::from_millis(10);
+
 /// A program that is asked to end when nobody needs it any more, however that
 /// comes about. One that ignores its closed stdin, or reads the terminal, would
 /// go on for ever.
 pub(crate) struct Owned {
     child: Child,
     asked: bool,
-    /// What ends it, with everything it started.
+    /// What ends it, with everything it started, and until when that may take.
     #[cfg(windows)]
-    killer: Option<std::process::Child>,
+    killer: Option<(std::process::Child, std::time::Instant)>,
 }
 
 impl Owned {
@@ -135,7 +139,20 @@ impl Owned {
     }
 
     pub(crate) async fn wait(&mut self) -> std::io::Result<ExitStatus> {
-        self.child.wait().await
+        let status = self.child.wait().await;
+        #[cfg(windows)]
+        while self.is_being_ended() {
+            tokio::time::sleep(A_MOMENT).await;
+        }
+        status
+    }
+
+    /// Whether the killer is still at work.
+    #[cfg(windows)]
+    fn is_being_ended(&mut self) -> bool {
+        self.killer.as_mut().is_some_and(|(killer, until)| {
+            matches!(killer.try_wait(), Ok(None)) && std::time::Instant::now() < *until
+        })
     }
 
     pub(crate) fn end(&mut self) {
@@ -145,7 +162,8 @@ impl Owned {
             end(&self.child);
             #[cfg(windows)]
             {
-                self.killer = end(&mut self.child);
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                self.killer = end(&mut self.child).map(|killer| (killer, until));
             }
         }
     }
@@ -154,14 +172,11 @@ impl Owned {
 impl Drop for Owned {
     fn drop(&mut self) {
         self.end();
-        // The gateway may be about to exit, and a console that closes would
-        // take the killer along before it has done its work.
+        // Nobody waited for it, so the gateway may be about to exit: a console
+        // that closes would take the killer along before it has done its work.
         #[cfg(windows)]
-        if let Some(killer) = &mut self.killer {
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while matches!(killer.try_wait(), Ok(None)) && std::time::Instant::now() < until {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
+        while self.is_being_ended() {
+            std::thread::sleep(A_MOMENT);
         }
     }
 }

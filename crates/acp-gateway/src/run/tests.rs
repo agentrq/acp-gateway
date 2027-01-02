@@ -150,6 +150,35 @@ mod socket {
         drop(server);
     }
 
+    #[tokio::test]
+    async fn one_that_has_everything_but_says_nothing_is_waited_for_less() {
+        let (socket, server, _listener) = connected().await;
+        let began = std::time::Instant::now();
+        // It goes out together with the close.
+        socket.send("bye".into());
+        soon(socket.close().unwrap()).await.unwrap();
+        assert!(began.elapsed() < Duration::from_secs(4));
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn one_that_reads_slowly_still_gets_everything() {
+        let (socket, mut server, _listener) = connected().await;
+        for _ in 0..40 {
+            socket.send("x".repeat(1_000_000).into());
+        }
+        let closed = socket.close().unwrap();
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        for _ in 0..40 {
+            let message = soon(server.next()).await.unwrap().unwrap();
+            assert_eq!(message.len(), 1_000_000);
+        }
+        let close = soon(server.next()).await.unwrap().unwrap();
+        assert_eq!(close, closing(1000, ""));
+        drop(server);
+        soon(closed).await.unwrap();
+    }
+
     fn through(proxy: &TcpListener) -> Proxies {
         let url = format!("http://me:secret@{}", proxy.local_addr().unwrap());
         Proxies::of(|name| match name {
