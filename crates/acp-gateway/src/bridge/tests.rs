@@ -283,6 +283,35 @@ fn it_asks_then_starts_the_agent_then_connects() {
 }
 
 #[test]
+fn a_new_session_gets_the_newest_token() {
+    let servers = ["a", "b"].map(|name| McpServer {
+        name: name.into(),
+        url: Some("https://x".into()),
+        headers: vec![("authorization".into(), "old".into())],
+        ..McpServer::default()
+    });
+    let settings = Settings {
+        servers: servers.into(),
+        ..settings()
+    };
+    let mut bridge = Bridge::new(settings, false, || 0.5, Now::get());
+    for server in [1, 5] {
+        let token = Some("new".into());
+        bridge.on(Event::Renewed(Renewed { server, token }), Now::get());
+    }
+    let sent = bridge
+        .settings
+        .servers
+        .iter()
+        .map(|server| &*server.headers[0].1);
+    assert_eq!(sent.collect::<Vec<_>>(), ["old", "Bearer new"]);
+    // Someone signed out.
+    let (server, token) = (0, None);
+    bridge.on(Event::Renewed(Renewed { server, token }), Now::get());
+    assert_eq!(bridge.settings.servers[0].headers, []);
+}
+
+#[test]
 fn messages_go_both_ways_and_early_ones_wait_for_the_welcome() {
     let mut bench = Bench::new();
     bench.agent([json!({ "early": 1 })]);

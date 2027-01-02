@@ -17,6 +17,7 @@ mod agent;
 mod gateway;
 mod http;
 mod server;
+mod web;
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -26,6 +27,7 @@ pub use agent::Agent;
 pub use gateway::{Finished, Gateway, Workspace, entry, fake_agent};
 pub use http::{Answer, FileServer, Files, Head};
 pub use server::{Connection, Frame, Server};
+pub use web::{Asked, Stream, Web};
 
 /// How long anything a test waits for may take. It only matters when the test
 /// has failed anyway: soon for a person, and late on a busy CI machine.

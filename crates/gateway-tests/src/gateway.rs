@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt as _};
 use tokio::net::TcpListener;
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::watch;
 
 use crate::{Agent, Server, root, within};
@@ -158,6 +158,19 @@ impl Output {
         }
     }
 
+    /// Waits until more than `length` was said, or says that it is over.
+    async fn until_more(&mut self, length: usize) -> bool {
+        loop {
+            let over = *self.grew.borrow_and_update();
+            if self.now().len() > length {
+                return true;
+            }
+            if over || self.grew.changed().await.is_err() {
+                return self.now().len() > length;
+            }
+        }
+    }
+
     async fn all(mut self) -> String {
         while !*self.grew.borrow_and_update() {
             if self.grew.changed().await.is_err() {
@@ -194,8 +207,11 @@ pub struct Finished {
 /// A running gateway.
 pub struct Gateway {
     child: Child,
+    /// How much of stdout was read by lines.
+    read: usize,
     stdout: Output,
     stderr: Output,
+    stdin: Option<ChildStdin>,
     agents: TcpListener,
     /// Types at its terminal, if it has one.
     #[cfg(unix)]
@@ -295,6 +311,41 @@ impl Gateway {
         Self::spawn(workspace, args, env, Stdio::null(), Stdio::piped()).await
     }
 
+    /// Runs it as the program that an agent starts for an MCP server.
+    pub async fn stdio(workspace: &Workspace, env: &[(&str, &str)]) -> Self {
+        let args = ["--mcp-bridge"];
+        Self::spawn(workspace, &args, env, Stdio::piped(), Stdio::piped()).await
+    }
+
+    /// Writes a line to its stdin.
+    pub async fn tell(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().expect("its stdin is open");
+        stdin
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+        stdin.flush().await.unwrap();
+    }
+
+    /// Closes its stdin.
+    pub fn hang_up(&mut self) {
+        self.stdin = None;
+    }
+
+    /// The next line it writes to stdout.
+    pub async fn line(&mut self) -> String {
+        loop {
+            let all = self.stdout.now();
+            if let Some(length) = all[self.read..].find('\n') {
+                let line = all[self.read..][..length].to_owned();
+                self.read += length + 1;
+                return line;
+            }
+            let more = within("a line on stdout", self.stdout.until_more(all.len()));
+            assert!(more.await, "stdout is over. It said:\n{}", self.said());
+        }
+    }
+
     async fn spawn(
         workspace: &Workspace,
         args: &[&str],
@@ -339,12 +390,15 @@ impl Gateway {
             .spawn()
             .unwrap();
         let stdout = Output::of(child.stdout.take().unwrap());
+        let stdin = child.stdin.take();
         let stderr = child.stderr.take();
         let stderr = stderr.map_or_else(|| Output::of(tokio::io::empty()), Output::of);
         Self {
             child,
+            read: 0,
             stdout,
             stderr,
+            stdin,
             agents,
             #[cfg(unix)]
             keys: None,

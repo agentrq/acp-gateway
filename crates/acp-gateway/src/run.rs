@@ -17,6 +17,7 @@ use crate::endpoint::preflight_url;
 use crate::http;
 use crate::launch::Launch;
 use crate::log::{debug, is_verbose, say};
+use crate::mcp_login::Renewals;
 use crate::process::{PARTING, Process};
 use crate::signals::Signals;
 
@@ -51,11 +52,18 @@ struct World {
     failed: VecDeque<Event>,
     /// Whether the agent is not read, as too much waits to be sent.
     held: bool,
+    /// New tokens for the servers of `.mcp.json`.
+    renewals: Renewals,
     signals: Signals,
 }
 
 /// Bridges the agent until told to end, and returns the code to exit with.
-pub(crate) async fn run(settings: Settings, launch: Launch, signals: Signals) -> u8 {
+pub(crate) async fn run(
+    settings: Settings,
+    launch: Launch,
+    renewals: Renewals,
+    signals: Signals,
+) -> u8 {
     let mut world = World {
         launch,
         endpoint: settings.endpoint.clone(),
@@ -70,6 +78,7 @@ pub(crate) async fn run(settings: Settings, launch: Launch, signals: Signals) ->
         relaying: None,
         failed: VecDeque::new(),
         held: false,
+        renewals,
         signals,
     };
     let mut bridge = Bridge::new(settings, is_verbose(), random, Now::get());
@@ -187,6 +196,7 @@ impl World {
                 signing_in,
                 relaying,
                 held,
+                renewals,
                 signals,
                 ..
             } = self;
@@ -197,6 +207,7 @@ impl World {
                 biased;
                 signal = signals.next() => Event::Signal(signal),
                 () = until(deadline) => Event::Tick,
+                renewed = renewals.next() => Event::Renewed(renewed),
                 answer = happens(asking.as_mut(), |asking| asking) => {
                     self.asking = None;
                     Event::Preflight(answer)

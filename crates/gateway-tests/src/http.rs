@@ -62,6 +62,8 @@ impl Answer {
 /// A request's first line and its headers, by their lowercase names.
 #[derive(Clone, Debug, Default)]
 pub struct Head {
+    /// What is done, such as `GET`.
+    pub method: String,
     /// The path asked for, with its query.
     pub path: String,
     /// The headers.
@@ -80,12 +82,17 @@ pub(crate) async fn peek(socket: &TcpStream) -> Option<Head> {
         let text = String::from_utf8_lossy(&seen[..n]).into_owned();
         if let Some(end) = text.find("\r\n\r\n") {
             let mut lines = text[..end].split("\r\n");
-            let path = lines.next()?.split(' ').nth(1)?.to_owned();
+            let mut first = lines.next()?.split(' ').map(str::to_owned);
+            let (method, path) = (first.next()?, first.next()?);
             let headers = lines
                 .filter_map(|line| line.split_once(':'))
                 .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_owned()))
                 .collect();
-            return Some(Head { path, headers });
+            return Some(Head {
+                method,
+                path,
+                headers,
+            });
         }
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
@@ -96,6 +103,21 @@ pub(crate) async fn take(socket: &mut TcpStream) {
     let mut taken = vec![0; 64 * 1024];
     // The whole head is there already, so one read takes it.
     let _length = socket.read(&mut taken).await;
+}
+
+/// The same where a body may follow, which stays.
+pub(crate) async fn take_head(socket: &mut TcpStream) {
+    let mut end = 0;
+    while end < 4 {
+        let Ok(byte) = socket.read_u8().await else {
+            return;
+        };
+        end = match (end, byte) {
+            (0 | 2, b'\r') | (1 | 3, b'\n') => end + 1,
+            (_, b'\r') => 1,
+            _ => 0,
+        };
+    }
 }
 
 /// Serves one body at every path: an agent registry, say.
