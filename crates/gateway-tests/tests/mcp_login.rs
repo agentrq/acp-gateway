@@ -336,6 +336,46 @@ async fn someone_with_a_browser_elsewhere_pastes_its_address() {
     assert_eq!(provider.forms()[0]["code"], "c");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_browser_here_finishes_whatever_is_pasted() {
+    let question = "[mcp] Address the browser ended up on: ";
+    let refusal = "with a code in it.\n";
+    for mistakes in [0, 3] {
+        let provider = Provider::start().await;
+        let workspace = provider.workspace();
+        let mut gateway = Gateway::at_terminal(&workspace, &["--mcp-login", "web"]).await;
+        let (_, asked) = page(&mut gateway).await;
+        gateway.says(question).await;
+        for count in 1..=mistakes {
+            gateway.type_("nope\n");
+            within("what it says of that", async {
+                loop {
+                    let said = gateway.said();
+                    let after: Vec<_> = said.split(refusal).skip(1).collect();
+                    // It asks three times.
+                    if after.len() == count && (count == 3 || after[count - 1].contains(question)) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+        }
+        // It would have asked once more by then.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let answer = format!("code=c&state={}", asked["state"]);
+        within("the page", visit(&asked["redirect_uri"], &answer)).await;
+        let finished = gateway.finish().await;
+        assert_eq!(finished.code, Some(0), "{}", finished.stderr);
+        assert!(finished.stderr.contains("Signed in to \"web\""));
+        if mistakes == 3 {
+            let after = finished.stderr.rsplit(refusal).next().unwrap();
+            assert!(!after.contains(question), "{after}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_sign_in_that_fails_says_why_and_keeps_nothing() {
     let provider = Provider::start().await;
@@ -467,7 +507,79 @@ async fn the_gateway_proves_who_it_is_the_way_it_registered() {
             (&login["authMethod"], &login["clientSecret"]),
             (&json!(method), &json!("s s"))
         );
+
+        // And so it does for every token after the first.
+        let server = Server::start().await;
+        let servers = json!({ "agentrq-workspace": entry(&server), "web": provider.entry() });
+        workspace.write(".mcp.json", &json!({ "mcpServers": servers }).to_string());
+        let mut login = login.clone();
+        login["expiresAt"] = json!(0);
+        keep(
+            &workspace,
+            &json!({ format!("{}/mcp", provider.url): login }),
+        );
+        provider.tokens(json!({ "access_token": "next", "expires_in": 3600 }));
+        let mut running = Running::start(server, &workspace, true).await;
+        assert_eq!(running.token().await.as_deref(), Some("Bearer next"));
+        let asked = provider.asked("/token");
+        assert_eq!(
+            asked[1].0.get("authorization"),
+            asked[0].0.get("authorization"),
+            "{method}"
+        );
+        let forms = provider.forms();
+        assert_eq!(forms[1]["grant_type"], "refresh_token");
+        assert_eq!(forms[1].get("client_secret"), forms[0].get("client_secret"));
     }
+}
+
+#[tokio::test]
+async fn a_challenge_says_what_to_ask_for() {
+    let provider = Provider::start().await;
+    let challenge = format!(
+        "Bearer resource_metadata=\"{}/resource\", scope=\"only this\"",
+        provider.url
+    );
+    let challenge = Answer::new(401, "").header("WWW-Authenticate", &challenge);
+    provider.set("/mcp", challenge);
+    let mut gateway = Gateway::start(&provider.workspace(), &["--mcp-login", "web"]).await;
+    let (_, asked) = page(&mut gateway).await;
+    assert_eq!(asked["scope"], "only this");
+}
+
+#[tokio::test]
+async fn a_server_of_the_older_transport_is_asked_for_its_stream() {
+    let mut web = Web::start().await;
+    let workspace =
+        Workspace::with(json!({ "web": { "type": "sse", "url": format!("{}/sse", web.url) } }));
+    let gateway = Gateway::start(&workspace, &["--mcp-login", "web"]).await;
+    let asked = web.asked_for("GET", "/sse").await;
+    assert_eq!(asked.header("accept"), Some("text/event-stream"));
+    // It lets the gateway in, and its stream goes on.
+    let mut stream = asked.stream(&[]).await;
+    stream.send("event: endpoint\ndata: /messages\n\n").await;
+    let finished = gateway.finish().await;
+    assert_eq!(finished.code, Some(0), "{}", finished.stderr);
+    let why = "let acp-gateway in without a login";
+    assert!(finished.stderr.contains(why), "{}", finished.stderr);
+}
+
+#[tokio::test]
+async fn nobody_signs_in_for_a_file_with_a_mistake() {
+    let provider = Provider::start().await;
+    let workspace = provider.workspace();
+    keep(&workspace, &json!({}));
+    std::fs::write(file(&workspace), "{,}").unwrap();
+    let gateway = Gateway::start(&workspace, &["--mcp-login", "web"]).await;
+    let finished = gateway.finish().await;
+    assert_eq!(finished.code, Some(1), "{}", finished.stderr);
+    assert!(
+        finished.stderr.contains("mcp-oauth.json"),
+        "{}",
+        finished.stderr
+    );
+    assert_eq!(provider.log.lock().unwrap().len(), 0, "no server is asked");
+    assert_eq!(std::fs::read_to_string(file(&workspace)).unwrap(), "{,}");
 }
 
 #[tokio::test]
@@ -576,6 +688,65 @@ async fn at_agentrqs_one_address_each_entry_has_its_own_login() {
     assert_eq!(left, [&key("b")]);
 }
 
+#[tokio::test]
+async fn at_agentrqs_one_address_each_entry_gets_its_own_token() {
+    let provider = Provider::start().await;
+    let url = format!("{}/mcp/workspace", provider.url);
+    provider.set("/mcp/workspace", provider.challenge());
+    let server = Server::start().await;
+    let names = ["a", "b", "c"];
+    let mut servers = json!({ "agentrq-workspace": entry(&server) });
+    for name in names {
+        servers[name] = json!({ "url": url });
+    }
+    let workspace = Workspace::with(servers);
+    let source = workspace.dir.join(".mcp.json");
+    let key = |name: &str| json!([url, source.to_str().unwrap(), name]).to_string();
+    let mut logins = json!({
+        key("a"): provider.login("old", 0),
+        key("b"): provider.login("of b", 3600),
+        &url: provider.login("of an older gateway", 0),
+    });
+    logins[key("a")]["refreshToken"] = json!("of a");
+    keep(&workspace, &logins);
+    provider.tokens(json!({ "access_token": "new", "expires_in": 3600 }));
+
+    let mut running = Running::start(server, &workspace, true).await;
+    let given = running.servers().await;
+    let tokens: Vec<_> = names.iter().map(|name| token_of(&given, name)).collect();
+    let bearer = |token: &str| Some(format!("Bearer {token}"));
+    assert_eq!(tokens, [bearer("new"), bearer("of b"), None]);
+    let forms = provider.forms();
+    assert_eq!(forms.len(), 1);
+    assert_eq!(forms[0]["refresh_token"], "of a");
+
+    // What an older gateway saved is for none of them, and stays for it.
+    let said = running.gateway.said();
+    assert!(
+        said.contains("\"c\" needs a login")
+            && said.contains("The login an older acp-gateway saved for its URL is not used")
+            && said.contains("acp-gateway --mcp-login c"),
+        "{said}"
+    );
+    assert_eq!(said.matches("needs a login").count(), 1, "{said}");
+    let now = kept(&workspace);
+    assert_eq!(now[key("a")]["accessToken"], "new");
+    for same in [key("b"), url.clone()] {
+        assert_eq!(now[&same], logins[&same]);
+    }
+}
+
+/// The token that the server `name` is given.
+fn token_of(servers: &Value, name: &str) -> Option<String> {
+    let servers = servers.as_array().unwrap();
+    let server = servers.iter().find(|server| server["name"] == name);
+    let headers = server.unwrap()["headers"].as_array().unwrap();
+    let header = headers
+        .iter()
+        .find(|header| header["name"] == "Authorization")?;
+    header["value"].as_str().map(str::to_owned)
+}
+
 /// A gateway between AgentRQ and an agent, with these MCP servers besides.
 struct Running {
     gateway: Gateway,
@@ -607,8 +778,8 @@ impl Running {
         }
     }
 
-    /// The server `web` as a new session gets it.
-    async fn web(&mut self) -> Value {
+    /// The servers as a new session gets them.
+    async fn servers(&mut self) -> Value {
         self.connection
             .request(json!("s"), "session/new", json!({ "mcpServers": [] }))
             .await;
@@ -617,17 +788,17 @@ impl Running {
             .answer(&request, json!({ "sessionId": "s" }))
             .await;
         self.connection.message().await;
-        request["params"]["mcpServers"][1].clone()
+        request["params"]["mcpServers"].clone()
+    }
+
+    /// The server `web` among them.
+    async fn web(&mut self) -> Value {
+        self.servers().await[1].clone()
     }
 
     /// The token that a new session gets for it.
     async fn token(&mut self) -> Option<String> {
-        let web = self.web().await;
-        let headers = web["headers"].as_array().unwrap();
-        let header = headers
-            .iter()
-            .find(|header| header["name"] == "Authorization")?;
-        header["value"].as_str().map(str::to_owned)
+        token_of(&self.servers().await, "web")
     }
 
     async fn until_token(&mut self, token: &str) {
@@ -643,11 +814,23 @@ impl Running {
 #[tokio::test]
 async fn the_agent_gets_the_token() {
     let provider = Provider::start().await;
-    let (server, workspace) = both(&provider).await;
+    let server = Server::start().await;
+    let mut web = provider.entry();
+    web["headers"] = json!({ "X-Own": "1" });
+    let workspace = Workspace::with(json!({ "agentrq-workspace": entry(&server), "web": web }));
     let url = format!("{}/mcp", provider.url);
     keep(&workspace, &json!({ &url: provider.login("saved", 3600) }));
     let mut running = Running::start(server, &workspace, true).await;
-    assert_eq!(running.token().await.as_deref(), Some("Bearer saved"));
+    let given = running.web().await;
+    let mut headers = given["headers"].as_array().unwrap().clone();
+    headers.sort_by_key(|header| header["name"].to_string());
+    assert_eq!(
+        headers,
+        [
+            json!({ "name": "Authorization", "value": "Bearer saved" }),
+            json!({ "name": "X-Own", "value": "1" }),
+        ]
+    );
     assert_eq!(
         (provider.asked("/mcp").len(), provider.forms().len()),
         (0, 0)
@@ -678,15 +861,28 @@ async fn a_bridge_is_told_where_the_token_is() {
 #[tokio::test]
 async fn a_server_without_a_login_is_named() {
     let provider = Provider::start().await;
-    let (server, workspace) = both(&provider).await;
+    provider.set("/open", Answer::new(405, ""));
+    let server = Server::start().await;
+    let mut web = provider.entry();
+    web["headers"] = json!({ "X-Own": "1" });
+    let workspace = Workspace::with(json!({
+        "agentrq-workspace": entry(&server),
+        "web": web,
+        "open": { "url": format!("{}/open", provider.url) },
+        "away": { "url": "http://127.0.0.1:1/mcp" },
+    }));
     let mut running = Running::start(server, &workspace, true).await;
     let said = running.gateway.said();
     assert!(
         said.contains("\"web\" needs a login") && said.contains("acp-gateway --mcp-login web"),
         "{said}"
     );
+    // Of the others there is nothing that someone could do.
+    assert!(!said.contains("open") && !said.contains("away"), "{said}");
     assert_eq!(running.token().await, None);
-    let asked: Value = serde_json::from_str(&provider.asked("/mcp")[0].1).unwrap();
+    let (headers, body) = &provider.asked("/mcp")[0];
+    assert_eq!(headers["x-own"], "1");
+    let asked: Value = serde_json::from_str(body).unwrap();
     assert_eq!(asked["method"], "initialize");
 }
 
@@ -814,6 +1010,58 @@ async fn an_authorization_server_that_is_away_is_asked_again() {
         .await;
     provider.tokens(json!({ "access_token": "new", "expires_in": 3600 }));
     running.until_token("Bearer new").await;
+}
+
+#[tokio::test]
+async fn a_token_that_ran_out_is_not_handed_over() {
+    let provider = Provider::start().await;
+    let (server, workspace) = both(&provider).await;
+    let url = format!("{}/mcp", provider.url);
+    keep(&workspace, &json!({ &url: provider.login("old", 0) }));
+    provider.refuse_tokens(503, json!({}));
+    let mut running = Running::start(server, &workspace, true).await;
+    assert_eq!(running.token().await, None);
+    // It goes on trying, and says so once.
+    provider.until_asked("/token", 2).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(running.token().await, None);
+    let said = running.gateway.said();
+    assert_eq!(
+        said.matches("Could not refresh the login").count(),
+        1,
+        "{said}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_gateway_that_ends_while_it_refreshes_leaves_no_lock() {
+    let provider = Provider::start().await;
+    // One that takes its time.
+    let mut tokens = Web::start().await;
+    let (server, workspace) = both(&provider).await;
+    let mut login = provider.login("old", 62);
+    login["tokenEndpoint"] = json!(format!("{}/token", tokens.url));
+    keep(
+        &workspace,
+        &json!({ format!("{}/mcp", provider.url): login }),
+    );
+    let running = Running::start(server, &workspace, true).await;
+    let _asked = tokens.asked_for("POST", "/token").await;
+    let locks = || {
+        let folder = file(&workspace);
+        let beside = std::fs::read_dir(folder.parent().unwrap()).unwrap();
+        beside
+            .filter(|entry| {
+                let path = entry.as_ref().unwrap().path();
+                path.extension().is_some_and(|ending| ending == "lock")
+            })
+            .count()
+    };
+    assert_eq!(locks(), 1);
+    running.gateway.terminate().await;
+    running.gateway.finish().await;
+    assert_eq!(locks(), 0);
 }
 
 #[tokio::test]

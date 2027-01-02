@@ -6,6 +6,13 @@ use tokio::io::{AsyncBufReadExt as _, BufReader};
 
 /// Answers each request by its path, and returns where.
 async fn serve(answer: impl Fn(&str) -> (&'static str, String) + Send + 'static) -> String {
+    serve_by_body(move |path, _| answer(path)).await
+}
+
+/// The same, by what is sent too.
+async fn serve_by_body(
+    answer: impl Fn(&str, &str) -> (&'static str, String) + Send + 'static,
+) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
@@ -24,7 +31,8 @@ async fn serve(answer: impl Fn(&str) -> (&'static str, String) + Send + 'static)
             }
             let mut read = vec![0; length];
             head.into_inner().read_exact(&mut read).await.unwrap();
-            let (status, body) = answer(first.split(' ').nth(1).unwrap());
+            let sent = String::from_utf8(read).unwrap();
+            let (status, body) = answer(first.split(' ').nth(1).unwrap(), &sent);
             let answer = format!(
                 "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -182,6 +190,22 @@ async fn a_server_that_cannot_be_asked_is_no_reason_to_stop() {
     assert_eq!(asked, Ok(None));
 }
 
+#[tokio::test]
+async fn a_server_that_says_nothing_is_not_waited_for() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = web(&format!("http://{}/", listener.local_addr().unwrap()));
+    let asking = tokio::spawn(async move {
+        let client = crate::http::client().unwrap();
+        wants_login(&server, &client).await
+    });
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let _asked = socket.read_u8().await.unwrap();
+    // From here on the clock goes to the next time that someone waits for.
+    tokio::time::pause();
+    let answer = tokio::time::timeout(ASKING * 2, asking).await;
+    assert!(answer.unwrap().unwrap().is_err());
+}
+
 #[test]
 fn a_header_that_cannot_be_sent_is_named_without_its_value() {
     let pair = |name: &str, value: &str| vec![(name.to_owned(), value.to_owned())];
@@ -314,7 +338,9 @@ async fn a_login_that_cannot_be_saved_is_not_lost() {
     let folder = tempfile::TempDir::new().unwrap();
     let place = kept(folder.path(), "x");
     let asked = std::sync::atomic::AtomicUsize::new(0);
-    let url = serve(move |_| {
+    let (used, mut sent) = mpsc::unbounded_channel();
+    let url = serve_by_body(move |_, body| {
+        used.send(body.to_owned()).unwrap();
         let count = asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let new = json!({ "access_token": format!("new{count}"), "refresh_token": format!("r{count}"), "expires_in": 3600 });
         ("200 OK", new.to_string())
@@ -330,6 +356,9 @@ async fn a_login_that_cannot_be_saved_is_not_lost() {
     let mut unsaved = Some(old.clone());
     let new = refresh(&place, &here, &mut unsaved).await.unwrap().unwrap();
     assert_eq!((&*new.access_token, unsaved), ("new0", None));
+    // The one in the file is used up, and may end the login if it comes again.
+    let sent = sent.recv().await.unwrap();
+    assert!(sent.contains("refresh_token=unused"), "{sent}");
     assert_eq!(place.login(), Some(new.clone()));
     // It is saved as soon as that works.
     place.save(&old).await.unwrap();
@@ -448,7 +477,9 @@ async fn the_next_sign_in_counts_also_when_it_cannot_be_renewed_yet() {
     let folder = tempfile::TempDir::new().unwrap();
     let place = kept(folder.path(), "x");
     let away = std::sync::atomic::AtomicBool::new(true);
-    let url = serve(move |_| {
+    let (used, mut sent) = mpsc::unbounded_channel();
+    let url = serve_by_body(move |_, body| {
+        used.send(body.to_owned()).unwrap();
         if away.swap(false, std::sync::atomic::Ordering::Relaxed) {
             return ("503 Away", String::new());
         }
@@ -459,6 +490,7 @@ async fn the_next_sign_in_counts_also_when_it_cannot_be_renewed_yet() {
     place.save(&next).await.unwrap();
     let before = Login {
         access_token: "before".into(),
+        refresh_token: Some("before".into()),
         expires_at: Some(u64::MAX),
         ..next
     };
@@ -468,6 +500,10 @@ async fn the_next_sign_in_counts_also_when_it_cannot_be_renewed_yet() {
     let token = renewed.recv().await.unwrap().token;
     assert_eq!(token.as_deref(), Some("new"));
     running.abort();
+    for _ in 0..2 {
+        let sent = sent.recv().await.unwrap();
+        assert!(sent.contains("refresh_token=r"), "{sent}");
+    }
 }
 
 #[tokio::test]

@@ -150,6 +150,27 @@ async fn the_first_to_install_wins() {
 }
 
 #[tokio::test]
+async fn a_folder_in_use_is_waited_for_on_windows() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let ready = folder_with(temp.path().join("ready"), "a");
+    let at = temp.path().join("later");
+    let folder = at.join("t");
+    let moving = put(&ready, &folder, "a");
+    if cfg!(windows) {
+        let free = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            std::fs::create_dir(&at).unwrap();
+        };
+        let (program, ()) = tokio::join!(moving, free);
+        assert_eq!(program.unwrap(), folder.join("a"));
+    } else {
+        // Elsewhere nothing is in use, and why it failed is said at once.
+        let why = moving.await.unwrap_err();
+        assert_eq!(why.kind(), std::io::ErrorKind::NotFound);
+    }
+}
+
+#[tokio::test]
 async fn many_gateways_install_at_once() {
     for round in 0..50 {
         let temp = tempfile::TempDir::new().unwrap();
@@ -193,6 +214,23 @@ fn age(folder: &Path, age: Duration) {
 
 #[cfg(unix)]
 #[test]
+fn a_folder_that_cannot_be_removed_does_not_hold_the_end_up() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let cache = tempfile::TempDir::new().unwrap();
+    let allow = |mode| {
+        std::fs::set_permissions(cache.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let staging = Staging::new(&cache.path().join("t")).unwrap();
+    let folder = staging.0.clone();
+    allow(0o555);
+    let begun = Instant::now();
+    drop(staging);
+    allow(0o755);
+    assert!(folder.exists() && begun.elapsed() < Duration::from_secs(5));
+}
+
+#[cfg(unix)]
+#[test]
 fn what_was_left_is_removed_in_time() {
     let cache = tempfile::TempDir::new().unwrap();
     let at = |name: &str| cache.path().join("x@1").join(name);
@@ -220,6 +258,9 @@ async fn a_tool_is_not_waited_for_once_it_is_gone() {
     let why = why.await.unwrap_err();
     assert!(why.ends_with("(code=3): no"), "{why}");
     assert!(started.elapsed() < Duration::from_secs(10));
+    // Only for `unzip` is this a mere warning.
+    let why = run_tool(Path::new("sh"), &["-c", "exit 1"], Path::new("/"));
+    assert!(why.await.unwrap_err().contains("(code=1)"));
 }
 
 #[cfg(unix)]

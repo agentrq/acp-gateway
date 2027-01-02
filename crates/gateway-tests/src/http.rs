@@ -68,6 +68,15 @@ pub struct Head {
     pub path: String,
     /// The headers.
     pub headers: HashMap<String, String>,
+    /// The name of each header as it came, in lowercase.
+    names: Vec<String>,
+}
+
+impl Head {
+    /// How often this header is there.
+    pub fn times(&self, name: &str) -> usize {
+        self.names.iter().filter(|known| *known == name).count()
+    }
 }
 
 /// Reads a request's head without taking it from the socket, so that a
@@ -84,14 +93,15 @@ pub(crate) async fn peek(socket: &TcpStream) -> Option<Head> {
             let mut lines = text[..end].split("\r\n");
             let mut first = lines.next()?.split(' ').map(str::to_owned);
             let (method, path) = (first.next()?, first.next()?);
-            let headers = lines
+            let headers: Vec<_> = lines
                 .filter_map(|line| line.split_once(':'))
                 .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_owned()))
                 .collect();
             return Some(Head {
                 method,
                 path,
-                headers,
+                names: headers.iter().map(|(name, _)| name.clone()).collect(),
+                headers: headers.into_iter().collect(),
             });
         }
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
