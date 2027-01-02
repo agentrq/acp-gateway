@@ -783,6 +783,53 @@ describe("authorizeMcpServers", () => {
       stop();
     });
 
+    it("tries again when what answered was not the token endpoint", async () => {
+      const broken = new ReadableStream({ start: (c) => c.error(new Error("reset")) });
+      const fetchImpl = vi
+        .fn()
+        .mockResolvedValueOnce(new Response("<html>Sign in to the Wi-Fi</html>"))
+        .mockResolvedValueOnce(new Response(broken))
+        .mockResolvedValueOnce(fresh());
+      const { stop, token } = await start({ expiresAt: 1 }, fetchImpl);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(token()).toBe("Bearer fresh");
+      stop();
+      // A refusal may come with a 200 too.
+      const refused = await start({ expiresAt: 1 }, async () => new Response('{"error":"invalid_grant"}'));
+      expect(refused.print).toHaveBeenCalledWith(expect.stringContaining("Sign in again with"));
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("keeps a login that cannot be saved, and saves it as soon as it can", async () => {
+      const used: (string | null)[] = [];
+      const lockFile = `${store}.lock`;
+      const block = () => writeFileSync(lockFile, JSON.stringify({ pid: process.pid, timestamp: Date.now(), owner: "x" }));
+      const fetchImpl = vi.fn(async (_url: string, init: any) => {
+        used.push(init.body.get("refresh_token"));
+        if (used.length < 3) block();
+        return new Response(JSON.stringify({ access_token: `a${used.length}`, refresh_token: `r${used.length}`, expires_in: 100 }));
+      });
+      vi.useFakeTimers({ now: 0 });
+      writeTokenStore(store, at({ expiresAt: 1 }));
+      const print = vi.fn();
+      const configs: McpServerConfig[] = [{ name: "m", type: "http", url: URL }];
+      const lock = { timeoutMs: 20, staleMs: 10_000_000, retryMs: 5 };
+      const starting = authorizeMcpServers(configs, { storePath: store, fetch: fetchImpl as any, print, lock });
+      await vi.advanceTimersByTimeAsync(100);
+      const stop = await starting;
+      expect(configs[0]).toMatchObject({ signedIn: true, headers: { Authorization: "Bearer a1" } });
+      expect(print).toHaveBeenCalledWith(expect.stringContaining("Could not save the login"));
+      expect(readTokenStore(store)[URL].accessToken).toBe("at");
+      // The next one goes on from what is only here.
+      await vi.advanceTimersByTimeAsync(50_000);
+      expect(used).toEqual(["rt", "r1"]);
+      expect(readTokenStore(store)[URL].accessToken).toBe("at");
+      rmSync(lockFile);
+      await vi.advanceTimersByTimeAsync(16_000);
+      expect(readTokenStore(store)[URL]).toMatchObject({ accessToken: "a2", refreshToken: "r2" });
+      stop();
+    });
+
     it("does not bring back a login that was signed out of meanwhile", async () => {
       const { stop } = await start({ expiresAt: 62_000 }, async () => {
         writeTokenStore(store, {});

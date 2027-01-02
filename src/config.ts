@@ -29,6 +29,8 @@ export interface McpServerConfig {
   headers?: Record<string, string>;
   /** The file the entry was read from, as an absolute path. */
   source?: string;
+  /** Its token is from a login the gateway keeps, which may have a newer one than `headers`. */
+  signedIn?: boolean;
 }
 
 interface McpJson {

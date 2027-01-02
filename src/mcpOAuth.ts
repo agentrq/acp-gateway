@@ -582,13 +582,15 @@ class TokenRefusal extends Error {
   constructor(
     readonly status: number,
     description: string,
+    /** Whether the answer named an OAuth error. Without one a 200 is not from the endpoint: a Wi-Fi sign-in page, say. */
+    readonly named: boolean,
   ) {
     super(`The token endpoint refused: ${description}`);
   }
 
   /** Whether it may still say yes to the same request later. */
   get passing(): boolean {
-    return this.status >= 500 || this.status === 408 || this.status === 429;
+    return this.status >= 500 || this.status === 408 || this.status === 429 || (this.status < 400 && !this.named);
   }
 }
 
@@ -614,9 +616,10 @@ async function requestTokens(
     if (client.clientSecret) body.set("client_secret", client.clientSecret);
   }
   const res = await fetchImpl(tokenEndpoint, { method: "POST", headers, body, signal });
-  const json = await readJson(res);
+  // An answer that breaks off is no answer, and is asked for again.
+  const json = await readJson(new Response(await res.text()));
   if (!res.ok || !str(json.access_token)) {
-    throw new TokenRefusal(res.status, describeOAuthError(res, json));
+    throw new TokenRefusal(res.status, describeOAuthError(res, json), str(json.error) !== undefined);
   }
   return json;
 }
@@ -914,30 +917,42 @@ export async function authorizeMcpServers(
    * A new token for a login, or the one another gateway just got: most token
    * endpoints take a refresh token once, and some end the login when it comes
    * again. `retry` says that it may work later, and there is no login at all
-   * when someone signed out or has to sign in again.
+   * when someone signed out or has to sign in again. `unsaved` is the access
+   * token of the login that a new one could not replace in the file: the new
+   * one is then only here, and the one in the file is used up.
    */
   const refresh = async (
     cfg: McpServerConfig,
     old: StoredMcpAuth,
     again: boolean,
-  ): Promise<{ login?: StoredMcpAuth; retry?: boolean }> => {
+    unsaved?: string,
+  ): Promise<{ login?: StoredMcpAuth; retry?: boolean; unsaved?: string }> => {
     const signIn = `Sign in again with: acp-gateway --mcp-login ${cfg.name}`;
     try {
       const login = await withTokenStoreLock(
         `${storePath}.${createHash("sha256").update(loginKey(cfg)).digest("hex").slice(0, 16)}`,
         async () => {
           const stored = storedLogin(readTokenStore(storePath), cfg);
-          if (!stored || (stored.accessToken !== old.accessToken && !runsOut(stored))) return stored;
-          if (!stored.refreshToken) return null;
-          const next = await refreshStored(stored, fetchImpl, now);
-          const saved = await saveStored(storePath, cfg, next, lock, stored.accessToken);
-          return saved ? next : storedLogin(readTokenStore(storePath), cfg);
+          const ours = stored !== undefined && stored.accessToken === unsaved;
+          unsaved = undefined;
+          if (!stored || (!ours && stored.accessToken !== old.accessToken && !runsOut(stored))) return stored;
+          const from = ours ? old : stored;
+          if (!from.refreshToken) return null;
+          const next = await refreshStored(from, fetchImpl, now);
+          try {
+            const saved = await saveStored(storePath, cfg, next, lock, stored.accessToken);
+            return saved ? next : storedLogin(readTokenStore(storePath), cfg);
+          } catch (err) {
+            print(`[mcp] Could not save the login for MCP server "${cfg.name}" (${(err as Error).message}). Trying again until it works.`);
+            unsaved = stored.accessToken;
+            return next;
+          }
         },
         REFRESH_LOCK,
       );
       if (login) debug(`[mcp] Refreshed the login for MCP server "${cfg.name}".`);
       if (login === null) print(`[mcp] The login for MCP server "${cfg.name}" has expired. ${signIn}`);
-      return { login: login ?? undefined };
+      return { login: login ?? undefined, unsaved };
     } catch (err) {
       const retry = !(err instanceof TokenRefusal) || err.passing;
       if (!again || !retry) {
@@ -951,24 +966,34 @@ export async function authorizeMcpServers(
   };
 
   /** Keeps a login from running out, for as long as the gateway runs. */
-  const keep = (cfg: McpServerConfig, stored: StoredMcpAuth, wait?: number, retry?: number) => {
+  const keep = (
+    cfg: McpServerConfig,
+    stored: StoredMcpAuth,
+    { wait, retry, unsaved }: { wait?: number; retry?: number; unsaved?: string } = {},
+  ) => {
     if (stopped || stored.expiresAt === undefined || !stored.refreshToken) return;
     const left = Math.max(stored.expiresAt - REFRESH_MARGIN_MS - now(), 1000);
     const timer = setTimeout(async () => {
       timers.delete(timer);
+      if (unsaved !== undefined) {
+        await saveStored(storePath, cfg, stored, lock, unsaved).then(
+          () => (unsaved = undefined),
+          (err) => debug(`[mcp] Could not save the login for MCP server "${cfg.name}": ${(err as Error).message}`),
+        );
+      }
       const saved = storedLogin(readTokenStore(storePath), cfg);
       if (saved && !runsOut(saved)) {
         if (saved.accessToken !== stored.accessToken || retry) apply(cfg, saved);
         return keep(cfg, saved);
       }
-      if (!runsOut(stored)) return keep(cfg, stored);
-      const next = await refresh(cfg, stored, retry !== undefined);
+      if (!runsOut(stored)) return keep(cfg, stored, unsaved === undefined ? {} : { wait: REFRESH_SETTLED_MS, unsaved });
+      const next = await refresh(cfg, stored, retry !== undefined, unsaved);
       if (next.login) {
         apply(cfg, next.login);
-        keep(cfg, next.login, REFRESH_SETTLED_MS);
+        keep(cfg, next.login, { wait: REFRESH_SETTLED_MS, unsaved: next.unsaved });
       } else if (next.retry) {
         const pause = Math.min((retry ?? REFRESH_RETRY_MS / 2) * 2, REFRESH_RETRY_MAX_MS);
-        keep(cfg, stored, pause, pause);
+        keep(cfg, stored, { wait: pause, retry: pause, unsaved });
       }
     }, wait ?? Math.min(left, REFRESH_LOOK_MS));
     timer.unref();
@@ -991,13 +1016,14 @@ export async function authorizeMcpServers(
       if (probe.needsLogin) print(needsLoginMessage(cfg.name, store[cfg.url!] !== undefined));
       return;
     }
+    cfg.signedIn = true;
     if (runsOut(stored)) {
       const next = await refresh(cfg, stored, false);
       // Without a new token now, the agent does without until there is one.
-      if (next.retry) return keep(cfg, stored, REFRESH_RETRY_MS, REFRESH_RETRY_MS);
+      if (next.retry) return keep(cfg, stored, { wait: REFRESH_RETRY_MS, retry: REFRESH_RETRY_MS });
       if (!next.login) return;
       apply(cfg, next.login);
-      return keep(cfg, next.login, REFRESH_SETTLED_MS);
+      return keep(cfg, next.login, { wait: REFRESH_SETTLED_MS, unsaved: next.unsaved });
     }
     apply(cfg, stored);
     keep(cfg, stored);
