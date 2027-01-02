@@ -2,7 +2,8 @@
 #![allow(
     clippy::format_collect,
     clippy::format_push_string,
-    clippy::needless_pass_by_value
+    clippy::needless_pass_by_value,
+    reason = "a test is written to be read"
 )]
 
 mod takeover;

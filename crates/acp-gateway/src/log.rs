@@ -38,6 +38,16 @@ pub fn debug(line: impl FnOnce() -> String) {
     }
 }
 
+/// Bytes as text, two digits each.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _never = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
 /// The start of `text`, with an ellipsis when that is not all of it.
 pub fn shorten(text: &str, chars: usize) -> String {
     match text.char_indices().nth(chars) {

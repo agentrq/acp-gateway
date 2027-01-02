@@ -142,7 +142,7 @@ impl Link {
 
     pub(super) fn deadline(&self) -> Option<Instant> {
         let check = self.socket.as_ref().map(|socket| socket.check);
-        check.or(self.retry.map(|(at, _)| at))
+        check.or_else(|| self.retry.map(|(at, _)| at))
     }
 }
 
@@ -418,7 +418,7 @@ impl Bridge {
                 self.connect_anew();
             }
             "error" => {
-                let code = control.text("code").or(control.text("error"));
+                let code = control.text("code").or_else(|| control.text("error"));
                 let message = control.text("message").or(code).unwrap_or("unknown error");
                 if code == Some("auth_required") && self.can_sign_in() {
                     self.debug(format!("[native] {message}"));

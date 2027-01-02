@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::config::McpServer;
+use crate::log::hex;
 
 /// What is kept of one login.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -131,15 +132,9 @@ impl Place {
     /// authorization servers take a refresh token once, and some end the login
     /// when it comes again.
     pub async fn refreshing(&self) -> Result<Lock, String> {
-        use std::fmt::Write as _;
         let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, self.key.as_bytes());
         let mut name = self.file.clone().into_os_string();
-        let short = digest.as_ref()[..8].iter();
-        let hex = short.fold(String::new(), |mut hex, byte| {
-            let _never = write!(hex, "{byte:02x}");
-            hex
-        });
-        name.push(format!(".{hex}"));
+        name.push(format!(".{}", hex(&digest.as_ref()[..8])));
         lock(Path::new(&name), Patience::REFRESH).await
     }
 }
@@ -374,7 +369,7 @@ fn with_ending(file: &Path, ending: &str) -> PathBuf {
 async fn lock(file: &Path, patience: Patience) -> Result<Lock, String> {
     let path = with_ending(file, ".lock");
     let failed = |error: std::io::Error| format!("Could not lock {}: {error}", file.display());
-    create_folder(path.parent().unwrap_or(Path::new("."))).map_err(failed)?;
+    create_folder(path.parent().unwrap_or_else(|| Path::new("."))).map_err(failed)?;
     let until = tokio::time::Instant::now() + patience.wait;
     let mut pause = Duration::from_millis(10);
     loop {

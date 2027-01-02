@@ -40,7 +40,12 @@ impl Events {
             start = from + end + 1;
             from = start;
         }
-        self.rest = rest[start..].to_vec();
+        // Of a large event every chunk would else copy all there is so far.
+        self.rest = if start == 0 {
+            rest
+        } else {
+            rest[start..].to_vec()
+        };
         self.searched = self.rest.len();
     }
 

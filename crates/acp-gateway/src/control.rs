@@ -34,7 +34,7 @@ pub fn encode(kind: &str, rest: Value) -> String {
 }
 
 /// A control frame from AgentRQ.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Control {
     /// What it is about: `welcome`, `ack`, `turn`, `restart` or `error`.
     pub kind: String,

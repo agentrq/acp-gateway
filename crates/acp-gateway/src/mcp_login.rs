@@ -82,9 +82,10 @@ async fn sign_in_within(
     let courier = Arc::new(Courier::new(None)?);
     let mut url = Url::parse(url).map_err(|error| error.to_string())?;
     url.set_fragment(None);
-    let mut manager = AuthorizationManager::new_with_oauth_http_client(url, courier.clone())
-        .await
-        .map_err(failed)?;
+    let mut manager =
+        AuthorizationManager::new_with_oauth_http_client(url, Arc::<Courier>::clone(&courier))
+            .await
+            .map_err(failed)?;
     // Not every server does all that is asked of it, and they were let in so far.
     manager.set_allow_missing_issuer(true);
     manager.set_allow_missing_response_issuer(true);
@@ -413,7 +414,10 @@ async fn exchange(login: &Login) -> Result<Login, NoToken> {
     let courier = Courier::new(Some(login.clone())).map_err(NoToken::NotNow)?;
     let courier = Arc::new(courier);
     let endpoint = &login.token_endpoint;
-    let manager = AuthorizationManager::new_with_oauth_http_client(&**endpoint, courier.clone());
+    let manager = AuthorizationManager::new_with_oauth_http_client(
+        &**endpoint,
+        Arc::<Courier>::clone(&courier),
+    );
     let wrong = |error| NoToken::Refused(because(&error));
     let mut manager = manager.await.map_err(wrong)?;
     let mut metadata = AuthorizationMetadata::default();
@@ -489,9 +493,10 @@ impl Renewals {
     }
 }
 
-/// Gives each server the token of its login, and says which of them want a
-/// login they do not have: otherwise the agent would go without their tools and
-/// nobody would know why. A server with a token of its own keeps it, as does
+/// Gives each server the token of its login.
+///
+/// It says which of them want a login they do not have: otherwise the agent would
+/// go without their tools and nobody would know why. A server with a token of its own keeps it, as does
 /// `workspace`, which is `AgentRQ`'s.
 pub async fn authorize(servers: &mut [McpServer], workspace: &str) -> Renewals {
     authorize_from(servers, workspace, &logins::file()).await
@@ -660,7 +665,7 @@ impl Keeper {
             let left = left.saturating_sub(now().saturating_add(MARGIN));
             // A token that never lasts must not be asked for without end.
             let left = Duration::from_millis(left).max(Duration::from_secs(1));
-            tokio::time::sleep(wait.take().unwrap_or(left.min(LOOK))).await;
+            tokio::time::sleep(wait.take().unwrap_or_else(|| left.min(LOOK))).await;
             if let Some(unsaved) = &self.unsaved
                 && self.place.replace(unsaved, &self.login).await.is_ok()
             {

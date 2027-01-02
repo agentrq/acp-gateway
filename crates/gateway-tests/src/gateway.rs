@@ -112,7 +112,7 @@ fn dunce(path: &Path) -> PathBuf {
     let path = std::fs::canonicalize(path).unwrap();
     let text = path.to_string_lossy();
     text.strip_prefix(r"\\?\")
-        .map_or(path.clone(), PathBuf::from)
+        .map_or_else(|| path.clone(), PathBuf::from)
 }
 
 /// What one of its streams has said so far.

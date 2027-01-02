@@ -420,7 +420,7 @@ async fn the_browser_may_ask_for_more_at_the_same_time() {
 async fn a_sign_in_the_sdk_does_not_go_to_is_explained() {
     let folder = tempfile::TempDir::new().unwrap();
     let at = Arc::new(std::sync::OnceLock::new());
-    let known = at.clone();
+    let known = Arc::clone(&at);
     let url = serve(move |path| match path {
         "/mcp" => ("401 No", String::new()),
         "/.well-known/oauth-protected-resource/mcp" => {

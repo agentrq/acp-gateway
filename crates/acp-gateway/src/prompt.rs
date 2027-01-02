@@ -88,11 +88,11 @@ mod lines {
 
     impl Lines {
         /// A question that is over reads no more.
-        #[allow(
+        #[expect(
             clippy::unused_async,
             clippy::unused_async_trait_impl,
-            clippy::unused_self
-        )] // As on Windows.
+            reason = "as where keys are read"
+        )]
         pub(super) async fn hand_over(&mut self) -> Option<Keys> {
             let _gone = tcflush(std::io::stdin(), QueueSelector::IFlush);
             tcgetattr(std::io::stdin()).ok().map(Keys)

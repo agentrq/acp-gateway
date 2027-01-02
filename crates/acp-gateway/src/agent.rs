@@ -28,7 +28,7 @@ const AUTH_REQUIRED: i64 = -32000;
 const SILENCE: Duration = Duration::from_secs(1);
 
 /// Why an agent did not do what it was asked.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
     /// It said no.
     Refused {

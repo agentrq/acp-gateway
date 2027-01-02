@@ -784,7 +784,7 @@ impl Relay {
             Ok(()) => {
                 let mut session = held(&self.session);
                 session.id = new.id;
-                session.version = new.version.or(session.version.take());
+                session.version = new.version.or_else(|| session.version.take());
                 drop(session);
                 // The new session knows nothing of them.
                 self.nothing_comes(Duration::ZERO);
@@ -821,7 +821,7 @@ impl Relay {
             let said = messages(text)
                 .into_iter()
                 .find_map(|(line, _)| version(&line));
-            new.version = said.or(new.version.take());
+            new.version = said.or_else(|| new.version.take());
             new.version.is_none()
         };
         if is_events(&answer) {

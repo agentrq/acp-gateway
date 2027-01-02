@@ -1,6 +1,6 @@
 //! Signing an agent in with someone at the terminal.
 #![cfg(unix)]
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, reason = "a test's panic is its failure report")]
 
 use gateway_tests::{Agent, Connection, Finished, Gateway, Server, Workspace, within};
 use serde_json::{Value, json};
