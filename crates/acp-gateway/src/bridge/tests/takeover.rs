@@ -66,7 +66,7 @@ impl Bench {
         bench
     }
 
-    fn prompted() -> Self {
+    pub(super) fn prompted() -> Self {
         Self::prompted_by(NEW)
     }
 

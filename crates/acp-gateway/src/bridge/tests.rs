@@ -6,6 +6,7 @@
     reason = "a test is written to be read"
 )]
 
+mod random;
 mod takeover;
 mod watching;
 
@@ -351,6 +352,10 @@ fn what_cannot_be_passed_on_is_dropped_aloud() {
     ] {
         assert!(bench.said.contains(said), "{said}");
     }
+    // Dropped or not, AgentRQ need not send it again.
+    bench.closes(1006, "");
+    bench.wait(1.0);
+    assert_eq!(bench.headers["X-AgentRQ-Resume"], "A:1");
 }
 
 #[test]
