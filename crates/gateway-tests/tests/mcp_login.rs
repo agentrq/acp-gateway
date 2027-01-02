@@ -948,7 +948,8 @@ async fn a_token_is_replaced_while_the_gateway_runs() {
     let provider = Provider::start().await;
     let (server, workspace) = both(&provider).await;
     let url = format!("{}/mcp", provider.url);
-    keep(&workspace, &json!({ &url: provider.login("saved", 63) }));
+    // It is replaced a minute before it runs out. A slow machine needs some seconds to start.
+    keep(&workspace, &json!({ &url: provider.login("saved", 66) }));
     provider.tokens(json!({ "access_token": "new", "refresh_token": "r2", "expires_in": 3600 }));
     let mut running = Running::start(server, &workspace, true).await;
     assert_eq!(running.token().await.as_deref(), Some("Bearer saved"));

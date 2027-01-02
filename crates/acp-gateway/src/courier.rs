@@ -296,4 +296,35 @@ mod tests {
             json!({ "access_token": "a", "token_type": "Bearer" })
         );
     }
+
+    #[tokio::test]
+    async fn what_a_server_says_is_read_up_to_a_length() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let answers = [
+            ("200 OK", "\u{feff}{}".to_owned()),
+            ("200 OK", "x".repeat(MAX_ANSWER)),
+            ("200 OK", "x".repeat(MAX_ANSWER + 1)),
+            ("404 Not Found", "{}".to_owned()),
+        ];
+        tokio::spawn(async move {
+            for (status, body) in answers {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _asked = socket.read(&mut [0; 4096]).await.unwrap();
+                let length = body.len();
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+                );
+                let _gone = socket.write_all((head + &body).as_bytes()).await;
+            }
+        });
+        let courier = Courier::new(None).unwrap();
+        let mut read = Vec::new();
+        for _ in 0..4 {
+            let said = courier.read(url.clone(), Duration::from_secs(5)).await;
+            read.push(said.map(|said| said.len()));
+        }
+        assert_eq!(read, [Some(2), Some(MAX_ANSWER), None, None]);
+    }
 }
