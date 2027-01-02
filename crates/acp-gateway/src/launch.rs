@@ -203,9 +203,10 @@ mod tests {
         let [first, second] = ["first", "second"].map(|name| temp.path().join(name));
         std::fs::create_dir_all(first.join("tool")).unwrap();
         std::fs::create_dir(&second).unwrap();
-        for file in ["tool", "run.cmd", "run.exe"] {
+        for file in ["tool", "run.cmd", "run.exe", "both"] {
             std::fs::write(second.join(file), "").unwrap();
         }
+        std::fs::write(first.join("both"), "").unwrap();
         let path = std::env::join_paths([Path::new(""), &first, &second]).unwrap();
         for (command, endings, found) in [
             ("tool", "", Some("tool")),
@@ -217,6 +218,7 @@ mod tests {
             let found = found.map(|name| second.join(name));
             assert_eq!(along(&path, command, endings), found, "{command}");
         }
+        assert_eq!(along(&path, "both", ""), Some(first.join("both")));
     }
 
     #[test]

@@ -15,6 +15,13 @@ async fn ask(args: &[&str], said: Value) -> (Gateway, Agent) {
         params["clientCapabilities"]["elicitation"],
         json!({ "url": {} })
     );
+    // There is no terminal here to sign in at. But a program that reads the
+    // list runs such a sign-in in a terminal of its own.
+    let listed = args == ["--list-auth-methods", "--json"];
+    assert_eq!(
+        params["clientCapabilities"]["auth"],
+        json!({ "terminal": listed })
+    );
     agent.answer(&request, said).await;
     (gateway, agent)
 }
@@ -100,6 +107,20 @@ async fn lists_models_for_a_program() {
         (finished.code, finished.stdout),
         (Some(0), format!("{expected}\n"))
     );
+
+    // The modes count even where the models cannot be read.
+    let (gateway, mut agent) = ask(
+        &["--list-models", "--json"],
+        json!({ "protocolVersion": 1 }),
+    )
+    .await;
+    let request = agent.expect("session/new").await;
+    let session = json!({ "sessionId": "s", "configOptions": [null], "modes": modes() });
+    agent.answer(&request, session).await;
+    let finished = end(gateway, agent).await;
+    let mut expected = expected;
+    expected["models"] = json!([]);
+    assert_eq!(finished.stdout, format!("{expected}\n"));
 }
 
 #[tokio::test]
@@ -165,12 +186,18 @@ async fn lists_ways_to_sign_in() {
         ], "link": "https://keys.example" },
     ], "logout": true });
     assert_eq!(finished.stdout, format!("{expected}\n"));
+
+    let said = json!({ "protocolVersion": 1 });
+    let (gateway, agent) = ask(&["--list-auth-methods", "--json"], said).await;
+    let finished = end(gateway, agent).await;
+    let expected = json!({ "agent": fake_agent(), "authMethods": [], "logout": false });
+    assert_eq!(finished.stdout, format!("{expected}\n"));
 }
 
 #[tokio::test]
 async fn describes_the_agent() {
     let said = json!({ "protocolVersion": 1, "agentInfo": { "name": "fake", "title": "Fake Agent", "version": "1.2" }, "agentCapabilities": {
-        "loadSession": true, "sessionCapabilities": { "close": {} }, "promptCapabilities": { "image": true }, "mcpCapabilities": { "http": true },
+        "loadSession": true, "sessionCapabilities": { "close": {} }, "promptCapabilities": { "image": true, "audio": false }, "mcpCapabilities": { "http": true },
     } });
     let (gateway, agent) = ask(&["--agent-info"], said).await;
     let finished = end(gateway, agent).await;
@@ -263,6 +290,45 @@ async fn refuses_a_sign_in_it_cannot_do() {
         let finished = end(gateway, agent).await;
         assert_eq!(finished.code, Some(1), "{method}");
         assert!(finished.stderr.contains(why), "{}", finished.stderr);
+    }
+}
+
+#[tokio::test]
+async fn with_nobody_there_only_the_agent_signs_itself_in() {
+    let [browser, tty, key] = [0, 1, 2].map(|at| methods()[at].clone());
+    let all = json!([tty, key, browser]);
+    let (mut gateway, mut agent) = ask(
+        &["--login"],
+        json!({ "protocolVersion": 1, "authMethods": all }),
+    )
+    .await;
+    let request = agent.expect("authenticate").await;
+    assert_eq!(request["params"]["methodId"], "browser");
+    // An address whose answer a person would be asked for.
+    let address = "https://sign.in/?redirect_uri=http%3A%2F%2F127.0.0.1%3A1%2Fback";
+    agent.complain(address).await;
+    gateway.says(address).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    agent
+        .say(json!({ "jsonrpc": "2.0", "id": request["id"], "error": { "code": -32603, "message": "No browser" } }))
+        .await;
+    let finished = end(gateway, agent).await;
+    assert!(
+        !finished.stderr.contains("browser on another computer"),
+        "{}",
+        finished.stderr
+    );
+
+    for (methods, listed) in [
+        (json!([tty]), "  1. Terminal (tty) [terminal login]\n"),
+        (json!([key]), "  1. Key (key) [API key: API_KEY, ORG]\n"),
+    ] {
+        let said = json!({ "protocolVersion": 1, "authMethods": methods });
+        let (gateway, agent) = ask(&["--login"], said).await;
+        let finished = end(gateway, agent).await;
+        assert_eq!(finished.code, Some(1));
+        let why = format!("No usable authentication method. Available:\n{listed}");
+        assert!(finished.stderr.contains(&why), "{}", finished.stderr);
     }
 }
 
@@ -445,6 +511,18 @@ async fn a_session_that_does_not_close_holds_nothing_up() {
 }
 
 #[tokio::test]
+async fn a_session_is_closed_only_where_the_agent_can() {
+    for sessions in [json!({}), json!({ "close": false })] {
+        let said = json!({ "protocolVersion": 1, "agentCapabilities": { "sessionCapabilities": sessions } });
+        let (gateway, mut agent) = ask(&["--list-models"], said).await;
+        let request = agent.expect("session/new").await;
+        agent.answer(&request, json!({ "sessionId": "s" })).await;
+        assert_eq!(agent.last_lines().await, [""; 0]);
+        assert_eq!(gateway.finish().await.code, Some(0));
+    }
+}
+
+#[tokio::test]
 async fn shows_why_an_agent_failed() {
     let mut gateway = Gateway::bridge(&Workspace::empty(), &["--agent-info"]).await;
     let mut agent = gateway.agent().await;
@@ -455,6 +533,82 @@ async fn shows_why_an_agent_failed() {
     assert_eq!(finished.code, Some(1));
     let said = "[acp] Agent process for agent-info exited (code=7, signal=null)\n[acp] The agent's last output:\nno licence found\n[acp-gateway] ACP connection closed\n";
     assert!(finished.stderr.contains(said), "{}", finished.stderr);
+}
+
+#[tokio::test]
+async fn an_agent_is_quoted_only_where_that_explains_something() {
+    // None of these commands reads an MCP config, so it may name what is not there.
+    let workspace = Workspace::empty();
+    let args = ["--agent-info", "--mcp-json", "gone.json"];
+    let mut gateway = Gateway::bridge(&workspace, &args).await;
+    let mut agent = gateway.agent().await;
+    assert_eq!(agent.cwd, workspace.dir.to_string_lossy());
+    agent.complain("all is well").await;
+    let request = agent.expect("initialize").await;
+    agent
+        .answer(&request, json!({ "protocolVersion": 1 }))
+        .await;
+    let finished = end(gateway, agent).await;
+    assert_eq!((finished.code, &*finished.stderr), (Some(0), ""));
+
+    // One that is still there has said itself what is wrong.
+    let args = ["--list-models", "--json"];
+    let (gateway, mut agent) = ask(&args, json!({ "protocolVersion": 1 })).await;
+    let request = agent.expect("session/new").await;
+    agent.complain("all is well").await;
+    agent
+        .say(json!({ "jsonrpc": "2.0", "id": request["id"], "error": { "code": -32603, "message": "Out of space" } }))
+        .await;
+    let finished = end(gateway, agent).await;
+    assert_eq!(
+        (finished.code, &*finished.stdout, &*finished.stderr),
+        (Some(1), "", "[acp-gateway] Out of space\n")
+    );
+
+    // One that said nothing, and one whose words were shown as they came.
+    for (args, said) in [
+        (&["--agent-info"][..], ""),
+        (&["--agent-info", "--verbose"], "no licence found"),
+    ] {
+        let mut gateway = Gateway::bridge(&Workspace::empty(), args).await;
+        let mut agent = gateway.agent().await;
+        agent.expect("initialize").await;
+        agent.complain(said).await;
+        agent.exit(7).await;
+        let finished = gateway.finish().await;
+        assert_eq!(finished.code, Some(1));
+        let shown = finished.stderr.matches("no licence found").count();
+        assert_eq!(shown, usize::from(!said.is_empty()), "{}", finished.stderr);
+        assert!(
+            !finished.stderr.contains("last output"),
+            "{}",
+            finished.stderr
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_command_says_that_it_starts_only_when_asked_to_tell_all() {
+    for (args, first) in [
+        (
+            &["--list-auth-methods", "--verbose"][..],
+            "Starting [acp-gateway] ",
+        ),
+        (
+            &["--list-auth-methods", "--json", "--verbose"],
+            "{\"agent\"",
+        ),
+        (&["--list-auth-methods"], "Authentication methods for "),
+    ] {
+        let mut gateway = Gateway::bridge(&Workspace::empty(), args).await;
+        let mut agent = gateway.agent().await;
+        let request = agent.expect("initialize").await;
+        agent
+            .answer(&request, json!({ "protocolVersion": 1 }))
+            .await;
+        let finished = end(gateway, agent).await;
+        assert!(finished.stdout.starts_with(first), "{}", finished.stdout);
+    }
 }
 
 #[tokio::test]
@@ -626,4 +780,74 @@ async fn an_answer_with_an_empty_error_is_not_waited_for() {
         .await;
     agent.gone().await;
     gateway.finish().await;
+}
+
+/// Where the system has a folder of this person alone, the empty one goes there.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_empty_folder_is_this_persons_alone() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let workspace = Workspace::empty();
+    let own = workspace.dir.join("run");
+    std::fs::create_dir(&own).unwrap();
+    let agent = fake_agent();
+    let args = ["--list-models", "--", &agent];
+    let env = [("XDG_RUNTIME_DIR", own.to_str().unwrap())];
+    let mut gateway = Gateway::start_with(&workspace, &args, &env).await;
+    let mut agent = gateway.agent().await;
+    let folder = std::path::PathBuf::from(&agent.cwd);
+    assert_eq!(folder.parent(), Some(&*own));
+    let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    agent.exit(1).await;
+    gateway.finish().await;
+}
+
+/// Batch files read their arguments again, and npm starts everything by one.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_batch_file_hands_its_arguments_on_as_they_are() {
+    let agent = fake_agent();
+    let workspace = Workspace::empty();
+    let plain = format!("@echo off\r\n\"{agent}\" %*\r\n");
+    let own = workspace.write(r"my tools\my-agent.cmd", &plain);
+    // As npm writes them for the commands of a package.
+    let npms = format!(
+        "@ECHO off\r\nSETLOCAL\r\nSET \"_prog={agent}\"\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\" %*\r\n"
+    );
+    let npms = workspace.write(r"my tools\node_modules\.bin\npm-agent.cmd", &npms);
+    let usual = std::env::var_os("PATH").unwrap();
+    let folders = [own.parent().unwrap().to_owned()];
+    let folders = folders.into_iter().chain(std::env::split_paths(&usual));
+    let path = std::env::join_paths(folders).unwrap();
+    let env = [("PATH", path.to_str().unwrap())];
+    let given = [
+        "two words",
+        "a&b",
+        "a|b",
+        "%PATH%",
+        "100%",
+        "a^b",
+        "a!b!",
+        "say \"hi\"",
+        r"C:\my files\",
+        r"C:\",
+        "",
+        "(a) <b> c,d;e=f",
+        "--last",
+    ];
+    for command in ["my-agent", own.to_str().unwrap(), npms.to_str().unwrap()] {
+        let args = [&["--agent-info", "--", command], &given[..]].concat();
+        let mut gateway = Gateway::start_with(&workspace, &args, &env).await;
+        let mut agent = gateway.agent().await;
+        assert_eq!(agent.args, given, "{command}");
+        let request = agent.expect("initialize").await;
+        agent
+            .answer(&request, json!({ "protocolVersion": 1 }))
+            .await;
+        // The batch file is what the gateway started, and the agent goes with it.
+        agent.gone().await;
+        let finished = gateway.finish().await;
+        assert_eq!(finished.code, Some(0), "{}", finished.stderr);
+    }
 }

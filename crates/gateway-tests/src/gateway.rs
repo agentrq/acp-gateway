@@ -213,6 +213,21 @@ pub struct Finished {
     pub stderr: String,
 }
 
+/// What of a gateway is at a terminal.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum At {
+    /// Its stdin and its stderr.
+    Terminal,
+    /// Both, but it runs in the background of the shell there. Only Linux has
+    /// the programs that this takes.
+    Background,
+    /// Only its stdin.
+    Stdin,
+    /// Only its stderr.
+    Stderr,
+}
+
 /// A running gateway.
 pub struct Gateway {
     child: Child,
@@ -247,6 +262,12 @@ impl Gateway {
     /// someone can [`type_`](Self::type_). What it says on stderr goes there.
     #[cfg(unix)]
     pub async fn at_terminal(workspace: &Workspace, args: &[&str]) -> Self {
+        Self::at(At::Terminal, workspace, args).await
+    }
+
+    /// The same, for a gateway that is less at the terminal than that.
+    #[cfg(unix)]
+    pub async fn at(place: At, workspace: &Workspace, args: &[&str]) -> Self {
         use rustix::pty;
         let flags = pty::OpenptFlags::RDWR | pty::OpenptFlags::NOCTTY;
         let ours = pty::openpt(flags).unwrap();
@@ -264,9 +285,32 @@ impl Gateway {
         let ours = std::fs::File::from(ours);
         let agent = fake_agent();
         let args = [args, &["--", &agent]].concat();
-        let (stdin, stderr) = (theirs.try_clone().unwrap(), theirs);
-        let mut gateway = Self::spawn(workspace, &args, &[], stdin.into(), stderr.into()).await;
-        gateway.stderr = Output::of(tokio::fs::File::from_std(ours.try_clone().unwrap()));
+        let stdin = match place {
+            At::Stderr => Stdio::null(),
+            _ => theirs.try_clone().unwrap().into(),
+        };
+        let stderr = match place {
+            At::Stdin => Stdio::piped(),
+            _ => theirs.into(),
+        };
+        // The shell has the terminal, and `timeout` is a job of its own. That
+        // one also ends a gateway that a failed test leaves behind.
+        let shell = [
+            "setsid",
+            "--ctty",
+            "sh",
+            "-c",
+            "timeout 60 \"$@\"; exit $?",
+            "sh",
+        ];
+        let through = match place {
+            At::Background => &shell[..],
+            _ => &[],
+        };
+        let mut gateway = Self::spawn(through, workspace, &args, &[], stdin, stderr).await;
+        if place != At::Stdin {
+            gateway.stderr = Output::of(tokio::fs::File::from_std(ours.try_clone().unwrap()));
+        }
         let mut terminal = ours.try_clone().unwrap();
         let (typing, to_type) = channel::<String>();
         let (done, typed) = channel();
@@ -317,13 +361,13 @@ impl Gateway {
 
     /// Runs the gateway with these variables besides its usual ones.
     pub async fn start_with(workspace: &Workspace, args: &[&str], env: &[(&str, &str)]) -> Self {
-        Self::spawn(workspace, args, env, Stdio::null(), Stdio::piped()).await
+        Self::spawn(&[], workspace, args, env, Stdio::null(), Stdio::piped()).await
     }
 
     /// Runs it as the program that an agent starts for an MCP server.
     pub async fn stdio(workspace: &Workspace, env: &[(&str, &str)]) -> Self {
         let args = ["--mcp-bridge"];
-        Self::spawn(workspace, &args, env, Stdio::piped(), Stdio::piped()).await
+        Self::spawn(&[], workspace, &args, env, Stdio::piped(), Stdio::piped()).await
     }
 
     /// Writes a line to its stdin.
@@ -355,7 +399,9 @@ impl Gateway {
         }
     }
 
+    /// Runs it `through` a command that runs the command after it.
     async fn spawn(
+        through: &[&str],
         workspace: &Workspace,
         args: &[&str],
         env: &[(&str, &str)],
@@ -364,12 +410,15 @@ impl Gateway {
     ) -> Self {
         let agents = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let program = program();
-        let mut command = if program.extension().is_some_and(|e| e == "js") {
-            let mut node = Command::new("node");
-            node.arg(&program);
-            node
-        } else {
-            Command::new(&program)
+        let node = program.extension().is_some_and(|e| e == "js");
+        let mut words = through.iter().copied().chain(node.then_some("node"));
+        let mut command = match words.next() {
+            Some(first) => {
+                let mut command = Command::new(first);
+                command.args(words).arg(&program);
+                command
+            }
+            None => Command::new(&program),
         };
         let home = workspace.home();
         for (name, _) in std::env::vars_os() {
