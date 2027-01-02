@@ -365,8 +365,21 @@ export function spawnArgsFor(
   return [escapeCmdCommand(command), args.map((arg) => quoteForCmd(arg, doubleEscape))];
 }
 
-/** The agents and sign-in programs of one-shot commands that are running now. */
-const runningAgents = new Map<ReturnType<typeof spawn>, (() => void) | undefined>();
+/** What is to be done when the gateway itself is told to end, the last first. */
+const atTheEnd = new Set<() => void>();
+
+/** Does `work` when the gateway is told to end, until the function returned is called. */
+export function whenGatewayEnds(work: () => void): () => void {
+  if (atTheEnd.size === 0) {
+    // Ahead of a running bridge's listener, which exits at once.
+    for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const) process.prependListener(signal, endAgentsAndExit);
+  }
+  atTheEnd.add(work);
+  return () => {
+    atTheEnd.delete(work);
+    if (atTheEnd.size === 0) stopListening();
+  };
+}
 
 /**
  * Ends `child` when the gateway itself is told to end, which would otherwise
@@ -374,24 +387,16 @@ const runningAgents = new Map<ReturnType<typeof spawn>, (() => void) | undefined
  * called then, once it has been told to end.
  */
 export function endWithGateway(child: ReturnType<typeof spawn>, after?: () => void): void {
-  if (runningAgents.size === 0) {
-    // Ahead of a running bridge's listener, which exits at once.
-    for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const) process.prependListener(signal, endAgentsAndExit);
-  }
-  runningAgents.set(child, after);
-  const gone = () => {
-    runningAgents.delete(child);
-    if (runningAgents.size === 0) stopListening();
-  };
+  const gone = whenGatewayEnds(() => {
+    terminateAgentNow(child);
+    after?.();
+  });
   child.once("exit", gone);
   child.once("error", gone);
 }
 
 function endAgentsAndExit(signal: NodeJS.Signals): void {
-  for (const [child, after] of runningAgents) {
-    terminateAgentNow(child);
-    after?.();
-  }
+  for (const work of [...atTheEnd].reverse()) work();
   stopListening();
   // A question may have the terminal take keys rather than lines. Only a
   // terminal has this, and nothing else puts it back from here on.

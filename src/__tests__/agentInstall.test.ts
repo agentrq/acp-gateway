@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { setVerbose } from "../log.js";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -18,6 +18,7 @@ import {
   installDir,
   AgentNotInstalled,
   moveInto,
+  sweepStaging,
   resolveAgentLaunch,
   runExtractionTool,
   resolveExecutable,
@@ -447,6 +448,26 @@ describe("agentInstall", () => {
       }
     });
 
+    it("has installed the agent also when what was there cannot be removed", async () => {
+      const to = await folder("to", "half");
+      const locked = await folder("to/locked", "file");
+      await chmod(locked, 0o555);
+      await moveInto(await folder("from", "demo"), to, "demo", 1_000);
+      expect(await readdir(to)).toEqual(["demo"]);
+      await chmod(path.join(cacheDir, "to.from.old", "locked"), 0o755);
+    });
+
+    it("takes away a lock that nobody holds", async () => {
+      const [from, to] = [await folder("from", "demo"), await folder("to", "half")];
+      await mkdir(`${to}.lock`);
+      await expect(moveInto(from, to, "demo", 0)).rejects.toThrow();
+      expect(existsSync(path.join(to, "half"))).toBe(true);
+      const before = new Date(Date.now() - 60_000);
+      await utimes(`${to}.lock`, before, before);
+      await moveInto(from, to, "demo", 1_000);
+      expect(await readdir(cacheDir)).toEqual(["to"]);
+    });
+
     it("tries again for a while, and then says why it cannot", async () => {
       const from = await folder("from", "demo");
       const to = path.join(cacheDir, "missing", "x");
@@ -459,16 +480,20 @@ describe("agentInstall", () => {
     });
   });
 
-  it("takes an unfinished folder away when the gateway is told to end", async () => {
-    const kill = vi.spyOn(process, "kill").mockReturnValue(true);
-    const dir = path.join(cacheDir, "unpacking");
-    await mkdir(dir);
-    const unpacking = runExtractionTool("sleep", ["60"], dir).catch((err: Error) => err.message);
-    process.emit("SIGTERM", "SIGTERM");
-    expect(await unpacking).toContain('"sleep" failed to unpack');
-    expect(existsSync(dir)).toBe(false);
-    expect(kill).toHaveBeenCalledWith(process.pid, "SIGTERM");
-    kill.mockRestore();
+  it("removes what was left long ago, and nothing else", async () => {
+    const at = (name: string) => path.join(cacheDir, "x@1", name);
+    const before = new Date(Date.now() - 48 * 60 * 60 * 1000);
+    for (const name of ["linux-x86_64", "linux-x86_64.old", "linux-x86_64.new", "darwin-aarch64.old"]) {
+      await mkdir(at(name), { recursive: true });
+      if (!name.endsWith(".new")) await utimes(at(name), before, before);
+    }
+    await writeFile(path.join(cacheDir, "a file"), "");
+    await sweepStaging(cacheDir, "linux-x86_64");
+    expect((await readdir(path.join(cacheDir, "x@1"))).sort()).toEqual([
+      "darwin-aarch64.old",
+      "linux-x86_64",
+      "linux-x86_64.new",
+    ]);
   });
 
   describe("installBinaryAgent", () => {
@@ -543,6 +568,38 @@ describe("agentInstall", () => {
       ).rejects.toThrow(/Failed to download/);
       expect(progress.aborted).toBe(1);
       expect(progress.finished).toBe(0);
+    });
+
+    it.each([false, true])("takes its unfinished folder away when told to end (in use: %s)", async (inUse) => {
+      const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+      const beside = path.join(cacheDir, "demo-acp@1.2.3");
+      const tarball = await makeTarball("demo", "");
+      const progress = recordingProgress();
+      // The download is done, and what follows begins.
+      progress.finish = () => {
+        void (async () => {
+          while (!existsSync(beside) || (await readdir(beside)).length === 0) await new Promise(setImmediate);
+          const [staging] = await readdir(beside);
+          if (inUse) await chmod(beside, 0o555);
+          process.emit("SIGTERM", "SIGTERM");
+          left = existsSync(path.join(beside, staging));
+          await chmod(beside, 0o755);
+        })();
+      };
+      let left: boolean | undefined;
+      const target = { archive: "https://x/demo.tar.gz", sha256: sha256(tarball), cmd: "./demo" };
+      await installBinaryAgent({
+        agent,
+        target,
+        platformTarget: "darwin-aarch64",
+        cacheDir,
+        fetchImpl: vi.fn().mockResolvedValue(okResponse(tarball)) as any,
+        platform: "darwin",
+        progress,
+      }).catch(() => undefined);
+      await vi.waitFor(() => expect(left).toBe(inUse));
+      expect(kill).toHaveBeenCalledWith(process.pid, "SIGTERM");
+      kill.mockRestore();
     });
 
     it("draws no bar for a cached install, which downloads nothing", async () => {

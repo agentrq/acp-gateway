@@ -12,7 +12,7 @@
 
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { chmod, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, readdir, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { existsSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import * as path from "node:path";
@@ -28,7 +28,7 @@ import {
   type Registry,
   type RegistryAgent,
 } from "./registry.js";
-import { endWithGateway } from "./index.js";
+import { endWithGateway, whenGatewayEnds } from "./index.js";
 import { debug } from "./log.js";
 
 /**
@@ -214,23 +214,14 @@ export async function withProgress<T>(
   }
 }
 
-/**
- * Runs an extraction tool in `cwd`, failing with its own diagnostics attached.
- * When the gateway is told to end meanwhile, the tool and `cwd` go with it.
- */
+/** Runs an extraction tool, failing with its own diagnostics attached. */
 export async function runExtractionTool(
   command: string,
   args: string[],
   cwd: string,
 ): Promise<void> {
   const child = spawn(command, args, { cwd, stdio: ["ignore", "ignore", "pipe"] });
-  endWithGateway(child, () => {
-    try {
-      rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    } catch {
-      // Something in it is still open, and the gateway has to go.
-    }
-  });
+  endWithGateway(child);
   let stderr = "";
   child.stderr?.on("data", (chunk: Buffer) => {
     stderr += chunk.toString();
@@ -284,6 +275,9 @@ export async function extractArchive(
       await runExtractionTool("tar", ["-xf", archivePath], dir);
     }
   } finally {
+    // Some archives say that the folder may not be changed, which it must to
+    // lose the archive, and to be moved.
+    if (platform !== "win32") await chmod(dir, 0o755);
     await rm(archivePath, { force: true });
   }
 }
@@ -328,7 +322,8 @@ export async function installBinaryAgent({
   progress,
   install = true,
 }: InstallOptions): Promise<LaunchSpec> {
-  cacheDir ??= defaultCacheDir(platform);
+  // The tools that unpack it, and the agent, run in other folders than this.
+  cacheDir = path.resolve(cacheDir ?? defaultCacheDir(platform));
   const dir = installDir(cacheDir, agent.id, platformTarget, agent.version);
   const executable = resolveExecutable(dir, target.cmd);
   const spec: LaunchSpec = {
@@ -360,8 +355,16 @@ export async function installBinaryAgent({
   // Unpack beside its place and move it there only once it is ready to run, so
   // that whatever stops this never leaves a half-installed agent to be cached.
   // Beside it, as a move from another disk is a copy, which can stop halfway.
+  await sweepStaging(cacheDir, platformTarget);
   await mkdir(path.dirname(dir), { recursive: true });
   const staging = await mkdtemp(`${dir}.`);
+  const done = whenGatewayEnds(() => {
+    try {
+      rmSync(staging, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    } catch {
+      // Something in it is still open, and the gateway has to go.
+    }
+  });
   try {
     await extractArchive(data, archiveKind(target.archive), staging, target.cmd, platform);
     const staged = resolveExecutable(staging, target.cmd);
@@ -373,50 +376,84 @@ export async function installBinaryAgent({
     // Archive formats do not always carry the executable bit. Windows has no
     // such bit — chmod there only toggles the read-only flag — so skip it.
     if (platform !== "win32") await chmod(staged, 0o755);
+    // It counts as installed from when it is in its place, whatever happens to
+    // the machine then.
+    const program = await open(staged, "r+");
+    await program.sync().finally(() => program.close());
     await moveInto(staging, dir, target.cmd, platform === "win32" ? 20_000 : 1_000);
   } finally {
-    await rm(staging, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await removeFolder(staging);
+    done();
   }
   console.error(`[registry] Installed ${agent.id} ${agent.version} to ${dir}`);
   return spec;
 }
 
+/** How old a lock is that nobody holds any more: it is needed for two renames. */
+const LOCKED_MS = 10_000;
+/** How old a folder is that no gateway gets an agent ready in any more. */
+const ABANDONED_MS = 24 * 60 * 60 * 1000;
+
 /**
  * Moves a staged install into the cache. Another gateway may have been faster,
  * and its agent may run already: that one stays. What is there without its
- * program, `cmd`, is no agent, and is replaced.
+ * program, `cmd`, is no agent, and goes to `aside`.
  *
  * Tries again for `patienceMs`: another gateway may be at it, and Windows moves
  * no folder while a virus scanner reads a file in it.
  */
 export async function moveInto(from: string, to: string, cmd: string, patienceMs: number): Promise<void> {
-  const aside = `${from}.old`;
-  const moved = (source: string, target: string) =>
-    rename(source, target).then(
+  const aside = `${to}.${path.basename(from)}.old`;
+  const lock = `${to}.lock`;
+  const hasProgram = () => existsSync(resolveExecutable(to, cmd));
+  const works = (change: Promise<unknown>) =>
+    change.then(
       () => true,
       () => false,
     );
   const until = Date.now() + patienceMs;
-  try {
-    for (;;) {
-      let failure: unknown;
-      try {
-        return await rename(from, to);
-      } catch (err) {
-        failure = err;
-      }
-      if (existsSync(resolveExecutable(to, cmd))) return;
-      // Moved and looked at again, not deleted where it is: the other gateway
-      // may have put its agent there just now.
-      if (await moved(to, aside)) {
-        if (existsSync(resolveExecutable(aside, cmd)) && (await moved(aside, to))) return;
-        if (await moved(from, to)) return;
-      }
-      if (Date.now() >= until) throw failure;
-      await new Promise((resolve) => setTimeout(resolve, 100));
+  for (;;) {
+    let failure: unknown;
+    try {
+      return await rename(from, to);
+    } catch (err) {
+      failure = err;
     }
-  } finally {
-    await rm(aside, { recursive: true, force: true });
+    if (hasProgram()) return;
+    // One at a time: what is moved away must not be what another gateway has
+    // put there just now.
+    if (await works(mkdir(lock))) {
+      if (existsSync(to) && !hasProgram()) await works(rename(to, aside));
+      const moved = await works(rename(from, to));
+      await works(rmdir(lock));
+      if (moved || hasProgram()) return removeFolder(aside);
+    } else if (await isOlder(lock, LOCKED_MS)) {
+      await works(rmdir(lock));
+    }
+    if (Date.now() >= until) throw failure;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+/** Removes a folder that is not needed. That it cannot be is no failure. */
+async function removeFolder(dir: string): Promise<void> {
+  await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch((err: Error) =>
+    debug(`[registry] Could not remove ${dir}: ${err.message}`),
+  );
+}
+
+async function isOlder(dir: string, ms: number): Promise<boolean> {
+  const changed = await stat(dir).catch(() => undefined);
+  return changed !== undefined && Date.now() - changed.mtimeMs > ms;
+}
+
+/** Removes what gateways left that were killed while they installed something. */
+export async function sweepStaging(cacheDir: string, target: PlatformTarget): Promise<void> {
+  for (const agent of await readdir(cacheDir).catch(() => [])) {
+    for (const name of await readdir(path.join(cacheDir, agent)).catch(() => [])) {
+      const left = path.join(cacheDir, agent, name);
+      if (name.startsWith(`${target}.`) && (await isOlder(left, ABANDONED_MS))) await removeFolder(left);
+    }
   }
 }
 
