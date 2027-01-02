@@ -721,6 +721,92 @@ describe("authorizeMcpServers", () => {
     stop();
   });
 
+  describe("as others use the same login", () => {
+    const URL = "https://m/";
+    const at = (login: Partial<StoredMcpAuth>) => ({ [URL]: entry({ refreshToken: "rt", ...login }) });
+    /** A gateway with this login, and a clock that timers and it share. */
+    const start = async (login: Partial<StoredMcpAuth>, fetchImpl: any) => {
+      vi.useFakeTimers({ now: 0 });
+      writeTokenStore(store, at(login));
+      const print = vi.fn();
+      const configs: McpServerConfig[] = [{ name: "m", type: "http", url: URL }];
+      const stop = await authorizeMcpServers(configs, { storePath: store, fetch: fetchImpl, print });
+      const token = () => configs[0].headers?.Authorization;
+      return { print, stop, token };
+    };
+    const fresh = () => new Response(JSON.stringify({ access_token: "fresh", expires_in: 3600 }));
+
+    it("leaves a token that lasts longer than a timer can wait alone", async () => {
+      const fetchImpl = vi.fn();
+      const { stop } = await start({ expiresAt: 60 * 86_400_000 }, fetchImpl);
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(fetchImpl).not.toHaveBeenCalled();
+      stop();
+    });
+
+    it("takes over the token another gateway got", async () => {
+      const fetchImpl = vi.fn();
+      const { stop, token } = await start({ expiresAt: 100_000 }, fetchImpl);
+      writeTokenStore(store, at({ accessToken: "theirs", expiresAt: 9_000_000 }));
+      await vi.advanceTimersByTimeAsync(41_000);
+      expect(token()).toBe("Bearer theirs");
+      expect(fetchImpl).not.toHaveBeenCalled();
+      stop();
+    });
+
+    it("has one of two gateways refresh it, and the other take that over", async () => {
+      vi.useRealTimers();
+      writeTokenStore(store, at({ expiresAt: 1 }));
+      const fetchImpl = vi.fn(async () => {
+        await new Promise((r) => setTimeout(r, 30));
+        return fresh();
+      });
+      const gateways = [0, 1].map(async () => {
+        const configs: McpServerConfig[] = [{ name: "m", type: "http", url: URL }];
+        (await authorizeMcpServers(configs, { storePath: store, fetch: fetchImpl as any }))();
+        return configs[0].headers?.Authorization;
+      });
+      expect(await Promise.all(gateways)).toEqual(["Bearer fresh", "Bearer fresh"]);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+    });
+
+    it("tries again when the token endpoint is away, and says so once", async () => {
+      const fetchImpl = vi.fn();
+      for (const away of [503, 408, 429]) fetchImpl.mockResolvedValueOnce(new Response("", { status: away }));
+      fetchImpl.mockRejectedValueOnce(new TypeError("fetch failed")).mockResolvedValueOnce(fresh());
+      const { print, stop, token } = await start({ expiresAt: 1 }, fetchImpl);
+      expect(token()).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(token()).toBe("Bearer fresh");
+      expect(print).toHaveBeenCalledTimes(1);
+      expect(print).toHaveBeenCalledWith(expect.stringContaining("Trying again until it works."));
+      stop();
+    });
+
+    it("does not bring back a login that was signed out of meanwhile", async () => {
+      const { stop } = await start({ expiresAt: 62_000 }, async () => {
+        writeTokenStore(store, {});
+        return fresh();
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(readTokenStore(store)).toEqual({});
+      expect(vi.getTimerCount()).toBe(0);
+      stop();
+    });
+
+    it("starts no timer once it was stopped while it refreshed", async () => {
+      let stop = () => {};
+      const started = await start({ expiresAt: 62_000 }, async () => {
+        stop();
+        return fresh();
+      });
+      stop = started.stop;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(readTokenStore(store)[URL].accessToken).toBe("fresh");
+      expect(vi.getTimerCount()).toBe(0);
+    });
+  });
+
   it("does not schedule a refresh it could not make, and stop cancels the one it did", async () => {
     vi.useFakeTimers();
     writeTokenStore(store, {

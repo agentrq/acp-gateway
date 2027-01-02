@@ -28,6 +28,7 @@
  */
 
 import { createInterface } from "node:readline";
+import { setTimeout as pause } from "node:timers/promises";
 import type { Readable, Writable } from "node:stream";
 import { readTokenStore } from "./mcpOAuth.js";
 
@@ -57,6 +58,31 @@ export interface BridgeDeps {
 }
 
 type Json = Record<string, unknown>;
+
+/** Waits before a stream is asked for again: at first, and at most. */
+const SOON_MS = 1000;
+const LATE_MS = 60_000;
+/** How often in a row an answer is asked for that broke off and brought nothing. */
+const TRIES = 5;
+
+/** What a stream said about going on with it. */
+export interface SseProgress {
+  /** The id of the last event, by which a server goes on from there. */
+  last?: string;
+  /** How long the server wants to be left alone first, in ms. */
+  retry?: number;
+}
+
+/** The URL as it may be shown: what signs in may be in it. */
+function shownUrl(raw: string): string {
+  try {
+    const url = new URL(raw);
+    url.search = url.hash = url.username = url.password = "";
+    return url.href;
+  } catch {
+    return "the server";
+  }
+}
 
 /** The bridge's settings from its environment; a reason when they are unusable. */
 export function bridgeConfigFromEnv(env: Record<string, string | undefined> = process.env): BridgeConfig | string {
@@ -88,12 +114,17 @@ export async function readSse(
   body: ReadableStream<Uint8Array>,
   onMessage: (msg: string) => void,
   onEndpoint: (path: string) => void = () => {},
+  progress: SseProgress = {},
 ): Promise<void> {
   const decoder = new TextDecoder();
   let buffer = "";
   let event = "message";
   let data: string[] = [];
+  let id: string | undefined;
   const dispatch = () => {
+    // Only now: an event that breaks off has to come again.
+    if (id !== undefined) progress.last = id || undefined;
+    id = undefined;
     if (data.length) {
       const text = data.join("\n");
       if (event === "endpoint") onEndpoint(text);
@@ -110,6 +141,8 @@ export async function readSse(
     const value = colon === -1 ? "" : line.slice(colon + 1).replace(/^ /, "");
     if (field === "event") event = value;
     else if (field === "data") data.push(value);
+    else if (field === "id") id = value;
+    else if (field === "retry" && /^\d+$/.test(value)) progress.retry = Number(value);
   };
   for await (const chunk of body as unknown as AsyncIterable<Uint8Array>) {
     buffer += decoder.decode(chunk, { stream: true });
@@ -156,9 +189,11 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
     }
     return out;
   };
+  const shown = shownUrl(cfg.url);
+  const asks = (msg: Json) => msg.id !== undefined && msg.method !== undefined;
   const failed = (msg: Json, reason: string) => {
     log(`[mcp-bridge] ${reason}`);
-    if (msg.id !== undefined && msg.method !== undefined) {
+    if (asks(msg)) {
       write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: reason } }));
     }
   };
@@ -169,14 +204,24 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
   const streams = new AbortController();
   // sse requests whose answer has not come down the event stream yet.
   const awaiting = new Map<unknown, Promise<void>>();
-  const answered = new Map<unknown, () => void>();
+  const answered = new Map<unknown, (failure?: string) => void>();
+  const settle = (id: unknown, failure?: string) => {
+    const done = answered.get(id);
+    answered.delete(id);
+    done?.(failure);
+  };
   const fromStream = (text: string) => {
     for (const line of linesOf(text)) {
       write(line);
-      answered.get((JSON.parse(line) as Json).id)?.();
+      const said = JSON.parse(line) as Json;
+      if (said.method === undefined) settle(said.id);
     }
   };
-  const streamEnded = () => answered.forEach((done) => done());
+  let streamOver = false;
+  const streamEnded = () => {
+    streamOver = true;
+    for (const id of [...answered.keys()]) settle(id, `${shown} closed its event stream before it answered`);
+  };
 
   // The legacy sse transport: a GET stream that names where to POST, and
   // carries every answer.
@@ -202,16 +247,37 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
   // Server-initiated messages on streamable HTTP: one GET stream, opened once
   // the session exists. A server that offers none answers 405, which is fine.
   let listener: AbortController | undefined;
+  // What is between the bridge and the server may end a quiet stream, so it is
+  // opened again, from where it was.
   const openListener = () => {
     listener?.abort();
     listener = new AbortController();
-    fetchImpl(cfg.url, {
-      headers: headers(sessionHeaders({ Accept: "text/event-stream" })),
-      signal: AbortSignal.any([streams.signal, listener.signal]),
-    })
-      .then((res) => (res.ok && res.body ? readSse(res.body, fromStream) : undefined))
-      .catch(() => {});
+    const signal = AbortSignal.any([streams.signal, listener.signal]);
+    void listen(signal).catch(() => {});
   };
+  const listen = async (signal: AbortSignal) => {
+    const progress: SseProgress = {};
+    for (let wait = SOON_MS; ; wait = Math.min(wait * 2, LATE_MS)) {
+      const since = Date.now();
+      try {
+        const res = await fetchImpl(cfg.url, { headers: headers(sessionHeaders(resuming(progress))), signal });
+        if (res.ok && res.body && isSse(res)) await readSse(res.body, fromStream, undefined, progress);
+        else {
+          await res.body?.cancel();
+          if (res.status < 500) return;
+        }
+      } catch {
+        // Broken off; the next try tells whether the server is there.
+      }
+      if (Date.now() - since > LATE_MS / 2) wait = SOON_MS;
+      await pause(Math.min(Math.max(wait, progress.retry ?? 0), LATE_MS), undefined, { signal });
+    }
+  };
+  const isSse = (res: Response) => (res.headers.get("content-type") || "").includes("text/event-stream");
+  const resuming = (progress: SseProgress): Record<string, string> => ({
+    Accept: "text/event-stream",
+    ...(progress.last !== undefined ? { "Last-Event-ID": progress.last } : {}),
+  });
   const sessionHeaders = (base: Record<string, string>) => {
     const out = { ...base };
     if (sessionId) out["Mcp-Session-Id"] = sessionId;
@@ -264,10 +330,10 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
       const res = await post(initLine!, { id: "" });
       const sid = res.headers.get("mcp-session-id");
       const text = await res.text();
-      if (!res.ok || !sid) return giveUp(`${cfg.url} answered HTTP ${res.status}.`);
+      if (!res.ok || !sid) return giveUp(`${shown} answered HTTP ${res.status}.`);
       made = { id: sid };
       const lines: string[] = [];
-      if ((res.headers.get("content-type") || "").includes("text/event-stream")) {
+      if (isSse(res)) {
         await readSse(new Response(text).body!, (m) => lines.push(...linesOf(m)));
       } else lines.push(...linesOf(text));
       for (const l of lines) {
@@ -277,7 +343,7 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
       if (initializedLine) {
         const done = await post(initializedLine, made);
         await done.text();
-        if (!done.ok) return giveUp(`${cfg.url} answered HTTP ${done.status} to initialized.`);
+        if (!done.ok) return giveUp(`${shown} answered HTTP ${done.status} to initialized.`);
       }
       sessionId = made.id;
       if (made.version) protocolVersion = made.version;
@@ -298,10 +364,19 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
     try {
       if (cfg.transport === "sse") await endpointReady;
     } catch (err) {
-      return failed(msg, `Could not reach ${cfg.url}: ${(err as Error).message}`);
+      return failed(msg, `Could not reach ${shown}: ${(err as Error).message}`);
     }
-    if (cfg.transport === "sse" && msg.id !== undefined && msg.method !== undefined) {
-      awaiting.set(msg.id, new Promise<void>((done) => answered.set(msg.id, done)));
+    if (cfg.transport === "sse" && asks(msg)) {
+      if (streamOver) return failed(msg, `Could not reach ${shown}: the server closed its event stream`);
+      awaiting.set(
+        msg.id,
+        new Promise<void>((done) =>
+          answered.set(msg.id, (failure) => {
+            if (failure) failed(msg, failure);
+            done();
+          }),
+        ),
+      );
     }
     if (cfg.transport === "http" && msg.method === "initialize") initLine = line;
     if (cfg.transport === "http" && msg.method === "notifications/initialized") initializedLine = line;
@@ -318,8 +393,8 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
         res = await post(line);
       }
     } catch (err) {
-      answered.get(msg.id)?.();
-      return failed(msg, `Could not reach ${cfg.url}: ${(err as Error).message}`);
+      settle(msg.id);
+      return failed(msg, `Could not reach ${shown}: ${(err as Error).message}`);
     }
     // A session is taken from an answer to initialize, or to a message that
     // named none: a late answer from a session already replaced must not bring
@@ -327,15 +402,18 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
     const sid = res.headers.get("mcp-session-id");
     if (sid && (!named || msg.method === "initialize")) sessionId = sid;
     if (!res.ok) {
-      answered.get(msg.id)?.();
+      settle(msg.id);
       const text = await res.text().catch(() => "");
-      const errors = linesOf(text).filter((l) => JSON.parse(l).id !== undefined);
-      if (errors.length) return errors.forEach(write);
-      return failed(msg, `${cfg.url} answered HTTP ${res.status}${text ? `: ${text.slice(0, 200)}` : ""}`);
+      // An error that does not say which call it answers (many servers write
+      // `"id":null`) would leave the agent waiting for ever.
+      const own = asks(msg) ? linesOf(text).find((l) => JSON.parse(l).id === msg.id) : undefined;
+      if (own) return write(own);
+      return failed(msg, `${shown} answered HTTP ${res.status}${text ? `: ${text.slice(0, 200)}` : ""}`);
     }
     // On the sse transport every answer comes on the event stream.
     if (cfg.transport === "sse") return;
-    const type = res.headers.get("content-type") || "";
+    if (msg.method === "notifications/initialized") openListener();
+    let complete = !asks(msg);
     const onAnswer = (text: string) => {
       for (const l of linesOf(text)) {
         const parsed = JSON.parse(l) as Json;
@@ -343,12 +421,40 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
         if (msg.method === "initialize" && parsed.id === msg.id && typeof result?.protocolVersion === "string") {
           protocolVersion = result.protocolVersion;
         }
+        if (parsed.method === undefined && parsed.id === msg.id) complete = true;
         write(l);
       }
     };
-    if (type.includes("text/event-stream") && res.body) await readSse(res.body, onAnswer);
-    else onAnswer(await res.text());
-    if (msg.method === "notifications/initialized" && cfg.transport === "http") openListener();
+    // Whatever becomes of the answer, the agent gets one and the bridge goes on.
+    const progress: SseProgress = {};
+    let broke = "";
+    const read = async (from: Response) => {
+      broke = "";
+      try {
+        if (isSse(from) && from.body) await readSse(from.body, onAnswer, undefined, progress);
+        else onAnswer(await from.text());
+      } catch (err) {
+        broke = `: ${(err as Error).message}`;
+      }
+    };
+    await read(res);
+    // A server may end a stream on purpose, and have the answer asked for.
+    for (let tries = TRIES; !complete && progress.last !== undefined && tries > 0; tries--) {
+      const { last } = progress;
+      await pause(Math.min(progress.retry ?? SOON_MS, LATE_MS));
+      try {
+        const more = await fetchImpl(cfg.url, { headers: headers(sessionHeaders(resuming(progress))) });
+        if (more.ok && isSse(more)) await read(more);
+        else {
+          await more.body?.cancel();
+          if (more.status < 500) break;
+        }
+      } catch (err) {
+        broke = `: ${(err as Error).message}`;
+      }
+      if (progress.last !== last) tries = TRIES + 1;
+    }
+    if (!complete) failed(msg, `${shown} broke off its answer${broke}`);
   };
 
   // Messages go out as they come, except that nothing overtakes initialize:

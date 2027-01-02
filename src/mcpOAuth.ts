@@ -63,6 +63,22 @@ export interface OAuthClient {
 
 /** A token is refreshed this long before it runs out. */
 const REFRESH_MARGIN_MS = 60_000;
+/**
+ * How often a login is looked at while the gateway runs. Waiting in steps
+ * notices that the machine slept and that another gateway was faster, and never
+ * asks for a longer wait than a timer can take (24.8 days), which would fire at
+ * once.
+ */
+const REFRESH_LOOK_MS = 60_000;
+/** How long a new token is left alone, however soon it runs out. */
+const REFRESH_SETTLED_MS = 15_000;
+/** How long until a token endpoint that did not answer is asked again; doubles each time. */
+const REFRESH_RETRY_MS = 2_000;
+const REFRESH_RETRY_MAX_MS = 5 * 60_000;
+/** How long a token endpoint may take to answer a refresh. */
+const REFRESH_TIMEOUT_MS = 30_000;
+/** One gateway at a time refreshes a login: for as long as that may take. */
+const REFRESH_LOCK: TokenStoreLockOptions = { timeoutMs: 65_000, staleMs: 60_000, retryMs: 50 };
 /** How long a login waits for the browser. */
 const LOGIN_TIMEOUT_MS = 5 * 60_000;
 const PROBE_TIMEOUT_MS = 10_000;
@@ -345,18 +361,25 @@ export function storedLogin(store: TokenStore, server: McpServerConfig): StoredM
   return store[loginKey(server)];
 }
 
+/**
+ * Saves a login. With `instead`, only in place of the login with that access
+ * token: whoever signed in or out meanwhile is not overruled. Says whether it did.
+ */
 async function saveStored(
   file: string,
   server: McpServerConfig,
   entry: StoredMcpAuth,
   lock?: TokenStoreLockOptions,
-): Promise<void> {
-  await withTokenStoreLock(
+  instead?: string,
+): Promise<boolean> {
+  return withTokenStoreLock(
     file,
     () => {
       const store = readTokenStore(file);
+      if (instead !== undefined && storedLogin(store, server)?.accessToken !== instead) return false;
       store[loginKey(server)] = entry;
       writeTokenStore(file, store);
+      return true;
     },
     lock,
   );
@@ -554,12 +577,28 @@ export async function registerClient(
   return { clientId, clientSecret: str(body.client_secret), authMethod: str(body.token_endpoint_auth_method) };
 }
 
+/** A token endpoint's answer that is not a token. */
+class TokenRefusal extends Error {
+  constructor(
+    readonly status: number,
+    description: string,
+  ) {
+    super(`The token endpoint refused: ${description}`);
+  }
+
+  /** Whether it may still say yes to the same request later. */
+  get passing(): boolean {
+    return this.status >= 500 || this.status === 408 || this.status === 429;
+  }
+}
+
 /** Calls the token endpoint, authenticating the client the way it registered. */
 async function requestTokens(
   tokenEndpoint: string,
   client: OAuthClient,
   params: Record<string, string | undefined>,
   fetchImpl: typeof fetch,
+  signal?: AbortSignal,
 ): Promise<Json> {
   const body = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) if (v !== undefined) body.set(k, v);
@@ -574,10 +613,10 @@ async function requestTokens(
     body.set("client_id", client.clientId);
     if (client.clientSecret) body.set("client_secret", client.clientSecret);
   }
-  const res = await fetchImpl(tokenEndpoint, { method: "POST", headers, body });
+  const res = await fetchImpl(tokenEndpoint, { method: "POST", headers, body, signal });
   const json = await readJson(res);
   if (!res.ok || !str(json.access_token)) {
-    throw new Error(`The token endpoint refused: ${describeOAuthError(res, json)}`);
+    throw new TokenRefusal(res.status, describeOAuthError(res, json));
   }
   return json;
 }
@@ -614,6 +653,7 @@ export async function refreshStored(
     stored,
     { grant_type: "refresh_token", refresh_token: stored.refreshToken, resource: stored.resource },
     fetchImpl,
+    AbortSignal.timeout(REFRESH_TIMEOUT_MS),
   );
   return toStored(tokens, stored, stored.tokenEndpoint, stored.resource, now(), stored.refreshToken);
 }
@@ -862,46 +902,82 @@ export async function authorizeMcpServers(
     lock,
   } = deps;
   const timers = new Set<NodeJS.Timeout>();
+  let stopped = false;
 
   const apply = (cfg: McpServerConfig, stored: StoredMcpAuth) => {
     cfg.headers = { ...cfg.headers, Authorization: `Bearer ${stored.accessToken}` };
   };
+  const runsOut = (stored: StoredMcpAuth) =>
+    stored.expiresAt !== undefined && stored.expiresAt - REFRESH_MARGIN_MS <= now();
 
-  const refresh = async (cfg: McpServerConfig, stored: StoredMcpAuth): Promise<StoredMcpAuth | undefined> => {
-    if (!stored.refreshToken) {
-      print(`[mcp] The login for MCP server "${cfg.name}" has expired. Sign in again with: acp-gateway --mcp-login ${cfg.name}`);
-      return undefined;
-    }
+  /**
+   * A new token for a login, or the one another gateway just got: most token
+   * endpoints take a refresh token once, and some end the login when it comes
+   * again. `retry` says that it may work later, and there is no login at all
+   * when someone signed out or has to sign in again.
+   */
+  const refresh = async (
+    cfg: McpServerConfig,
+    old: StoredMcpAuth,
+    again: boolean,
+  ): Promise<{ login?: StoredMcpAuth; retry?: boolean }> => {
+    const signIn = `Sign in again with: acp-gateway --mcp-login ${cfg.name}`;
     try {
-      const next = await refreshStored(stored, fetchImpl, now);
-      await saveStored(storePath, cfg, next, lock);
-      debug(`[mcp] Refreshed the login for MCP server "${cfg.name}".`);
-      return next;
-    } catch (err) {
-      print(
-        `[mcp] Could not refresh the login for MCP server "${cfg.name}" (${(err as Error).message}). ` +
-          `Sign in again with: acp-gateway --mcp-login ${cfg.name}`,
+      const login = await withTokenStoreLock(
+        `${storePath}.${createHash("sha256").update(loginKey(cfg)).digest("hex").slice(0, 16)}`,
+        async () => {
+          const stored = storedLogin(readTokenStore(storePath), cfg);
+          if (!stored || (stored.accessToken !== old.accessToken && !runsOut(stored))) return stored;
+          if (!stored.refreshToken) return null;
+          const next = await refreshStored(stored, fetchImpl, now);
+          const saved = await saveStored(storePath, cfg, next, lock, stored.accessToken);
+          return saved ? next : storedLogin(readTokenStore(storePath), cfg);
+        },
+        REFRESH_LOCK,
       );
-      return undefined;
+      if (login) debug(`[mcp] Refreshed the login for MCP server "${cfg.name}".`);
+      if (login === null) print(`[mcp] The login for MCP server "${cfg.name}" has expired. ${signIn}`);
+      return { login: login ?? undefined };
+    } catch (err) {
+      const retry = !(err instanceof TokenRefusal) || err.passing;
+      if (!again || !retry) {
+        print(
+          `[mcp] Could not refresh the login for MCP server "${cfg.name}" (${(err as Error).message}). ` +
+            (retry ? "Trying again until it works." : signIn),
+        );
+      }
+      return { retry };
     }
   };
 
-  const schedule = (cfg: McpServerConfig, stored: StoredMcpAuth) => {
-    if (stored.expiresAt === undefined || !stored.refreshToken) return;
+  /** Keeps a login from running out, for as long as the gateway runs. */
+  const keep = (cfg: McpServerConfig, stored: StoredMcpAuth, wait?: number, retry?: number) => {
+    if (stopped || stored.expiresAt === undefined || !stored.refreshToken) return;
+    const left = Math.max(stored.expiresAt - REFRESH_MARGIN_MS - now(), 1000);
     const timer = setTimeout(async () => {
       timers.delete(timer);
-      const next = await refresh(cfg, stored);
-      if (!next) return;
-      apply(cfg, next);
-      schedule(cfg, next);
-    }, Math.max(stored.expiresAt - REFRESH_MARGIN_MS - now(), 1000));
+      const saved = storedLogin(readTokenStore(storePath), cfg);
+      if (saved && !runsOut(saved)) {
+        if (saved.accessToken !== stored.accessToken || retry) apply(cfg, saved);
+        return keep(cfg, saved);
+      }
+      if (!runsOut(stored)) return keep(cfg, stored);
+      const next = await refresh(cfg, stored, retry !== undefined);
+      if (next.login) {
+        apply(cfg, next.login);
+        keep(cfg, next.login, REFRESH_SETTLED_MS);
+      } else if (next.retry) {
+        const pause = Math.min((retry ?? REFRESH_RETRY_MS / 2) * 2, REFRESH_RETRY_MAX_MS);
+        keep(cfg, stored, pause, pause);
+      }
+    }, wait ?? Math.min(left, REFRESH_LOOK_MS));
     timer.unref();
     timers.add(timer);
   };
 
   const authorizeOne = async (cfg: McpServerConfig) => {
     const store = readTokenStore(storePath);
-    let stored = storedLogin(store, cfg);
+    const stored = storedLogin(store, cfg);
     if (!stored) {
       let probe: ProbeResult;
       try {
@@ -915,12 +991,16 @@ export async function authorizeMcpServers(
       if (probe.needsLogin) print(needsLoginMessage(cfg.name, store[cfg.url!] !== undefined));
       return;
     }
-    if (stored.expiresAt !== undefined && stored.expiresAt - REFRESH_MARGIN_MS <= now()) {
-      stored = await refresh(cfg, stored);
-      if (!stored) return;
+    if (runsOut(stored)) {
+      const next = await refresh(cfg, stored, false);
+      // Without a new token now, the agent does without until there is one.
+      if (next.retry) return keep(cfg, stored, REFRESH_RETRY_MS, REFRESH_RETRY_MS);
+      if (!next.login) return;
+      apply(cfg, next.login);
+      return keep(cfg, next.login, REFRESH_SETTLED_MS);
     }
     apply(cfg, stored);
-    schedule(cfg, stored);
+    keep(cfg, stored);
   };
 
   await Promise.all(
@@ -929,6 +1009,7 @@ export async function authorizeMcpServers(
       .map(authorizeOne),
   );
   return () => {
+    stopped = true;
     for (const timer of timers) clearTimeout(timer);
     timers.clear();
   };

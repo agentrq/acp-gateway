@@ -186,13 +186,107 @@ describe("runBridge over streamable HTTP", () => {
     expect((await run({ ...http, tokenStore: store }, [list], ok)).calls[0].headers.Authorization).toBe("Bearer url");
   });
 
-  it("an answer with no content type is read as JSON, and an empty one writes nothing", async () => {
+  it("an answer with no content type is read as JSON, and an empty one is an error", async () => {
     const { written } = await run(http, [list, init], (c) =>
       JSON.parse(c.body!).id === 2
         ? new Response(JSON.stringify({ jsonrpc: "2.0", id: 2, result: {} }), { status: 200 })
         : new Response("", { status: 200 }),
     );
-    expect(written).toEqual([{ jsonrpc: "2.0", id: 2, result: {} }]);
+    expect(written).toEqual([
+      { jsonrpc: "2.0", id: 2, result: {} },
+      { jsonrpc: "2.0", id: 1, error: { code: -32603, message: "http://srv/mcp broke off its answer" } },
+    ]);
+  });
+});
+
+describe("runBridge when an answer or a stream breaks off", () => {
+  const reply = { jsonrpc: "2.0", id: 2, result: { ok: true } };
+  /** A stream that sends `text` and then fails. */
+  const broken = (text: string) => {
+    let sent = false;
+    return new Response(
+      new ReadableStream({
+        pull(c) {
+          if (sent) return c.error(new Error("reset"));
+          sent = true;
+          c.enqueue(enc.encode(text));
+        },
+      }),
+      { status: 200, headers: { "content-type": "text/event-stream" } },
+    );
+  };
+
+  it("answers a call whose answer breaks off with an error, and goes on", async () => {
+    const { written } = await run(http, [list, list.replace('"id":2', '"id":3')], (c) =>
+      JSON.parse(c.body!).id === 2 ? broken('data: {"json') : jsonResponse({ jsonrpc: "2.0", id: 3, result: {} }),
+    );
+    expect(written.find((w) => w.id === 2).error.message).toBe("http://srv/mcp broke off its answer: reset");
+    expect(written.find((w) => w.id === 3).result).toEqual({});
+  });
+
+  it("shows no URL's query, user or password, and answers by id an error that names none", async () => {
+    const error = { jsonrpc: "2.0", id: null, error: { code: -32000, message: "Bad Request" } };
+    const secret = { ...http, url: "http://me:pw@srv/mcp?token=secret#x" };
+    const { written, logs } = await run(secret, [list], () => jsonResponse(error, {}, 400));
+    expect(written).toHaveLength(1);
+    expect(written[0]).toMatchObject({ id: 2, error: { code: -32603 } });
+    expect(written[0].error.message).toContain("http://srv/mcp answered HTTP 400");
+    expect(logs.join()).not.toMatch(/secret|pw/);
+    const odd = await run({ ...http, url: "no url" }, [list], () => Promise.reject(new Error("bad")));
+    expect(odd.written[0].error.message).toBe("Could not reach the server: bad");
+  });
+
+  it("asks for an answer the server puts off, from where it was", async () => {
+    let gets = 0;
+    const { calls, written } = await run(http, [list], (c) => {
+      if (c.method === "POST") return sseResponse("id: 1\nretry: 1\ndata:\n\n");
+      gets++;
+      if (gets === 1) return new Response("", { status: 503 });
+      if (gets === 2) throw new Error("down");
+      // The id of an event that breaks off does not count.
+      if (gets === 3) return broken("id: 2\ndata:\n\nid: 3\ndata: {");
+      return sseResponse(`data: ${JSON.stringify(reply)}\n\n`);
+    });
+    expect(written).toEqual([reply]);
+    expect(calls.filter((c) => c.method === "GET").map((c) => c.headers["Last-Event-ID"])).toEqual(["1", "1", "1", "2"]);
+  });
+
+  it("gives up on one the server no longer has, or never brings", async () => {
+    for (const [status, asked] of [[404, 1], [500, 5]]) {
+      const { calls, written } = await run(http, [list], (c) =>
+        c.method === "POST" ? sseResponse("id: 1\nretry: 1\ndata:\n\n") : new Response("no", { status }),
+      );
+      expect(written[0].error.message).toBe("http://srv/mcp broke off its answer");
+      expect(calls.filter((c) => c.method === "GET")).toHaveLength(asked);
+    }
+  });
+
+  it("opens the stream of what the server says on its own again, from where it was", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const input = new PassThrough();
+      const output = new PassThrough();
+      const gets: Record<string, string>[] = [];
+      const fetchImpl = vi.fn(async (_url: any, init: any = {}) => {
+        if (init.method) return new Response(null, { status: 202 });
+        gets.push(init.headers);
+        if (gets.length === 1) {
+          // It was open for a while, so the next one comes soon.
+          vi.setSystemTime(Date.now() + 40_000);
+          return sseResponse('id: 7\ndata: {"method":"a"}\n\n');
+        }
+        return new Response("none", { status: 405 });
+      });
+      const done = runBridge(http, { fetch: fetchImpl as any, input, output, log: () => {} });
+      input.write(initialized + "\n");
+      await vi.waitFor(() => expect(gets).toHaveLength(2), { timeout: 5000 });
+      expect(gets[1]["Last-Event-ID"]).toBe("7");
+      input.end();
+      await done;
+      expect(String(output.read())).toBe('{"method":"a"}\n');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -547,6 +641,39 @@ describe("runBridge over the sse transport", () => {
     expect(written).toEqual([{ jsonrpc: "2.0", id: 2, result: { ok: true } }]);
     // The legacy transport has no session to end.
     expect(calls.some((c) => c.method === "DELETE")).toBe(false);
+  });
+
+  it("answers who waits with an error when the stream ends, and whoever asks later", async () => {
+    let end!: () => void;
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const fetchImpl = vi.fn(async (_url: any, init: any = {}) => {
+      if (init.method) {
+        end();
+        return new Response(null, { status: 202 });
+      }
+      return new Response(
+        new ReadableStream({
+          start(ctl) {
+            ctl.enqueue(enc.encode("event: endpoint\ndata: /messages\n\n"));
+            end = () => ctl.close();
+          },
+        }),
+        { status: 200 },
+      );
+    });
+    let out = "";
+    output.on("data", (d) => (out += d));
+    const done = runBridge(sse, { fetch: fetchImpl as any, input, output, log: () => {} });
+    input.write(list + "\n");
+    await vi.waitFor(() => expect(out).toContain("http://srv/sse closed its event stream before it answered"));
+    input.write(list.replace('"id":2', '"id":3') + "\n");
+    input.end();
+    await done;
+    expect(JSON.parse(out.split("\n")[1])).toMatchObject({
+      id: 3,
+      error: { message: "Could not reach http://srv/sse: the server closed its event stream" },
+    });
   });
 
   it("answers requests when the stream never names an endpoint, or cannot be opened", async () => {
