@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+# One after the other, so that the last one tagged is the last one published.
+concurrency:
+  group: publish
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -87,11 +91,15 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           case "$version" in *-*) tag=next ;; *) tag=latest ;; esac
           node npm/pack.cjs "$version" programs packages
-          on_npm() { npm view "$1@$version" version --prefer-online 2> /dev/null | grep -qxF "$version"; }
+          # npm installs from a shorter list than `npm view` reads, which is cached by itself.
+          on_npm() {
+            curl -fsSL -H "Accept: application/vnd.npm.install-v1+json" "https://registry.npmjs.org/${1/\//%2f}" |
+              V="$version" node -e 'process.exitCode = process.env.V in JSON.parse(require("fs").readFileSync(0)).versions ? 0 : 1'
+          }
           name_of() { node -p "require('./packages/$1/package.json').name"; }
           publish() {
             name=$(name_of "$1")
-            if on_npm "$name"; then
+            if npm view "$name@$version" version --prefer-online 2> /dev/null | grep -qxF "$version"; then
               echo "$name@$version is on npm already."
             else
               npm publish "./packages/$1" --provenance --access public --tag "$tag"
@@ -105,7 +113,7 @@ jobs:
           for folder in $programs; do
             name=$(name_of "$folder")
             tries=0
-            until on_npm "$name"; do
+            until on_npm "$name" 2> /dev/null; do
               tries=$((tries + 1))
               if [ "$tries" -gt 90 ]; then
                 echo "::error::$name@$version is not on npm after 15 minutes. Run this job again later."
@@ -115,4 +123,12 @@ jobs:
             done
             echo "$name@$version is there."
           done
+          # A copy of the list from before may be handed out for five minutes.
+          sleep 300
+          # An older version that comes late is not to replace a newer one.
+          newest=$(npm view "$(name_of main)" "dist-tags.$tag" --prefer-online)
+          if [ "$(printf '%s\n' "$newest" "$version" | sort -V | tail -n 1)" != "$version" ]; then
+            echo "$newest is newer and stays \`$tag\`."
+            tag=older
+          fi
           publish main
