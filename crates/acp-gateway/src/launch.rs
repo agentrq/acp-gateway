@@ -113,12 +113,19 @@ fn along(path: &OsStr, command: &str, endings: &str) -> Option<PathBuf> {
         .find(|file| file.is_file())
 }
 
+/// How often to look whether the killer is done.
+#[cfg(windows)]
+const A_MOMENT: std::time::Duration = std::time::Duration::from_millis(10);
+
 /// A program that is asked to end when nobody needs it any more, however that
 /// comes about. One that ignores its closed stdin, or reads the terminal, would
 /// go on for ever.
 pub(crate) struct Owned {
     child: Child,
     asked: bool,
+    /// What ends it, with everything it started, and until when that may take.
+    #[cfg(windows)]
+    killer: Option<(std::process::Child, std::time::Instant)>,
 }
 
 impl Owned {
@@ -126,17 +133,38 @@ impl Owned {
         Self {
             child,
             asked: false,
+            #[cfg(windows)]
+            killer: None,
         }
     }
 
     pub(crate) async fn wait(&mut self) -> std::io::Result<ExitStatus> {
-        self.child.wait().await
+        let status = self.child.wait().await;
+        #[cfg(windows)]
+        while self.is_being_ended() {
+            tokio::time::sleep(A_MOMENT).await;
+        }
+        status
+    }
+
+    /// Whether the killer is still at work.
+    #[cfg(windows)]
+    fn is_being_ended(&mut self) -> bool {
+        self.killer.as_mut().is_some_and(|(killer, until)| {
+            matches!(killer.try_wait(), Ok(None)) && std::time::Instant::now() < *until
+        })
     }
 
     pub(crate) fn end(&mut self) {
         // Once only: some agents take a second time for "at once".
         if !std::mem::replace(&mut self.asked, true) {
-            end(&mut self.child);
+            #[cfg(unix)]
+            end(&self.child);
+            #[cfg(windows)]
+            {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                self.killer = end(&mut self.child).map(|killer| (killer, until));
+            }
         }
     }
 }
@@ -144,31 +172,40 @@ impl Owned {
 impl Drop for Owned {
     fn drop(&mut self) {
         self.end();
+        // Nobody waited for it, so the gateway may be about to exit: a console
+        // that closes would take the killer along before it has done its work.
+        #[cfg(windows)]
+        while self.is_being_ended() {
+            std::thread::sleep(A_MOMENT);
+        }
     }
 }
 
-/// Asks a program to end, and on Windows everything it started as well: a batch
-/// file runs its program as a child, which would go on with nobody to talk to.
-fn end(child: &mut Child) {
-    #[cfg(unix)]
+/// Asks a program to end.
+#[cfg(unix)]
+fn end(child: &Child) {
     if let Some(process) = child
         .id()
         .and_then(|id| rustix::process::Pid::from_raw(id.try_into().ok()?))
     {
         let _gone = rustix::process::kill_process(process, rustix::process::Signal::TERM);
     }
-    #[cfg(windows)]
-    if let Some(id) = child.id() {
-        let ended = std::process::Command::new("taskkill")
-            .args(["/pid", &id.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        if ended.is_err() {
-            let _gone = child.start_kill();
-        }
+}
+
+/// Ends a program and everything it started: a batch file runs its program as
+/// a child, which would go on with nobody to talk to. Returns what does it.
+#[cfg(windows)]
+fn end(child: &mut Child) -> Option<std::process::Child> {
+    let killer = std::process::Command::new("taskkill")
+        .args(["/pid", &child.id()?.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if killer.is_err() {
+        let _gone = child.start_kill();
     }
+    killer.ok()
 }
 
 #[cfg(test)]
@@ -181,9 +218,10 @@ mod tests {
         let [first, second] = ["first", "second"].map(|name| temp.path().join(name));
         std::fs::create_dir_all(first.join("tool")).unwrap();
         std::fs::create_dir(&second).unwrap();
-        for file in ["tool", "run.cmd", "run.exe"] {
+        for file in ["tool", "run.cmd", "run.exe", "both"] {
             std::fs::write(second.join(file), "").unwrap();
         }
+        std::fs::write(first.join("both"), "").unwrap();
         let path = std::env::join_paths([Path::new(""), &first, &second]).unwrap();
         for (command, endings, found) in [
             ("tool", "", Some("tool")),
@@ -195,6 +233,7 @@ mod tests {
             let found = found.map(|name| second.join(name));
             assert_eq!(along(&path, command, endings), found, "{command}");
         }
+        assert_eq!(along(&path, "both", ""), Some(first.join("both")));
     }
 
     #[test]

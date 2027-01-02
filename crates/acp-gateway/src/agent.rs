@@ -18,7 +18,7 @@ use tokio::time::Instant;
 use crate::bridge::Event;
 use crate::launch::Launch;
 use crate::process::{PARTING, Process};
-use crate::{json, log, prompt};
+use crate::{auth, json, log, prompt};
 
 /// How much of an agent's stderr is kept to explain a failure, in bytes.
 const TAIL: usize = 8 * 1024;
@@ -170,6 +170,11 @@ impl Agent {
             let version = &agent.said["protocolVersion"];
             format!("[acp] Connected to agent for {label} (protocol v{version})")
         });
+        let methods = auth::methods(&agent.said);
+        if !methods.is_empty() {
+            let listed = auth::describe(&methods);
+            log::debug(|| format!("[auth] Agent offers these login methods:\n{listed}"));
+        }
         Ok(agent)
     }
 
@@ -398,7 +403,13 @@ async fn talk(
                 if notice.method == "elicitation/complete" {
                     sign_ins.complete(&notice.params);
                 } else {
-                    log::debug(|| format!("[acp] {}", notice.method));
+                    log::debug(|| {
+                        let what = &notice.params["update"]["sessionUpdate"];
+                        what.as_str().map_or_else(
+                            || format!("[acp] {}", notice.method),
+                            |what| format!("[acp] Session update: {what}"),
+                        )
+                    });
                 }
                 Ok(())
             },
@@ -580,6 +591,8 @@ mod tests {
         for (code, signal, routine) in [
             (Some(0), None, true),
             (None, Some("SIGTERM"), true),
+            (None, Some("SIGKILL"), true),
+            (None, Some("SIGINT"), true),
             (Some(1), None, false),
             (None, Some("SIGSEGV"), false),
         ] {

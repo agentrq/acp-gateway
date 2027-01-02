@@ -386,6 +386,37 @@ async fn a_lost_session_that_cannot_be_replaced_is_tried_again_with_the_next_cal
 }
 
 #[tokio::test]
+async fn a_call_that_finds_out_later_gets_a_try_of_its_own() {
+    let mut bridge = Bridge::open().await;
+    bridge.tell(call(1, "ping")).await;
+    bridge.tell(call(2, "ping")).await;
+    let (first, second) = (bridge.posted("ping").await, bridge.posted("ping").await);
+    first.answer(Answer::new(404, "gone")).await;
+    let refused = bridge.posted("initialize").await;
+    refused.answer(Answer::new(503, "")).await;
+    assert_eq!(bridge.line().await["error"]["code"], -32603);
+
+    // The server is back by the time it refuses the other one.
+    second.answer(Answer::new(404, "gone")).await;
+    let asked = bridge.posted("initialize").await;
+    asked.answer(session("two")).await;
+    let asked = bridge.posted("notifications/initialized").await;
+    asked.answer(Answer::new(202, "")).await;
+    for _ in 0..2 {
+        let asked = bridge.web.asked().await;
+        if asked.head.method == "GET" {
+            asked.answer(Answer::new(405, "")).await;
+        } else {
+            assert_eq!(asked.header("mcp-session-id"), Some("two"));
+            let id = asked.json()["id"].clone();
+            asked.say(result(id, json!({ "ok": true }))).await;
+        }
+    }
+    assert_eq!(bridge.line().await["result"]["ok"], true);
+    bridge.end("two").await;
+}
+
+#[tokio::test]
 async fn the_older_transport_brings_answers_on_its_stream() {
     let mut bridge = Bridge::start(&[(TRANSPORT, "sse")]).await;
     bridge.tell(call(0, "initialize")).await;

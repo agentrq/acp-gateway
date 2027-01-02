@@ -3,8 +3,8 @@
 
 mod common;
 
-use common::{PROMPT, bridged, handshake, open_session, ready};
-use gateway_tests::{Answer, Frame, Gateway, Server, Workspace, entry, fake_agent};
+use common::{PROMPT, bridged, connect_with, handshake, open_session, ready};
+use gateway_tests::{Answer, Frame, Gateway, Server, Workspace, entry, fake_agent, place_agent};
 use serde_json::json;
 
 #[tokio::test]
@@ -115,6 +115,26 @@ async fn passes_its_options_on_as_headers() {
         None,
         "a gateway the agent starts is not that session"
     );
+}
+
+#[tokio::test]
+async fn an_agents_name_beyond_ascii_is_encoded_and_one_too_long_left_out() {
+    let mut server = Server::start().await;
+    for (name, told) in [
+        ("ajan-日本".to_owned(), Some("ajan-%E6%97%A5%E6%9C%AC")),
+        ("日".repeat(15), None),
+    ] {
+        let workspace = Workspace::of(&server);
+        let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+        let agent = workspace.dir.join(file);
+        place_agent(&agent);
+        let args = ["--", agent.to_str().unwrap()];
+        let _gateway = Gateway::start(&workspace, &args).await;
+        let connection = server.welcome("c1").await;
+        let header = connection.header("x-agentrq-agent");
+        let header = header.map(|header| header.trim_end_matches(".exe"));
+        assert_eq!(header, told, "{name}");
+    }
 }
 
 #[tokio::test]
@@ -248,6 +268,8 @@ async fn gives_each_session_this_folder_and_the_servers_of_mcp_json() {
         "agentrq-workspace": entry(&server),
         "files": { "command": "files-mcp", "args": ["--root", "/"], "env": { "KEY": "v" } },
         "docs": { "type": "http", "url": "https://docs.example/mcp", "headers": { "Authorization": "Bearer d" } },
+        // No agent opens a socket for MCP.
+        "socket": { "url": "wss://socket.example/mcp", "headers": { "Authorization": "Bearer s" } },
     }));
     let mut gateway = Gateway::bridge(&workspace, &[]).await;
     let mut connection = server.welcome("c1").await;
@@ -281,6 +303,7 @@ async fn gives_each_session_this_folder_and_the_servers_of_mcp_json() {
                 { "type": "http", "name": "agentrq-workspace", "url": url, "headers": [] },
                 { "name": "files", "command": "files-mcp", "args": ["--root", "/"], "env": [{ "name": "KEY", "value": "v" }] },
                 { "type": "http", "name": "docs", "url": "https://docs.example/mcp", "headers": [{ "name": "Authorization", "value": "Bearer d" }] },
+                { "type": "http", "name": "socket", "url": "https://socket.example/mcp", "headers": [{ "name": "Authorization", "value": "Bearer s" }] },
                 { "type": "http", "name": "extra", "url": "https://extra.example", "headers": [] },
             ])
         );
@@ -336,6 +359,43 @@ async fn an_agent_that_speaks_no_http_gets_the_gateway_itself_as_a_stdio_server(
                 { "name": "ACP_GATEWAY_BRIDGE_HEADERS", "value": headers },
             ])
         );
+    }
+}
+
+#[tokio::test]
+async fn says_under_verbose_what_becomes_of_a_server_the_agent_may_not_reach() {
+    for (bridging, old, new) in [
+        ("1", "\"old\" is sse, which", "\"new\" is http, which"),
+        (
+            "0",
+            "Not passing MCP server \"old\"",
+            "\"new\" is http, which the agent does not advertise",
+        ),
+    ] {
+        let mut server = Server::start().await;
+        let workspace = Workspace::with(json!({
+            "agentrq-workspace": entry(&server),
+            "old": { "type": "sse", "url": "https://old.example/sse" },
+            "new": { "type": "http", "url": "https://new.example/mcp" },
+        }));
+        let agent = fake_agent();
+        let args = ["--verbose", "--", &agent];
+        let env = [("ACP_GATEWAY_MCP_BRIDGE", bridging)];
+        let mut gateway = Gateway::start_with(&workspace, &args, &env).await;
+        let mut connection = server.welcome("c1").await;
+        let mut agent = gateway.agent().await;
+        let can = json!({ "mcpCapabilities": { "sse": false } });
+        handshake(&mut connection, &mut agent, can).await;
+        connection
+            .request(json!(2), "session/new", json!({ "mcpServers": [] }))
+            .await;
+        let request = agent.expect("session/new").await;
+        let servers = request["params"]["mcpServers"].as_array().unwrap();
+        let has = |name: &str| servers.iter().any(|server| server["name"] == name);
+        assert!(has("new"));
+        assert_eq!(has("old"), bridging == "1");
+        gateway.says(old).await;
+        gateway.says(new).await;
     }
 }
 
@@ -479,8 +539,9 @@ async fn gives_up_only_when_agentrq_refuses_it_for_good() {
         let finished = gateway.finish().await;
         assert_eq!(finished.code, Some(1), "{answer:?}");
         let why = format!(
-            "AgentRQ refused the workspace token (HTTP {})",
-            answer.status
+            "AgentRQ refused the workspace token (HTTP {}): {}. Giving up: ",
+            answer.status,
+            String::from_utf8_lossy(&answer.body)
         );
         assert!(
             finished.stderr.contains(&why) && finished.stderr.contains(reason),
@@ -499,6 +560,63 @@ async fn goes_on_trying_while_agentrq_is_away() {
     gateway.says("answers HTTP 503 instead of offering a WebSocket upgrade: <h1>down</h1>. Trying again until AgentRQ answers.").await;
     server.welcome("c1").await;
     gateway.says("AgentRQ answers again.").await;
+}
+
+#[tokio::test]
+async fn an_answer_that_points_elsewhere_is_not_followed() {
+    let mut server = Server::start().await;
+    let elsewhere = Answer::new(302, "").header("Location", "/sign-in");
+    server.answer_plain([elsewhere, Answer::new(426, "")]);
+    let mut gateway = Gateway::bridge(&Workspace::of(&server), &[]).await;
+    gateway
+        .says("answers HTTP 302 instead of offering a WebSocket upgrade")
+        .await;
+    server.welcome("c1").await;
+}
+
+#[tokio::test]
+async fn an_agent_faster_than_agentrq_is_held_up_until_that_reads_or_is_gone() {
+    const LINES: usize = 30;
+    let line = format!("{{\"x\":\"{}\"}}\n", "x".repeat(1024 * 1024));
+    for gone in [false, true] {
+        let (server, mut connection, mut gateway, mut agent) =
+            connect_with(Server::start().await, &["--verbose"]).await;
+        for _ in 0..LINES {
+            agent.write(&line).await;
+        }
+        agent.complain("all is written").await;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(!gateway.said().contains("all is written"));
+        if gone {
+            server.refuse_upgrades(vec![Answer::new(503, ""); 10]);
+            connection.cut();
+        } else {
+            for _ in 0..LINES {
+                assert_eq!(connection.line().await.len() + 1, line.len());
+            }
+        }
+        gateway.says("all is written").await;
+    }
+}
+
+#[tokio::test]
+async fn shows_all_its_agent_says_when_asked_to() {
+    let (_server, mut connection, mut gateway, mut agent) =
+        connect_with(Server::start().await, &["--verbose"]).await;
+    agent.complain("for nobody in particular").await;
+    gateway.says("for nobody in particular").await;
+    connection
+        .request(json!(1), "session/new", json!({ "mcpServers": [] }))
+        .await;
+    agent.expect("session/new").await;
+    let page = "Open https://sign.in/?redirect_uri=http%3A%2F%2F127.0.0.1%3A1%2Fback";
+    agent.complain(page).await;
+    gateway
+        .says("[auth] The agent started browser sign-in during session setup")
+        .await;
+    agent.complain("and more").await;
+    let said = gateway.says("and more").await;
+    assert_eq!(said.matches(page).count(), 1, "{said}");
 }
 
 #[tokio::test]
@@ -531,18 +649,17 @@ async fn ends_with_the_reason_agentrq_gave() {
 #[cfg(unix)]
 #[tokio::test]
 async fn says_goodbye_and_ends_its_agent_when_it_is_stopped() {
-    let (_server, mut connection, gateway, mut agent) = bridged().await;
-    gateway.terminate().await;
-    connection.told("bye").await;
-    assert_eq!(connection.closed().await, Some(1000));
-    agent.gone().await;
-    let finished = gateway.finish().await;
-    assert_eq!(finished.code, Some(0));
-    assert!(
-        finished
-            .stderr
-            .contains("Received SIGTERM, shutting down..."),
-        "{}",
-        finished.stderr
-    );
+    // The last is what a terminal sends that is closed.
+    for signal in ["TERM", "INT", "HUP"] {
+        let (_server, mut connection, gateway, mut agent) = bridged().await;
+        gateway.signal(signal).await;
+        connection.told("bye").await;
+        assert_eq!(connection.closed().await, Some(1000));
+        connection.cut();
+        agent.gone().await;
+        let finished = gateway.finish().await;
+        assert_eq!(finished.code, Some(0));
+        let why = format!("Received SIG{signal}, shutting down...");
+        assert!(finished.stderr.contains(&why), "{}", finished.stderr);
+    }
 }

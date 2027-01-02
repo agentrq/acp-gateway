@@ -8,6 +8,7 @@
 use serde_json::{Map, Value, json};
 
 use crate::config::{McpServer, Transport};
+use crate::log::debug;
 
 /// Makes this program a stdio server in front of the one its environment names.
 pub const BRIDGE_FLAG: &str = "--mcp-bridge";
@@ -93,6 +94,12 @@ impl Handover {
             .get(transport.name())
             .and_then(Value::as_bool);
         if self.bridging && declared != Some(true) {
+            debug(|| {
+                format!(
+                    "[acp] MCP server \"{name}\" is {}, which the agent does not say it supports: offering it as a stdio server, bridged by acp-gateway.",
+                    transport.name()
+                )
+            });
             let headers: Map<String, Value> = server
                 .headers
                 .iter()
@@ -119,6 +126,21 @@ impl Handover {
             return Some(
                 json!({ "name": name, "command": self.program, "args": [BRIDGE_FLAG], "env": pairs(&env) }),
             );
+        }
+        match declared {
+            Some(true) => {}
+            Some(false) => debug(|| {
+                format!(
+                    "[acp] Not passing MCP server \"{name}\" to the agent: it is {}, and the agent says it does not support that transport. Passing it anyway risks the agent refusing the whole session.",
+                    transport.name()
+                )
+            }),
+            None => debug(|| {
+                format!(
+                    "[acp] MCP server \"{name}\" is {}, which the agent does not advertise either way: passing it and letting the agent decide.",
+                    transport.name()
+                )
+            }),
         }
         let entry = json!({ "type": transport.name(), "name": name, "url": url, "headers": pairs(&server.headers) });
         (declared != Some(false)).then_some(entry)

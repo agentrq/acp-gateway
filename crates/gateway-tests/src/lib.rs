@@ -24,7 +24,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 pub use agent::Agent;
-pub use gateway::{Finished, Gateway, Workspace, entry, fake_agent};
+#[cfg(unix)]
+pub use gateway::{At, stubborn_agent};
+pub use gateway::{Finished, Gateway, Workspace, entry, fake_agent, place_agent};
 pub use http::{Answer, FileServer, Files, Head};
 pub use server::{Connection, Frame, Server};
 pub use web::{Asked, Stream, Web};

@@ -8,8 +8,10 @@
 use std::path::{Path, PathBuf};
 
 use aws_lc_rs::digest;
-use gateway_tests::{Answer, Files, Finished, Gateway, Workspace, fake_agent};
+use gateway_tests::{Answer, Files, Finished, Gateway, Server, Workspace, entry, fake_agent};
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
 
 const EXE: &str = std::env::consts::EXE_SUFFIX;
 
@@ -61,6 +63,15 @@ impl Registry {
         self.lists(&json!({ "binary": { target(): build } }));
     }
 
+    /// The agent `x`, with a build that comes as the test sends it.
+    async fn builds_slowly(&self) -> Slow {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/agent", listener.local_addr().unwrap());
+        let build = json!({ "archive": url, "cmd": "agent", "sha256": "00" });
+        self.lists(&json!({ "binary": { target(): build } }));
+        Slow(listener)
+    }
+
     async fn start(&self, workspace: &Workspace, args: &[&str]) -> Gateway {
         let args = [args, &["--agent", "x", "--registry-url", &self.url]].concat();
         Gateway::start(workspace, &args).await
@@ -68,6 +79,25 @@ impl Registry {
 
     async fn run(&self, workspace: &Workspace, args: &[&str]) -> Finished {
         self.start(workspace, args).await.finish().await
+    }
+}
+
+/// A server with one download.
+struct Slow(TcpListener);
+
+impl Slow {
+    /// Answers the request for it, with so many bytes to come.
+    async fn begin(&self, length: usize) -> TcpStream {
+        let accepted = gateway_tests::within("the download", self.0.accept());
+        let (mut socket, _) = accepted.await.unwrap();
+        // One that is closed with something unread would take back what it sent.
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.unwrap());
+        }
+        let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {length}\r\n\r\n");
+        socket.write_all(head.as_bytes()).await.unwrap();
+        socket
     }
 }
 
@@ -254,6 +284,25 @@ async fn one_without_a_checksum_takes_a_yes() {
     assert!(finished.stderr.contains(said), "{}", finished.stderr);
 }
 
+#[tokio::test]
+async fn a_bridged_agent_has_the_registrys_name_and_both_environments() {
+    let registry = Registry::new().await;
+    let build =
+        json!({ "cmd": format!("agent{EXE}"), "env": { "FROM": "registry", "KIND": "download" } });
+    registry.builds("/agent", program(), build);
+    let mut server = Server::start().await;
+    let mut agentrq = entry(&server);
+    agentrq["env"] = json!({ "FROM": "config", "KEY": "k" });
+    let workspace = Workspace::with(json!({ "agentrq-workspace": agentrq }));
+    let mut gateway = registry.start(&workspace, &[]).await;
+    let connection = server.welcome("c1").await;
+    assert_eq!(connection.header("x-agentrq-agent"), Some("x"));
+    let agent = gateway.agent().await;
+    // What the registry says of the agent goes before what is set for all.
+    let env = ["FROM", "KIND", "KEY"].map(|name| agent.env(name));
+    assert_eq!(env, [Some("registry"), Some("download"), Some("k")]);
+}
+
 /// Runs with this folder ahead of all others that have programs.
 #[cfg(unix)]
 async fn start_beside(registry: &Registry, workspace: &Workspace, args: &[&str]) -> Gateway {
@@ -287,18 +336,31 @@ async fn a_package_is_run_by_its_manager() {
         "uvx": { "package": "q" },
     }));
     let workspace = Workspace::empty();
-    // Asked where the package is, this one does not know.
+    // Asked where the package is, this one does not know. It writes down how
+    // and from where it was asked.
+    let asked = workspace.dir.join("asked");
     let npx = format!(
-        "[ \"$2\" = -p ] && exit ${{NOT_THERE:-0}}\nexec '{}' \"$@\"",
+        "[ \"$2\" = -p ] && echo \"$1 $3 $(pwd -P)\" >> '{}' && exit\nexec '{}' \"$@\"",
+        asked.display(),
         fake_agent()
     );
     script(&workspace, "npx", &npx);
-    let mut gateway = start_beside(&registry, &workspace, &["--agent-info"]).await;
-    let mut agent = gateway.agent().await;
-    assert_eq!(agent.args, ["-y", "@s/p@1", "--acp"]);
-    assert_eq!(agent.env("KIND"), Some("npm"));
-    agent.exit(1).await;
-    gateway.finish().await;
+    let was_asked = || {
+        let lines = std::fs::read_to_string(&asked).unwrap();
+        std::fs::remove_file(&asked).unwrap();
+        lines
+    };
+    // A person who asks for the models is about to run the agent.
+    for command in ["--agent-info", "--list-models"] {
+        let mut gateway = start_beside(&registry, &workspace, &[command]).await;
+        let mut agent = gateway.agent().await;
+        assert_eq!(agent.args, ["-y", "@s/p@1", "--acp"]);
+        assert_eq!(agent.env("KIND"), Some("npm"));
+        agent.exit(1).await;
+        gateway.finish().await;
+        let here = workspace.dir.display();
+        assert_eq!(was_asked(), format!("-y @s/p@1 {here}\n"));
+    }
 
     // What npx has already may be run where nothing may be installed.
     let models = ["--list-models", "--json"];
@@ -307,6 +369,11 @@ async fn a_package_is_run_by_its_manager() {
     assert_eq!(agent.args, ["--no", "@s/p@1", "--acp"]);
     agent.exit(1).await;
     gateway.finish().await;
+    // It is asked outside the project here, which may have a copy of its own.
+    let own = workspace.home().join("acp-gateway").join("agents");
+    let own = own.canonicalize().unwrap();
+    let line = format!("--no @s/p@1 {}\n", own.display());
+    assert_eq!(was_asked(), line.repeat(2));
     script(&workspace, "npx", "exit 1");
     let finished = start_beside(&registry, &workspace, &models)
         .await
@@ -407,7 +474,7 @@ async fn a_terminal_shows_how_far_a_download_is() {
     assert!(said.contains("[registry] x 1.0 [████████"), "{said}");
     assert!(said.contains("] 100% "), "{said}");
 
-    // One that does not match leaves no line that looks done.
+    // What comes next is on a line of its own.
     registry.builds(
         "/agent",
         program(),
@@ -415,8 +482,9 @@ async fn a_terminal_shows_how_far_a_download_is() {
     );
     let gateway = Gateway::at_terminal(&Workspace::empty(), &args).await;
     let finished = gateway.finish().await;
+    let mut lines = finished.stderr.lines();
     assert!(
-        finished.stderr.contains("Checksum mismatch"),
+        lines.any(|line| line.starts_with("[acp-gateway] Checksum mismatch")),
         "{}",
         finished.stderr
     );
@@ -424,21 +492,107 @@ async fn a_terminal_shows_how_far_a_download_is() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn a_download_that_is_stopped_leaves_nothing() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let slow = format!("http://{}/agent", listener.local_addr().unwrap());
+async fn a_download_is_drawn_over_and_over_on_one_line() {
+    const KB: usize = 1024;
     let registry = Registry::new().await;
-    let build = json!({ "archive": slow, "cmd": "agent", "sha256": "00" });
-    registry.lists(&json!({ "binary": { target(): build } }));
+    let slow = registry.builds_slowly().await;
+    let args = [
+        "--agent-info",
+        "--agent",
+        "x",
+        "--registry-url",
+        &registry.url,
+    ];
+    let began = std::time::Instant::now();
+    let mut gateway = Gateway::at_terminal(&Workspace::empty(), &args).await;
+    let mut socket = slow.begin(2 * KB * KB).await;
+    // The last is shorter than the one before.
+    for (more, shown) in [
+        (0, "] 0% 0 B/2.0 MB"),
+        (1023 * KB, "] 49% 1023.0 KB/2.0 MB "),
+        (KB, "] 50% 1.0 MB/2.0 MB "),
+    ] {
+        socket.write_all(&vec![0; more]).await.unwrap();
+        // The last of it may come too soon after a drawing to be drawn itself.
+        let trickle = async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                if more > 0 {
+                    socket.write_all(b"0").await.unwrap();
+                }
+            }
+        };
+        tokio::select! {
+            _ = gateway.says(shown) => {}
+            () = trickle => {}
+        }
+    }
+    drop(socket);
+    let said = gateway.finish().await.stderr;
+    let took = began.elapsed().as_millis();
+
+    // What is said before it has a line of its own.
+    let bar = said.rsplit('\n').nth(1).unwrap();
+    let (drawn, error) = bar.rsplit_once('\r').unwrap();
+    assert!(error.starts_with("[acp-gateway] "), "{said:?}");
+    let drawings: Vec<&str> = drawn.split('\r').collect();
+    let mut shown = String::new();
+    for drawing in &drawings {
+        let rest: String = shown.chars().skip(drawing.chars().count()).collect();
+        shown = format!("{drawing}{rest}");
+        assert_eq!(shown.trim_end(), drawing.trim_end(), "{said:?}");
+    }
+    assert_eq!(shown.trim_end(), "", "it would look nearly done");
+    assert!(
+        drawn.contains(" 0% ") && drawn.contains(" 50% "),
+        "{said:?}"
+    );
+    // The first at once, one each tenth of a second, and the empty one.
+    assert!(
+        drawings.len() as u128 <= took / 100 + 3,
+        "{took} ms: {said:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_download_is_drawn_only_at_a_terminal() {
+    // One that is whole, and one that breaks off.
+    let registry = Registry::new().await;
+    registry.builds(
+        "/agent",
+        program(),
+        json!({ "cmd": "agent", "sha256": "00" }),
+    );
+    let whole = registry.run(&Workspace::empty(), &["--agent-info"]).await;
+
+    let slow = registry.builds_slowly().await;
+    let gateway = registry.start(&Workspace::empty(), &["--agent-info"]).await;
+    let mut socket = slow.begin(100).await;
+    socket.write_all(b"abc").await.unwrap();
+    drop(socket);
+    let broken = gateway.finish().await;
+
+    for said in [whole.stderr, broken.stderr] {
+        let lines: Vec<&str> = said.split_terminator('\n').collect();
+        assert!(
+            lines.len() == 2
+                && lines[0].starts_with("[registry] Downloading x 1.0 from ")
+                && lines[1].starts_with("[acp-gateway] ")
+                && !said.contains('\r'),
+            "{said:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_download_that_is_stopped_leaves_nothing() {
+    let registry = Registry::new().await;
+    let slow = registry.builds_slowly().await;
     let workspace = Workspace::empty();
     let gateway = registry.start(&workspace, &["--agent-info"]).await;
-    let (mut socket, _) = gateway_tests::within("the download", listener.accept())
-        .await
-        .unwrap();
-    let begun = b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nabc";
-    tokio::io::AsyncWriteExt::write_all(&mut socket, begun)
-        .await
-        .unwrap();
+    let mut socket = slow.begin(100).await;
+    socket.write_all(b"abc").await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     gateway.terminate().await;
     gateway.finish().await;

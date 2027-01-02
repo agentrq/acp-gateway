@@ -103,7 +103,12 @@ impl Agent {
 
     /// Writes one line to its stderr.
     pub async fn complain(&mut self, line: &str) {
-        self.order(json!({ "stderr": format!("{line}\n") })).await;
+        self.mutter(&format!("{line}\n")).await;
+    }
+
+    /// Writes to its stderr, exactly this.
+    pub async fn mutter(&mut self, text: &str) {
+        self.order(json!({ "stderr": text })).await;
     }
 
     /// Ends it with this code.
@@ -113,9 +118,18 @@ impl Agent {
 
     /// Waits for the process to end, whatever it still hears before that.
     pub async fn gone(&mut self) {
+        self.last_lines().await;
+    }
+
+    /// The same, and returns the lines it still hears on its stdin.
+    pub async fn last_lines(&mut self) -> Vec<String> {
+        let mut lines = Vec::new();
         within("the agent to end", async {
-            while self.report().await.is_some() {}
+            while let Some(report) = self.report().await {
+                lines.extend(report["stdin"].as_str().map(str::to_owned));
+            }
         })
         .await;
+        lines
     }
 }

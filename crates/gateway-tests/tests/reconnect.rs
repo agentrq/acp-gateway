@@ -3,6 +3,8 @@
 mod common;
 
 use common::{bridged, connect, handshake, open_session, ready, turn};
+#[cfg(unix)]
+use gateway_tests::stubborn_agent;
 use gateway_tests::{Agent, Connection, Frame, Gateway, Server, Workspace, fake_agent};
 use serde_json::{Value, json};
 
@@ -238,6 +240,130 @@ async fn a_task_carries_on_in_its_session_whatever_the_new_connection_calls_it()
     );
 }
 
+/// A prompt for `task` in `session`, answered; returns the session the agent was given.
+async fn prompted(
+    connection: &mut Connection,
+    agent: &mut Agent,
+    task: &str,
+    session: &str,
+) -> Value {
+    connection
+        .request(json!("p"), "session/prompt", turn(task, "turn", session))
+        .await;
+    let prompt = agent.expect("session/prompt").await;
+    let end = json!({ "stopReason": "end_turn" });
+    agent.answer(&prompt, end).await;
+    assert_eq!(connection.message().await["id"], "p");
+    prompt["params"]["sessionId"].clone()
+}
+
+/// A new connection in place of `connection`, and the sessions that are
+/// cancelled as it comes.
+async fn replace(
+    server: &mut Server,
+    connection: Connection,
+    agent: &mut Agent,
+) -> (Connection, Vec<Value>) {
+    connection.close(4001, "").await;
+    let mut connection = server.welcome("next").await;
+    connection.send(r#"{"jsonrpc":"2.0","method":"now"}"#).await;
+    let mut cancelled = Vec::new();
+    loop {
+        let message = agent.message().await;
+        if message["method"] == "now" {
+            return (connection, cancelled);
+        }
+        assert_eq!(message["method"], "session/cancel", "{message}");
+        cancelled.push(message["params"]["sessionId"].clone());
+    }
+}
+
+#[tokio::test]
+async fn a_session_is_its_tasks_alone_until_it_is_closed() {
+    for closes in ["session/close", "session/delete"] {
+        let (mut server, mut connection, _gateway, mut agent) =
+            connect(Server::start_old().await).await;
+        prompted(&mut connection, &mut agent, "t1", "s1").await;
+        let (mut connection, cancelled) = replace(&mut server, connection, &mut agent).await;
+        assert_eq!(cancelled, ["s1"]);
+        for (task, session, agents) in [("t1", "s2", "s1"), ("t2", "s3", "s3")] {
+            let given = prompted(&mut connection, &mut agent, task, session).await;
+            assert_eq!(given, agents);
+        }
+        let plain = json!({ "sessionId": "s4", "prompt": [] });
+        connection
+            .request(json!(1), "session/prompt", plain.clone())
+            .await;
+        let prompt = agent.expect("session/prompt").await;
+        assert_eq!(prompt["params"], plain, "this one is for no task");
+        agent.answer(&prompt, json!({})).await;
+        connection.message().await;
+
+        connection
+            .request(json!(2), closes, json!({ "sessionId": "s2" }))
+            .await;
+        let request = agent.expect(closes).await;
+        assert_eq!(request["params"]["sessionId"], "s1");
+        agent.say(chunk("s1", "last words")).await;
+        assert_eq!(connection.message().await, chunk("s2", "last words"));
+        agent.answer(&request, json!({})).await;
+        assert_eq!(connection.message().await["id"], 2);
+        let given = prompted(&mut connection, &mut agent, "t1", "s5").await;
+        assert_eq!(given, "s5");
+        let (_connection, cancelled) = replace(&mut server, connection, &mut agent).await;
+        assert_eq!(cancelled, ["s3", "s4", "s5"], "there is no s1 any more");
+    }
+}
+
+#[tokio::test]
+async fn a_session_goes_by_the_names_of_this_connection() {
+    let (mut server, mut connection, _gateway, mut agent) =
+        connect(Server::start_old().await).await;
+    prompted(&mut connection, &mut agent, "t1", "s1").await;
+    let (mut connection, _) = replace(&mut server, connection, &mut agent).await;
+    for name in ["s2", "s3"] {
+        let given = prompted(&mut connection, &mut agent, "t1", name).await;
+        assert_eq!(given, "s1");
+    }
+    let (mut connection, _) = replace(&mut server, connection, &mut agent).await;
+    let given = prompted(&mut connection, &mut agent, "t1", "s2").await;
+    assert_eq!(given, "s1");
+    agent.say(chunk("s1", "hello")).await;
+    assert_eq!(connection.message().await, chunk("s2", "hello"));
+}
+
+#[tokio::test]
+async fn an_initialize_that_fails_later_is_told_and_can_be_tried_again() {
+    let (mut server, mut connection, _gateway, mut agent) =
+        connect(Server::start_old().await).await;
+    connection.request(json!(1), "initialize", json!({})).await;
+    let mut asked = agent.expect("initialize").await;
+    for (waits, again, agents) in [(3, 4, "1:4"), (5, 6, "2:6")] {
+        (connection, _) = replace(&mut server, connection, &mut agent).await;
+        // The agent is not asked twice at once: this waits for the same answer.
+        connection
+            .request(json!(waits), "initialize", json!({}))
+            .await;
+        let error = json!({ "code": -32603, "message": "not yet" });
+        // Nothing has an order with what the agent says, so the request is
+        // surely there only once another after it has come through.
+        connection.send(r#"{"jsonrpc":"2.0","method":"now"}"#).await;
+        agent.expect("now").await;
+        agent
+            .say(json!({ "jsonrpc": "2.0", "id": asked["id"], "error": error }))
+            .await;
+        let told = json!({ "jsonrpc": "2.0", "id": waits, "error": error });
+        assert_eq!(connection.message().await, told);
+        connection
+            .request(json!(again), "initialize", json!({}))
+            .await;
+        asked = agent.expect("initialize").await;
+        assert_eq!(asked["id"], agents);
+    }
+    agent.answer(&asked, json!({ "protocolVersion": 1 })).await;
+    assert_eq!(connection.message().await["id"], 6);
+}
+
 #[tokio::test]
 async fn hands_the_running_turn_to_a_new_connection() {
     let (mut server, mut connection, mut gateway, mut agent) = ready().await;
@@ -386,9 +512,14 @@ async fn starts_the_agent_again_when_asked_to() {
         .control(json!({ "agentrqBridge": "restart", "reason": "new settings" }))
         .await;
     gateway.says("Restarting the agent: new settings").await;
+    // The connection is the old agent's, and so is what still comes on it.
+    connection.send("{\"late\":1}").await;
     agent.gone().await;
-    let _second = gateway.agent().await;
-    let connection = server.welcome("c2").await;
+    let mut agent = gateway.agent().await;
+    let mut connection = server.welcome("c2").await;
+    assert_eq!(connection.header("x-agentrq-resume"), None);
+    connection.send("{\"new\":1}").await;
+    assert_eq!(agent.line().await, "{\"new\":1}");
     let second = connection
         .header("x-agentrq-agent-instance")
         .unwrap()
@@ -398,11 +529,46 @@ async fn starts_the_agent_again_when_asked_to() {
     connection.close(4000, "once more").await;
     gateway.says("Restarting the agent: once more").await;
     let _third = gateway.agent().await;
-    let connection = server.connection().await;
+    let mut connection = server.welcome("c3").await;
+    assert_eq!(connection.header("x-agentrq-resume"), None);
     assert_ne!(
         connection.header("x-agentrq-agent-instance"),
         Some(&*second)
     );
+    connection
+        .control(json!({ "agentrqBridge": "restart" }))
+        .await;
+    gateway
+        .says("Restarting the agent: AgentRQ asked for it")
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn what_a_replaced_agent_still_says_goes_nowhere() {
+    let mut server = Server::start_old().await;
+    let agent = stubborn_agent();
+    let [shell, c, script, fake] = agent.each_ref().map(String::as_str);
+    let args = ["--", shell, c, script, fake];
+    let mut gateway = Gateway::start(&Workspace::of(&server), &args).await;
+    let mut connection = server.welcome("c1").await;
+    let mut replaced = gateway.agent().await;
+    connection
+        .control(json!({ "agentrqBridge": "restart" }))
+        .await;
+    let mut agent = gateway.agent().await;
+    let mut connection = server.welcome("c2").await;
+
+    // While a session opens, a page to sign in at would be shown.
+    connection.request(json!(1), "session/new", json!({})).await;
+    let request = agent.expect("session/new").await;
+    let page = "Open https://sign.in/?redirect_uri=http%3A%2F%2F127.0.0.1%3A1%2Fback";
+    replaced.complain(page).await;
+    replaced.write("{\"late\":1}\n").await;
+    settle().await;
+    agent.answer(&request, json!({ "sessionId": "s1" })).await;
+    assert_eq!(connection.message().await["id"], 1);
+    assert!(!gateway.said().contains("sign"), "{}", gateway.said());
 }
 
 #[tokio::test]

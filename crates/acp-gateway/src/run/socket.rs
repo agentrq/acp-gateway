@@ -31,8 +31,11 @@ use crate::names;
 
 /// How long an address may take to answer before the next one is tried beside it.
 const NEXT_ADDRESS: Duration = Duration::from_millis(250);
-/// How long AgentRQ may take to close a connection that is over.
-const GOODBYE: Duration = Duration::from_secs(5);
+/// How long AgentRQ may take to close a connection that is over. Someone who
+/// ends the gateway while AgentRQ is away waits for this.
+const GOODBYE: Duration = Duration::from_secs(2);
+/// How much longer it may take while there is still something to send.
+const LAST_WORDS: Duration = Duration::from_secs(3);
 /// A frame AgentRQ may send: what fits in a line, and room for more.
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 /// What a proxy may answer before it connects.
@@ -106,11 +109,15 @@ impl Socket {
             reason: Utf8Bytes::default(),
         };
         let _over = self.outgoing.send(Message::Close(Some(normal)));
-        let mut task = self.task;
+        let (mut task, waiting) = (self.task, self.waiting);
         Some(tokio::spawn(async move {
-            if tokio::time::timeout(GOODBYE, &mut task).await.is_err() {
-                task.abort();
+            for patience in [GOODBYE, LAST_WORDS] {
+                let over = tokio::time::timeout(patience, &mut task).await.is_ok();
+                if over || waiting.load(Ordering::Relaxed) == 0 {
+                    break;
+                }
             }
+            task.abort();
         }))
     }
 }
@@ -313,7 +320,9 @@ async fn write(
                 return;
             }
             if last {
-                let _over = sink.flush().await;
+                if sink.flush().await.is_ok() {
+                    waiting.fetch_sub(bytes, Ordering::Relaxed);
+                }
                 return;
             }
             next = outgoing.try_recv().ok();

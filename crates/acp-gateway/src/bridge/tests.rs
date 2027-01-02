@@ -618,6 +618,13 @@ fn a_signal_says_goodbye() {
     assert_eq!(bench.take_did(), "ask, exit 0");
     bench.answers_http(426, "");
     assert_eq!(bench.take_did(), "");
+
+    // While it connects, nobody is there to say it to.
+    let mut bench = Bench::new();
+    bench.take_did();
+    bench.on(Event::Signal("SIGHUP"));
+    assert_eq!(bench.take_did(), "close, kill, exit 0");
+    assert_eq!(bench.sent, [] as [serde_json::Value; 0]);
 }
 
 #[test]
@@ -928,14 +935,18 @@ fn why_agentrq_is_away_is_said_once_for_each_reason() {
     bench.take_said();
     bench.on(Event::Preflight(Err("refused".into())));
     assert_eq!(bench.take_said(), "");
-    for status in [502, 502, 503] {
+    for (status, said) in [
+        (502, "answers HTTP 502 "),
+        (502, ""),
+        (503, "answers HTTP 503 "),
+    ] {
         fails_until_it_asks(&mut bench);
         bench.take_said();
         bench.answers_http(status, "");
-        let said = bench.take_said();
+        let now = bench.take_said();
         assert!(
-            said.is_empty() || said.contains(&format!("HTTP {status}")),
-            "{said}"
+            now.contains(said) && now.is_empty() == said.is_empty(),
+            "{now}"
         );
     }
     bench.welcomes("A");
@@ -960,18 +971,54 @@ fn a_proxy_that_passes_no_websocket_is_named() {
 
 #[test]
 fn no_access_is_believed_once_it_lasted() {
-    let mut bench = Bench::with(settings(), false);
-    bench.answers_http(403, NO_ACCESS);
-    assert!(bench.said.contains("so this is given 10 minutes"));
-    let started = bench.now.steady;
-    while !bench.take_did().ends_with("exit 1") {
-        let waited = bench.now.steady - started;
-        assert!(waited < Duration::from_secs(13 * 60), "{waited:?}");
-        fails_until_it_asks(&mut bench);
+    // Also by a clock that someone sets back.
+    for back in [0, 3600] {
+        let mut bench = Bench::with(settings(), false);
         bench.answers_http(403, NO_ACCESS);
+        assert!(bench.said.contains("so this is given 10 minutes"));
+        let started = bench.now.steady;
+        while !bench.take_did().ends_with("exit 1") {
+            let waited = bench.now.steady - started;
+            assert!(waited < Duration::from_secs(13 * 60), "{waited:?}");
+            fails_until_it_asks(&mut bench);
+            bench.now.wall -= Duration::from_secs(back);
+            bench.answers_http(403, NO_ACCESS);
+        }
+        assert!(bench.now.steady - started >= Duration::from_secs(10 * 60));
+        assert!(bench.said.contains("check that the workspace exists"));
     }
-    assert!(bench.now.steady - started >= Duration::from_secs(10 * 60));
-    assert!(bench.said.contains("check that the workspace exists"));
+}
+
+/// Has "no access" be the answer for nine minutes.
+fn nearly_loses_access(bench: &mut Bench) {
+    let started = bench.now.steady;
+    while bench.now.steady - started < Duration::from_secs(9 * 60) {
+        fails_until_it_asks(bench);
+        bench.answers_http(403, NO_ACCESS);
+        assert_eq!(bench.take_did(), "connect");
+    }
+}
+
+#[test]
+fn no_access_is_counted_anew_after_anything_else() {
+    type Between = fn(&mut Bench);
+    let between: [Between; 3] = [
+        |bench| {
+            fails_until_it_asks(bench);
+            bench.answers_http(503, "");
+        },
+        |bench| {
+            fails_until_it_asks(bench);
+            bench.on(Event::Preflight(Err("refused".into())));
+        },
+        |bench| bench.welcomes("A"),
+    ];
+    for something_else in between {
+        let mut bench = Bench::new();
+        nearly_loses_access(&mut bench);
+        something_else(&mut bench);
+        nearly_loses_access(&mut bench);
+    }
 }
 
 #[test]
@@ -1042,6 +1089,25 @@ fn a_silent_connection_is_given_up() {
     bench.now.wall += Duration::from_secs(3600);
     bench.wait(1.0);
     assert_eq!(bench.take_did(), "close");
+}
+
+#[test]
+fn whatever_comes_is_a_sign_of_life() {
+    let mut bench = bound();
+    bench.take_did();
+    bench.on(Event::Ping);
+    bench.wait(50.0);
+    bench.says(&json!({}));
+    bench.wait(74.0);
+    assert_eq!(bench.take_did(), "");
+    bench.wait(2.0);
+    assert_eq!(bench.take_did(), "close");
+    // The next connection was not pinged yet, whatever this one was.
+    bench.wait(1.0);
+    bench.welcomes_with("A", NEW, json!({ "resumed": true }));
+    bench.take_did();
+    bench.wait(300.0);
+    assert_eq!(bench.take_did(), "");
 }
 
 #[test]

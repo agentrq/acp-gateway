@@ -16,8 +16,16 @@ pub async fn bridged() -> (Server, Connection, Gateway, Agent) {
 }
 
 /// The same, connected to `server`.
-pub async fn connect(mut server: Server) -> (Server, Connection, Gateway, Agent) {
-    let mut gateway = Gateway::bridge(&Workspace::of(&server), &[]).await;
+pub async fn connect(server: Server) -> (Server, Connection, Gateway, Agent) {
+    connect_with(server, &[]).await
+}
+
+/// The same, started with `args`.
+pub async fn connect_with(
+    mut server: Server,
+    args: &[&str],
+) -> (Server, Connection, Gateway, Agent) {
+    let mut gateway = Gateway::bridge(&Workspace::of(&server), args).await;
     let mut connection = server.welcome("c1").await;
     if connection.header("sec-websocket-protocol").is_some() {
         // Every new connection is told of the running turn, here that there is none.

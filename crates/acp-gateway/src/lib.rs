@@ -299,6 +299,30 @@ mod tests {
         assert_eq!(version().split('.').count(), 3);
     }
 
+    #[test]
+    fn the_help_has_every_option() {
+        let options = |text: &str, before: char| {
+            let found = text.split(before).filter(|word| word.starts_with("--"));
+            let found = found.map(|word| {
+                let ends = |c: char| c != '-' && !c.is_ascii_lowercase();
+                word.split(ends).next().unwrap_or_default().to_owned()
+            });
+            found.collect::<std::collections::BTreeSet<_>>()
+        };
+        let help = help();
+        let lines = help.lines().filter_map(|line| line.strip_prefix("  "));
+        let listed = options(&lines.collect::<Vec<_>>().join("\n"), '\n');
+        // Those that are read, as the source spells them.
+        let source = include_str!("options.rs");
+        let (source, _) = source.split_once("mod tests").unwrap();
+        let mut read = options(source, '"');
+        // The separator, and one that only old scripts still name.
+        for hidden in ["--", "--acp-version"] {
+            assert!(read.remove(hidden), "{hidden}");
+        }
+        assert_eq!(listed, read);
+    }
+
     #[tokio::test]
     async fn a_mistake_ends_with_1() {
         assert_eq!(code(&["--help"]).await, Exit::Code(0));
