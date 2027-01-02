@@ -1435,6 +1435,7 @@ describe("index", () => {
       return connection;
     }
 
+    afterEach(() => vi.unstubAllEnvs());
     beforeEach(() => {
       spawnedAgents.length = 0;
       logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
@@ -1485,6 +1486,7 @@ describe("index", () => {
     });
 
     it("should run --list-models in an empty directory of its own, and remove it after", async () => {
+      vi.stubEnv("XDG_RUNTIME_DIR", "");
       // Run from the workspace's own directory, the agent would find the
       // workspace's .mcp.json there and connect to it as though it were the
       // workspace's agent.
@@ -1522,6 +1524,7 @@ describe("index", () => {
     });
 
     it("should remove the --list-models directory when the agent fails to start", async () => {
+      vi.stubEnv("XDG_RUNTIME_DIR", "");
       const { spawn } = await import("node:child_process");
       mockConnection({ initialize: vi.fn().mockRejectedValue(new Error("boom")) });
 
