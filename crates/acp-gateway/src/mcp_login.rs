@@ -13,7 +13,7 @@ use futures_util::future::join_all;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, WWW_AUTHENTICATE};
 use rmcp::transport::auth::{
     AuthError, AuthorizationManager, AuthorizationMetadata, CredentialStore as _,
-    InMemoryCredentialStore, OAuthClientConfig, StoredCredentials,
+    InMemoryCredentialStore, OAuthAddressPolicy, OAuthClientConfig, StoredCredentials,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -82,15 +82,15 @@ async fn sign_in_within(
     let courier = Arc::new(Courier::new(None)?);
     let mut url = Url::parse(url).map_err(|error| error.to_string())?;
     url.set_fragment(None);
-    let mut manager =
-        AuthorizationManager::new_with_oauth_http_client(url, Arc::<Courier>::clone(&courier))
-            .await
-            .map_err(failed)?;
-    // Not every server does all that is asked of it, and they were let in so far.
-    manager.set_allow_missing_issuer(true);
-    manager.set_allow_missing_response_issuer(true);
+    let mut manager = manager(url.clone(), &courier).await.map_err(failed)?;
     let found = manager.resolve_metadata_from_challenge(Some(&challenge));
-    let found = found.await.map(|found| found.metadata);
+    let mut found = found.await.map(|found| found.metadata);
+    if let Err(error) = &found
+        && let Some(neighbour) = neighbour(&url, error, &courier.learned())
+        && let Ok(said) = said_by(neighbour, &courier).await
+    {
+        found = Ok(said);
+    }
     let found = found.or_else(|error| usual_endpoints(&error, &courier.learned()).ok_or(error));
     let metadata = found.map_err(|error| {
         format!(
@@ -295,6 +295,39 @@ async fn wants_login(
     let challenges = answer.headers().get_all(WWW_AUTHENTICATE).iter();
     let challenges = challenges.filter_map(|challenge| challenge.to_str().ok());
     Ok(Some(challenges.collect::<Vec<_>>().join(", ")))
+}
+
+async fn manager(url: Url, courier: &Arc<Courier>) -> Result<AuthorizationManager, AuthError> {
+    let courier = Arc::<Courier>::clone(courier);
+    let mut manager = AuthorizationManager::new_with_oauth_http_client(url, courier).await?;
+    // Not every server does all that is asked of it, and they were let in so far.
+    manager.set_allow_missing_issuer(true);
+    manager.set_allow_missing_response_issuer(true);
+    Ok(manager)
+}
+
+/// The authorization server that the SDK did not ask, as its address is a
+/// private one. That is right unless the MCP server is at such an address too.
+fn neighbour(server: &Url, error: &AuthError, learned: &Learned) -> Option<Url> {
+    let AuthError::AuthorizationServersUnavailable {
+        authorization_servers: servers,
+        ..
+    } = error
+    else {
+        return None;
+    };
+    let near = OAuthAddressPolicy::new(server);
+    let asked = |url: &Url| {
+        courier::origin(url.as_str()).is_some_and(|origin| learned.known.contains_key(&origin))
+    };
+    let mut servers = servers.iter().filter_map(|url| Url::parse(url).ok());
+    servers.find(|url| url.scheme().starts_with("http") && near.allows_url(url) && !asked(url))
+}
+
+/// What an authorization server says of itself.
+async fn said_by(server: Url, courier: &Arc<Courier>) -> Result<AuthorizationMetadata, AuthError> {
+    let found = manager(server, courier).await?.resolve_metadata().await?;
+    Ok(found.metadata)
 }
 
 /// Where an authorization server that says nothing of itself usually is asked:
