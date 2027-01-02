@@ -10,7 +10,6 @@ import {
   encodeControl,
   isControl,
   nativeEndpoint,
-  shownAddress,
   preflightUrl,
   respawnDelayMs,
   stderrTail,
@@ -177,18 +176,6 @@ describe("ReplayRing", () => {
   });
 });
 
-describe("shownAddress", () => {
-  it.each([
-    ["htps://me:pw@w.example/mcp?token=secret#x", "htps://w.example/mcp"],
-    ["//me:pw@w.example", "//w.example"],
-    ["https://w.example/a@b", "https://w.example/a@b"],
-    ["w.example?token=secret\nmore", "w.example"],
-    ["no url", "no url"],
-  ])("shows %j as %j", (url, shown) => {
-    expect(shownAddress(url)).toBe(shown);
-  });
-});
-
 describe("endpoints and tokens", () => {
   it("derives wss from https, keeps the host, replaces the path", () => {
     expect(nativeEndpoint("https://4hro0x9eslxd.mcp.agentrq.com/?token=t")).toBe(
@@ -199,6 +186,9 @@ describe("endpoints and tokens", () => {
   it("connects the static /mcp/workspace URL to the origin's ACP endpoint", () => {
     expect(nativeEndpoint("https://mcp.agentrq.com/mcp/workspace?token=t")).toBe("wss://mcp.agentrq.com/api/acp/v1");
     expect(nativeEndpoint("https://mcp.d/mcp/workspace")).toBe("wss://mcp.d/api/acp/v1");
+    expect(nativeEndpoint("https://me:pw@mcp.d/mcp")).toBe("wss://mcp.d/api/acp/v1");
+    expect(nativeEndpoint("", "wss://me:pw@h/x?y=z")).toBe("wss://h/x?y=z");
+    expect(nativeEndpoint("", "wss://h")).toBe("wss://h");
     expect(nativeEndpoint("http://localhost:3911/mcp/workspace?token=t")).toBe("ws://localhost:3911/api/acp/v1");
   });
 

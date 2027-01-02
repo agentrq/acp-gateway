@@ -19,7 +19,8 @@ import * as acp from "@agentclientprotocol/sdk";
 
 import { loadMcpConfig, pickAgentrqServer, type McpServerConfig } from "./config.js";
 import { runNative, type NativeOptions } from "./native.js";
-import { nativeEndpoint, shownAddress, tokenFrom } from "./nativeFrames.js";
+import { nativeEndpoint, tokenFrom } from "./nativeFrames.js";
+import { shownAddress } from "./address.js";
 import { LocalACPClient } from "./localClient.js";
 import {
   cliLoginCommand,
@@ -1389,7 +1390,7 @@ export function nativeOptionsFor(
   try {
     endpoint = nativeEndpoint(agentrqConfig.url ?? "", options.acpUrl);
   } catch {
-    return `acp-gateway cannot work out the AgentRQ endpoint from "${shownAddress(options.acpUrl ?? agentrqConfig.url ?? "")}"; pass --acp-url`;
+    return `acp-gateway cannot work out the AgentRQ endpoint from "${shownAddress(String(options.acpUrl ?? agentrqConfig.url))}"; pass --acp-url`;
   }
   return {
     acpCmdArgs,

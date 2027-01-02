@@ -2000,10 +2000,10 @@ describe("index", () => {
         nativeOptionsFor(options, ["a"], ws({ name: "x", type: "http", url: "not a url", headers: { Authorization: "Bearer t" } })),
       ).toMatch(/cannot work out the AgentRQ endpoint from "not a url"; pass --acp-url/);
 
-      const url = "//me:pw@w.example/mcp?token=secret";
-      expect(
-        nativeOptionsFor(options, ["a"], ws({ name: "x", type: "http", url, headers: { Authorization: "Bearer t" } })),
-      ).toMatch(/endpoint from "\/\/w\.example\/mcp"; pass --acp-url/);
+      for (const url of ["//me:pw@w.example/mcp?token=secret", 5 as unknown as string]) {
+        const said = nativeOptionsFor(options, ["a"], ws({ name: "x", type: "http", url, headers: { Authorization: "Bearer t" } }));
+        expect(said).toMatch(/endpoint from "(an address that cannot be used|5)"; pass --acp-url/);
+      }
 
       const badOverride = parseGatewayArgs(["--acp-url", "not a url"]);
       expect(

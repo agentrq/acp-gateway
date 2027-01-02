@@ -243,21 +243,17 @@ export class TurnJournal {
 
 /** Where the bridge connects: AgentRQ's ACP v1 endpoint, on the host .mcp.json names. */
 export function nativeEndpoint(mcpUrl: string, override?: string): string {
-  if (override) {
-    new URL(override);
-    return override;
-  }
-  const u = new URL(mcpUrl);
+  const u = new URL(override || mcpUrl);
+  // AgentRQ takes only the token, and fetch no address with more in it.
+  const plain = !u.username && !u.password;
+  u.username = "";
+  u.password = "";
+  if (override) return plain ? override : u.toString();
   u.protocol = ["https:", "wss:"].includes(u.protocol) ? "wss:" : "ws:";
   u.pathname = "/api/acp/v1";
   u.search = "";
   u.hash = "";
   return u.toString();
-}
-
-/** An address as a message may show it: without the parts that can sign someone in. */
-export function shownAddress(url: string): string {
-  return url.replace(/[?#].*$/s, "").replace(/^([^/]*\/\/)?[^/]*@/, "$1");
 }
 
 /** The same endpoint over plain HTTP, for the preflight GET. */
