@@ -2002,7 +2002,7 @@ describe("index", () => {
 
       for (const url of ["//me:pw@w.example/mcp?token=secret", 5 as unknown as string]) {
         const said = nativeOptionsFor(options, ["a"], ws({ name: "x", type: "http", url, headers: { Authorization: "Bearer t" } }));
-        expect(said).toMatch(/endpoint from "(an address that cannot be used|5)"; pass --acp-url/);
+        expect(said).toMatch(/endpoint from "(the configured address|5)"; pass --acp-url/);
       }
 
       const badOverride = parseGatewayArgs(["--acp-url", "not a url"]);

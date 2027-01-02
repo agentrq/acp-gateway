@@ -16,6 +16,7 @@ import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises"
 import { existsSync, renameSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import * as path from "node:path";
+import { hidingAddress, shownAddress } from "./address.js";
 import { createDownloadProgress, type DownloadProgress } from "./progress.js";
 import {
   availableKinds,
@@ -164,9 +165,11 @@ export async function downloadArchive(
   fetchImpl: typeof fetch = fetch,
   progress?: DownloadProgress,
 ): Promise<Uint8Array> {
-  const response = await fetchImpl(url);
+  const response = await fetchImpl(url).catch((err: unknown) => {
+    throw hidingAddress(err, url);
+  });
   if (!response.ok) {
-    throw new Error(`Failed to download ${url}: ${response.status} ${response.statusText}`);
+    throw new Error(`Failed to download ${shownAddress(url)}: ${response.status} ${response.statusText}`);
   }
 
   const total = contentLength(response);
