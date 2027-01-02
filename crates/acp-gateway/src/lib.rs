@@ -76,6 +76,7 @@ pub fn help() -> String {
 
 /// Does what the command line asks, and returns how to exit.
 pub async fn main(args: Vec<String>) -> Exit {
+    signals::know_the_script();
     if args.first().is_some_and(|arg| arg == servers::BRIDGE_FLAG) {
         return mcp_bridge::main().await;
     }

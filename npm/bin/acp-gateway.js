@@ -39,13 +39,17 @@ function program() {
 
 /**
  * npm takes it for a success when it could not fetch the program, and npx would
- * never try again. Without its folder it does. Says whether that is gone.
+ * never try again. Without its folder it does. Says whether that is gone. With a
+ * program for another machine it stays: one that shares the folder may run it.
  */
 function forget() {
   const npx = /^(.*[\\/]_npx[\\/][^\\/]+)[\\/]node_modules[\\/]/.exec(__dirname);
+  const scope = path.join(__dirname, "..", "..");
+  const packages = Object.keys(optionalDependencies).map((own) => own.split("/")[1]);
   try {
-    if (npx) fs.rmSync(npx[1], { recursive: true });
-    return Boolean(npx);
+    if (!npx || packages.some((own) => fs.existsSync(path.join(scope, own)))) return false;
+    fs.rmSync(npx[1], { recursive: true });
+    return true;
   } catch {
     return false;
   }
@@ -61,7 +65,15 @@ function copied(file) {
     const folder = path.join(base, "acp-gateway", "programs");
     const to = path.join(folder, `acp-gateway-${version}.exe`);
     const wanted = fs.readFileSync(file);
-    const isThere = () => fs.existsSync(to) && wanted.equals(fs.readFileSync(to));
+    const isThere = () => {
+      try {
+        // Another version removes those that were not used for a day.
+        fs.utimesSync(to, new Date(), new Date());
+      } catch {
+        // It is not there, or is not ours to change.
+      }
+      return fs.existsSync(to) && wanted.equals(fs.readFileSync(to));
+    };
     if (!isThere()) {
       fs.mkdirSync(folder, { recursive: true });
       const part = `${to}.${process.pid}.tmp`;
@@ -93,7 +105,7 @@ function fail(why) {
   process.exit(1);
 }
 
-const file = windows ? copied(program()) : program();
+const file = program();
 const args = process.argv.slice(2);
 
 // The gateway takes the place of this process, which would only need memory.
@@ -108,8 +120,34 @@ if (!windows && process.execve) {
 
 // The gateway ends when this process does. Windows sees to that itself.
 const env = windows ? process.env : { ...process.env, ACP_GATEWAY_SCRIPT: String(process.pid) };
-const child = spawn(file, args, { stdio: "inherit", env });
-child.on("error", (error) => fail(`Could not start ${file}: ${error.message}`));
+let child;
+
+/** Runs the first of these that starts. Windows may forbid programs in some folders. */
+function run([file, ...others]) {
+  const failed = (error) => {
+    if (others.length > 0) run(others);
+    else fail(`Could not start ${file}: ${error.message}`);
+  };
+  try {
+    child = spawn(file, args, { stdio: "inherit", env });
+  } catch (error) {
+    return failed(error);
+  }
+  child.on("error", (error) => {
+    // Else it runs, and could not be sent a signal.
+    if (child.pid === undefined) failed(error);
+  });
+  child.on("exit", ended);
+}
+
+function ended(code, signal) {
+  if (!signal) process.exit(code);
+  process.removeAllListeners(signal);
+  process.kill(process.pid, signal);
+  // Should that not end it, as on Windows.
+  setTimeout(() => process.exit(128 + (os.constants.signals[signal] ?? 0)), 1000);
+}
+
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
   process.on(signal, () => {
     // Windows, and a terminal on Ctrl-C, tell the gateway too. It decides what
@@ -117,10 +155,4 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
     if (!windows && !(signal === "SIGINT" && isatty(0))) child.kill(signal);
   });
 }
-child.on("exit", (code, signal) => {
-  if (!signal) process.exit(code);
-  process.removeAllListeners(signal);
-  process.kill(process.pid, signal);
-  // Should that not end it, as on Windows.
-  setTimeout(() => process.exit(128 + (os.constants.signals[signal] ?? 0)), 1000);
-});
+run(windows ? [copied(file), file] : [file]);

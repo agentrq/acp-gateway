@@ -152,6 +152,30 @@ fn npx_fetches_again_what_it_could_not_fetch() {
     assert!(!npx.exists() && npx.parent().unwrap().exists());
 }
 
+/// Two kinds of machine may share a home folder, and so what npx keeps there.
+#[test]
+fn another_machines_program_is_left_alone() {
+    let folder = installed("");
+    let npx = folder.path().join("_npx").join("0123");
+    std::fs::create_dir_all(&npx).unwrap();
+    let scope = folder.path().join("node_modules/@agentrq");
+    for platform in PLATFORMS.iter().filter(|other| **other != "linux-x64") {
+        std::fs::remove_dir_all(scope.join(format!("acp-gateway-{platform}"))).unwrap();
+    }
+    std::fs::rename(folder.path().join("node_modules"), npx.join("node_modules")).unwrap();
+    let start = npx.join("node_modules/@agentrq/acp-gateway/bin/acp-gateway.js");
+    let code = format!(
+        "Object.defineProperty(process, 'platform', {{ value: 'linux' }}); \
+         Object.defineProperty(process, 'arch', {{ value: 'arm64' }}); require({});",
+        Value::from(start.to_str().unwrap())
+    );
+    let output = Command::new("node").args(["-e", &code]).output().unwrap();
+    let why = told(&output);
+    assert_eq!(output.status.code(), Some(1), "{why}");
+    assert!(why.contains("of another machine"), "{why}");
+    assert!(start.exists());
+}
+
 /// npm moves a package away before it puts the next version there, which only
 /// Windows would refuse.
 #[test]
@@ -199,6 +223,27 @@ fn on_windows_a_copy_runs() {
         assert_eq!(said.trim(), copy.to_str().unwrap(), "{}", told(&output));
     }
     assert!(!old.exists());
+    // Its use shows, so that no other version takes it for an old one.
+    let file = std::fs::File::options().write(true).open(&copy).unwrap();
+    file.set_modified(long_ago).unwrap();
+    drop(file);
+    let output = start(&folder, "as('platform', 'win32')").output().unwrap();
+    assert!(output.status.success(), "{}", told(&output));
+    let used = std::fs::metadata(&copy).unwrap().modified().unwrap();
+    assert!(used.elapsed().unwrap().as_secs() < 3600);
+    // Where it may not run, npm's own does. Node throws some errors, others not.
+    let thrown = "const own = require('child_process'), { spawn } = own; \
+         own.spawn = (file, ...rest) => { \
+           if (file.includes('acp-gateway/programs')) throw new Error('forbidden'); \
+           return spawn(file, ...rest); \
+         }; as('platform', 'win32')";
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o644);
+    std::fs::set_permissions(&copy, mode).unwrap();
+    for as_if in ["as('platform', 'win32')", thrown] {
+        let output = start(&folder, as_if).output().unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(said.contains("node_modules"), "{}", told(&output));
+    }
     // Without a place for it, npm's own runs.
     std::fs::remove_dir_all(folder.path().join("local")).unwrap();
     std::fs::write(folder.path().join("local"), "").unwrap();
