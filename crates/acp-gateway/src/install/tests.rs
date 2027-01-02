@@ -111,72 +111,64 @@ async fn a_machine_without_a_build_is_named() {
     assert!(why.ends_with("(it publishes: nothing)."), "{why}");
 }
 
+/// A folder with this file in it.
+fn folder_with(folder: PathBuf, file: &str) -> PathBuf {
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join(file), "").unwrap();
+    folder
+}
+
 #[tokio::test]
 async fn the_first_to_install_wins() {
     let temp = tempfile::TempDir::new().unwrap();
     let in_temp = |name: &str| temp.path().join(name);
-    let (ready, folder, aside) = (in_temp("ready"), in_temp("folder"), in_temp("aside"));
-    // What another gateway left half done is replaced, what it finished is not.
-    std::fs::create_dir(&folder).unwrap();
-    std::fs::write(folder.join("half"), "").unwrap();
-    for text in ["first", "second"] {
-        std::fs::create_dir(&ready).unwrap();
-        std::fs::write(ready.join("a"), text).unwrap();
-        put(&ready, &folder, "a", &aside).await.unwrap();
-        assert_eq!(std::fs::read_to_string(folder.join("a")).unwrap(), "first");
-        assert!(!folder.join("half").exists());
-        assert!(aside.join("half").exists());
-        let _gone = std::fs::remove_dir_all(&ready);
+    // What was left half done stays, and the agent goes beside it.
+    let folder = folder_with(in_temp("t"), "half");
+    for name in ["first", "second"] {
+        let ready = folder_with(in_temp(name), "a");
+        let program = put(&ready, &folder, "a").await.unwrap();
+        assert_eq!(program, in_temp("t-2").join("a"));
+    }
+    assert!(folder.join("half").exists() && in_temp("second").exists());
+    assert!(!in_temp("first").exists());
+
+    // With no place left there is nothing to do.
+    let ready = folder_with(in_temp("ready"), "b");
+    for place in places(&folder) {
+        std::fs::create_dir_all(place).unwrap();
+    }
+    let why = put(&ready, &folder, "b");
+    if cfg!(unix) {
+        let why = why.await.unwrap_err().to_string();
+        assert_eq!(why, "only broken installs are there; delete them");
     }
 }
 
 #[tokio::test]
 async fn many_gateways_install_at_once() {
-    for _ in 0..50 {
+    for round in 0..50 {
         let temp = tempfile::TempDir::new().unwrap();
-        let folder = temp.path().join("folder");
-        std::fs::create_dir(&folder).unwrap();
-        std::fs::write(folder.join("half"), "").unwrap();
+        let mut folder = temp.path().join("t");
+        if round % 2 == 0 {
+            folder = folder_with(folder, "half");
+        }
         let start = std::sync::Arc::new(std::sync::Barrier::new(4));
         let gateways = ["1", "2", "3", "4"].map(|name| {
-            let (own, folder) = (temp.path().join(name), folder.clone());
-            let start = std::sync::Arc::clone(&start);
+            let ready = folder_with(temp.path().join(name), "a");
+            let (start, folder) = (std::sync::Arc::clone(&start), folder.clone());
             std::thread::spawn(move || {
-                let ready = own.join("ready");
-                std::fs::create_dir_all(&ready).unwrap();
-                std::fs::write(ready.join("a"), "").unwrap();
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_time()
                     .build()
                     .unwrap();
                 start.wait();
-                runtime.block_on(async { put(&ready, &folder, "a", &own.join("aside")).await })
+                runtime.block_on(put(&ready, &folder, "a"))
             })
         });
-        for gateway in gateways {
-            gateway.join().unwrap().unwrap();
-        }
-        assert!(folder.join("a").exists());
+        let programs = gateways.map(|gateway| gateway.join().unwrap().unwrap());
+        assert!(programs.iter().all(|program| *program == programs[0]));
+        assert!(programs[0].exists());
     }
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn a_lock_nobody_holds_is_taken_away() {
-    let temp = tempfile::TempDir::new().unwrap();
-    let in_temp = |name: &str| temp.path().join(name);
-    let (ready, folder, aside) = (in_temp("ready"), in_temp("folder"), in_temp("aside"));
-    for file in [ready.join("a"), folder.join("half")] {
-        std::fs::create_dir(file.parent().unwrap()).unwrap();
-        std::fs::write(file, "").unwrap();
-    }
-    let lock = in_temp("folder.lock");
-    std::fs::create_dir(&lock).unwrap();
-    let failed = put(&ready, &folder, "a", &aside).await;
-    assert!(failed.is_err() && folder.join("half").exists());
-    age(&lock, Duration::from_secs(60));
-    put(&ready, &folder, "a", &aside).await.unwrap();
-    assert!(folder.join("a").exists() && !lock.exists());
 }
 
 /// Makes a folder look this old.

@@ -19,11 +19,9 @@ use crate::process;
 use crate::progress::Progress;
 use crate::registry::{Agent, Binary, Package, Registry};
 
-/// How long the folders may be in use: by another gateway that installs the
-/// same, and on Windows by a virus scanner that reads a file in one.
-const IN_USE: Duration = Duration::from_secs(if cfg!(windows) { 20 } else { 1 });
-/// How old a lock is that nobody holds any more: it is needed for two renames.
-const LOCKED: Duration = Duration::from_secs(10);
+/// How long a folder that is ready may be in use: Windows moves none while a
+/// virus scanner reads a file in it.
+const IN_USE: Duration = Duration::from_secs(if cfg!(windows) { 20 } else { 0 });
 /// How old a folder is that no gateway gets an agent ready in any more.
 const ABANDONED: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -85,12 +83,7 @@ pub async fn find(registry: &Registry, id: &str, terms: &Terms) -> Result<Option
             return Ok(None);
         }
         let way = if terms.install { "-y" } else { "--no" };
-        let unlinked = if terms.install {
-            npx::unlinked(&package.package).await
-        } else {
-            None
-        };
-        if let Some(program) = unlinked {
+        if let Some(program) = npx::unlinked(way, &package.package).await {
             say(&format!(
                 "[registry] npm installed \"{}\" without its command; running its program directly: {}",
                 package.package,
@@ -167,23 +160,22 @@ async fn download(
             build.cmd
         )
     };
-    let program = inside(&folder, &build.cmd).ok_or_else(outside)?;
-    let found = Found {
-        command: [
-            vec![program.to_string_lossy().into_owned()],
-            build.args.clone(),
-        ]
-        .concat(),
-        env: pairs(&build.env),
+    inside(&folder, &build.cmd).ok_or_else(outside)?;
+    let found = |program: &Path| {
+        let program = vec![program.to_string_lossy().into_owned()];
+        Some(Found {
+            command: [program, build.args.clone()].concat(),
+            env: pairs(&build.env),
+        })
     };
-    if program.exists() {
+    if let Some(program) = installed(&folder, &build.cmd) {
         debug(|| {
             format!(
                 "[registry] Using cached {id} {version} from {}",
                 folder.display()
             )
         });
-        return Ok(Some(found));
+        return Ok(found(&program));
     }
     if !terms.install {
         return Ok(None);
@@ -233,14 +225,14 @@ async fn download(
         ));
     }
     make_runnable(&unpacked, &staged).map_err(|why| cannot_write(&staged, &why))?;
-    put(&unpacked, &folder, &build.cmd, &staging.0.join("aside"))
+    let program = put(&unpacked, &folder, &build.cmd)
         .await
         .map_err(|why| cannot_write(&folder, &why))?;
     say(&format!(
         "[registry] Installed {id} {version} to {}",
         folder.display()
     ));
-    Ok(Some(found))
+    Ok(found(&program))
 }
 
 fn cannot_write(path: &Path, why: &std::io::Error) -> String {
@@ -273,7 +265,9 @@ impl Staging {
     fn new(place: &Path) -> std::io::Result<Self> {
         let mut random = [0; 8];
         let _ = aws_lc_rs::rand::fill(&mut random);
-        let folder = beside(place, &format!("{:016x}", u64::from_ne_bytes(random)));
+        let mut name = place.as_os_str().to_owned();
+        name.push(format!(".{:016x}", u64::from_ne_bytes(random)));
+        let folder = PathBuf::from(name);
         std::fs::create_dir_all(&folder)?;
         Ok(Self(folder))
     }
@@ -423,7 +417,9 @@ async fn run_tool(tool: &Path, args: &[&str], folder: &Path) -> Result<(), Strin
     let mut child = Unpacking(child);
     let (status, said) = process::hear(stderr, child.0.wait()).await;
     let status = status.map_err(cannot)?;
-    if status.success() {
+    // `unzip` has unpacked everything then, and only warns.
+    let warned = name == "unzip" && status.code() == Some(1);
+    if status.success() || warned {
         return Ok(());
     }
     let code = status
@@ -443,9 +439,7 @@ fn make_runnable(folder: &Path, program: &Path) -> std::io::Result<()> {
     for path in [folder, program] {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
     }
-    // It counts as installed from when it is in its place, whatever happens to
-    // the machine then.
-    std::fs::File::open(program)?.sync_all()
+    Ok(())
 }
 
 /// Windows has nothing that says so.
@@ -455,47 +449,46 @@ fn make_runnable(_folder: &Path, _program: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Puts what is ready in its place. Another gateway may have been faster, and
-/// its agent may run already: that one stays. What has no program is no agent,
-/// and goes to `aside`.
-async fn put(ready: &Path, folder: &Path, cmd: &str, aside: &Path) -> std::io::Result<()> {
-    let has_program = || inside(folder, cmd).is_some_and(|program| program.exists());
-    let lock = beside(folder, "lock");
-    let until = Instant::now() + IN_USE;
-    loop {
-        let Err(why) = std::fs::rename(ready, folder) else {
-            return Ok(());
-        };
-        if has_program() {
-            return Ok(());
-        }
-        // One at a time: what is moved away must not be what another gateway
-        // has put there just now.
-        if std::fs::create_dir(&lock).is_ok() {
-            if folder.exists() && !has_program() {
-                let _moved = std::fs::rename(folder, aside);
-            }
-            let put = std::fs::rename(ready, folder).is_ok();
-            let _unlocked = std::fs::remove_dir(&lock);
-            if put || has_program() {
-                return Ok(());
-            }
-        } else if is_older(&lock, LOCKED) {
-            let _unlocked = std::fs::remove_dir(&lock);
-        }
-        if Instant::now() >= until {
-            return Err(why);
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+/// The places an agent may be at. One after the first is only needed where what
+/// is there has no program, which an install that was stopped halfway left.
+fn places(folder: &Path) -> impl Iterator<Item = PathBuf> {
+    let further = (2..10).map(|number| {
+        let mut name = folder.as_os_str().to_owned();
+        name.push(format!("-{number}"));
+        name.into()
+    });
+    std::iter::once(folder.to_owned()).chain(further)
 }
 
-/// The path of `folder` with `.` and this after it.
-fn beside(folder: &Path, ending: &str) -> PathBuf {
-    let mut name = folder.as_os_str().to_owned();
-    name.push(".");
-    name.push(ending);
-    name.into()
+/// The agent's program, if it is installed.
+fn installed(folder: &Path, cmd: &str) -> Option<PathBuf> {
+    places(folder)
+        .filter_map(|place| inside(&place, cmd))
+        .find(|program| program.exists())
+}
+
+/// Puts what is ready in the first place that is free, and returns its program.
+/// What is there already is never touched: an agent may be running from it.
+/// Another gateway may have been faster, and then its program is the one.
+async fn put(ready: &Path, folder: &Path, cmd: &str) -> std::io::Result<PathBuf> {
+    let until = Instant::now() + IN_USE;
+    loop {
+        if let Some(program) = installed(folder, cmd) {
+            return Ok(program);
+        }
+        let mut failed = None;
+        if let Some(free) = places(folder).find(|place| !place.exists()) {
+            failed = std::fs::rename(ready, free).err();
+        }
+        if let Some(program) = installed(folder, cmd) {
+            return Ok(program);
+        }
+        if Instant::now() >= until {
+            let broken = || std::io::Error::other("only broken installs are there; delete them");
+            return Err(failed.unwrap_or_else(broken));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 fn is_older(folder: &Path, age: Duration) -> bool {

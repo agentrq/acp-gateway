@@ -22,9 +22,9 @@ pub async fn holds(package: &str) -> bool {
 
 /// How to start a package whose command npm left out, as it does for some: npx
 /// then says "not found" however often it is started. Nothing when the command
-/// is there. Installs the package, as its first start would.
-pub async fn unlinked(package: &str) -> Option<Vec<String>> {
-    let path = run(&["-y", "-p", package, "--", "node", "-e", PRINT_PATH]).await?;
+/// is there. With `-y` for `way` it installs the package, as its first start would.
+pub async fn unlinked(way: &str, package: &str) -> Option<Vec<String>> {
+    let path = run(&[way, "-p", package, "--", "node", "-e", PRINT_PATH]).await?;
     let program = program(&path, package)?;
     let program_text = program.to_string_lossy().into_owned();
     Some(if is_script(&program) {
@@ -36,11 +36,18 @@ pub async fn unlinked(package: &str) -> Option<Vec<String>> {
 
 /// What npx prints, when it ends well.
 async fn run(args: &[&str]) -> Option<String> {
+    // What is only asked about runs elsewhere, where a copy that belongs to the
+    // project here is out of reach.
+    let folder = if args.first() == Some(&"--no") {
+        std::env::temp_dir()
+    } else {
+        std::env::current_dir().ok()?
+    };
     let npx = ["npx"].iter().chain(args);
     let launch = Launch {
         command: npx.map(|&word| word.to_owned()).collect(),
         env: Vec::new(),
-        folder: std::env::current_dir().ok()?,
+        folder,
     };
     let mut command = launch.command().ok()?;
     command

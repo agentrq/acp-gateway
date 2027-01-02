@@ -360,6 +360,14 @@ async fn a_package_without_its_command_is_run_directly() {
     );
     assert!(finished.stderr.contains(&said), "{}", finished.stderr);
 
+    // Also where nothing may be installed.
+    let models = ["--list-models", "--json"];
+    let mut gateway = start_beside(&registry, &workspace, &models).await;
+    let mut agent = gateway.agent().await;
+    assert_eq!(agent.args, ["--acp"]);
+    agent.exit(1).await;
+    gateway.finish().await;
+
     // One that is written for Node is run by it.
     let agent = json!(fake_agent());
     let text = format!(
@@ -469,4 +477,35 @@ async fn a_folder_that_may_not_be_changed_is_installed() {
         all(&agents),
         [agents.join("x@1.0").join(target()).join("run")]
     );
+}
+
+#[tokio::test]
+async fn an_agent_goes_beside_what_was_left_half_done() {
+    let registry = Registry::new().await;
+    registry.builds("/agent", program(), json!({ "cmd": format!("agent{EXE}") }));
+    let workspace = Workspace::empty();
+    let broken = installed(&workspace);
+    std::fs::create_dir_all(broken.join("half")).unwrap();
+    for _ in 0..2 {
+        let mut gateway = registry.start(&workspace, &["--agent-info"]).await;
+        gateway.agent().await.exit(1).await;
+        gateway.finish().await;
+    }
+    assert_eq!(registry.files.asked("/agent"), 1);
+    let beside = broken.with_file_name(format!("{}-2", target()));
+    assert!(beside.join(format!("agent{EXE}")).is_file());
+    assert!(broken.join("half").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_warning_of_unzip_is_no_failure() {
+    let registry = Registry::new().await;
+    // It says that there is something in front.
+    let archive = [b"extra".to_vec(), zip()].concat();
+    registry.builds("/a.zip", archive, json!({ "cmd": "bin/agent" }));
+    let workspace = Workspace::empty();
+    let mut gateway = registry.start(&workspace, &["--agent-info"]).await;
+    gateway.agent().await.exit(1).await;
+    gateway.finish().await;
 }
