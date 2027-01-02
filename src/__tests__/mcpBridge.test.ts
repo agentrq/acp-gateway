@@ -3,7 +3,7 @@ import { PassThrough } from "node:stream";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { bridgeConfigFromEnv, bridgeMain, readSse, runBridge, type BridgeConfig } from "../mcpBridge.js";
+import { bridgeConfigFromEnv, endpointOf, bridgeMain, readSse, runBridge, type BridgeConfig } from "../mcpBridge.js";
 
 const enc = new TextEncoder();
 
@@ -390,10 +390,13 @@ describe("runBridge when an answer or a stream breaks off", () => {
     const short = await run(http, [list], (c) =>
       c.method === "POST"
         ? sseResponse(`id: 1\nretry: 1\ndata:\n\ndata: ${JSON.stringify(news)}\nid: 12`)
-        : sseResponse(`data: ${JSON.stringify(reply)}\n\n`),
+        : sseResponse(`id: 12\ndata: ${JSON.stringify(news)}\n\ndata: ${JSON.stringify(reply)}\n\n`),
     );
     expect(short.written).toEqual([news, reply]);
     expect(short.calls[1].headers["Last-Event-ID"]).toBe("1");
+    // With nothing to go on from, it is all there will be.
+    const only = await run(http, [list], () => sseResponse(`data: ${JSON.stringify(reply)}\nid: 1`));
+    expect(only.written).toEqual([reply]);
   });
 
   /** A server that takes calls with a 202, and answers as `listener` says. */
@@ -480,7 +483,7 @@ describe("runBridge when an answer or a stream breaks off", () => {
     }
   });
 
-  it("goes on for as long as the server gives signs of life", async () => {
+  it("goes on for as long as the server holds its streams open", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
       let gets = 0;
@@ -490,7 +493,6 @@ describe("runBridge when an answer or a stream breaks off", () => {
         const open = new ReadableStream({
           pull(ctl) {
             vi.setSystemTime(Date.now() + 700_000);
-            ctl.enqueue(enc.encode(": still at it\n"));
             ctl.close();
           },
         }, { highWaterMark: 0 });
@@ -937,35 +939,46 @@ describe("runBridge over the sse transport", () => {
     });
   });
 
-  it("sends messages to the host that is configured, and to no other", async () => {
+  it("sends what signs in only to the host that is configured", () => {
+    for (const [configured, named, url, trusted] of [
+      ["https://srv:5/sse?a=b#c", "/m?s=1", "https://srv:5/m?s=1", true],
+      ["https://srv:5/sse", "m", "https://srv:5/m", true],
+      ["https://srv:5/sse", "http://srv/m", "https://srv:5/m", true],
+      ["https://srv/sse", "https://srv:8/m", "https://srv:8/m", true],
+      ["http://srv/sse", "https://www.srv/m", "https://www.srv/m", true],
+      ["https://srv/sse", "http://www.srv/m", "http://www.srv/m", false],
+      ["https://srv/sse", "//other/m", "https://other/m", false],
+      ["http://localhost:8/sse", "http://0.0.0.0:8/m", "http://0.0.0.0:8/m", true],
+      ["https://localhost:8/sse", "http://127.0.0.1:9/m", "http://127.0.0.1:9/m", true],
+      ["http://[::1]:8/sse", "http://127.0.1.1:9/m", "http://127.0.1.1:9/m", true],
+      ["https://srv/sse", "http://127.0.0.1/m", "http://127.0.0.1/m", false],
+    ] as const) {
+      expect(endpointOf(configured, named), `${configured} ${named}`).toEqual({ url, trusted });
+    }
+  });
+
+  it("sends messages to another host without what signs in, and says so", async () => {
     const reply = { jsonrpc: "2.0", id: 2, result: {} };
-    const at = async (endpoint: string, url = "https://srv:5/sse?a=b#c", served = "") => {
-      let answer!: () => void;
-      const { calls, written } = await run({ ...sse, url }, [list], (c) => {
-        if (c.method === "POST") {
-          answer();
-          return new Response(null, { status: 202 });
-        }
-        const stream = new Response(
-          new ReadableStream({
-            start(ctl) {
-              ctl.enqueue(enc.encode(`event: endpoint\ndata: ${endpoint}\n\n`));
-              answer = () => ctl.enqueue(enc.encode(`data: ${JSON.stringify(reply)}\n\n`));
-            },
-          }),
-        );
-        return Object.defineProperty(stream, "url", { value: served });
-      });
-      return calls[1]?.url ?? written[0].error.message;
-    };
-    expect(await at("http://srv/m?s=1")).toBe("https://srv:5/m?s=1");
-    expect(await at("m")).toBe("https://srv:5/m");
-    // It may have led elsewhere itself, or know itself by another name.
-    expect(await at("https://srv/m", "http://srv/sse", "https://srv/sse")).toBe("https://srv/m");
-    expect(await at("/m", "http://srv/sse", "https://srv/sse")).toBe("https://srv/m");
-    expect(await at("/m", "https://srv/sse", "https://www.srv/sse")).toBe("https://www.srv/m");
-    expect(await at("http://127.0.0.1:9/m", "http://localhost:8/sse")).toBe("http://127.0.0.1:9/m");
-    expect(await at("//other/m")).toBe("Could not reach https://srv:5: the server wants messages sent to another host");
+    let answer!: () => void;
+    const { calls, written, logs } = await run({ ...sse, headers: { "X-Key": "k" } }, [list], (c) => {
+      if (c.method === "POST") {
+        answer();
+        return new Response(null, { status: 202 });
+      }
+      return new Response(
+        new ReadableStream({
+          start(ctl) {
+            ctl.enqueue(enc.encode("event: endpoint\ndata: http://other/m\n\n"));
+            answer = () => ctl.enqueue(enc.encode(`data: ${JSON.stringify(reply)}\n\n`));
+          },
+        }),
+      );
+    });
+    expect(calls[0].headers["X-Key"]).toBe("k");
+    expect(calls[1].url).toBe("http://other/m");
+    expect(calls[1].headers["X-Key"]).toBeUndefined();
+    expect(written).toEqual([reply]);
+    expect(logs.join()).toContain("without what signs in");
   });
 
   it("answers a call once, whatever becomes of its request after that", async () => {

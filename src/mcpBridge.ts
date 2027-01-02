@@ -70,6 +70,8 @@ const TRIES = 5;
 /** How long answers may take once the agent says no more: it may be gone. */
 const LAST_ANSWERS_MS = 300_000;
 
+/** A server that holds a stream open for this long is at it, though it says nothing. */
+const AT_IT_MS = 10_000;
 /** How long a server may go on saying that an answer is not there yet, with no sign that it comes. */
 const NOTHING_NEW_MS = 600_000;
 
@@ -85,8 +87,6 @@ export interface SseProgress {
   last?: string;
   /** How long the server wants to be left alone first, in ms. */
   retry?: number;
-  /** When anything last came, be it only a sign of life. */
-  heard?: number;
 }
 
 /** The URL as it may be shown: what signs in may be in any other part of it. */
@@ -98,26 +98,25 @@ function shownUrl(raw: string): string {
   }
 }
 
-const LOOPBACK = ["localhost", "127.0.0.1", "[::1]"];
+/** Whether a host name is this machine, as a server that runs here may call it. */
+const isHere = (host: string) => /^(localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1?\])$/.test(host);
 
 /**
- * Where the sse transport takes messages. They go with what signs in, so only
- * to the host that is configured or that it led to (`served`), and never in the
- * clear where one of them is not: a server behind a proxy may not know that.
+ * Where the sse transport takes messages, and whether what signs in may go
+ * there too: only to the host that is configured, and not in the clear where
+ * that is not. A server behind a proxy may not know that it is reached by https.
  */
-function endpointUrl(configured: string, served: string, named: string): string {
-  const known = [new URL(served), new URL(configured)];
-  const at = new URL(named, known[0]);
-  const same = (a: string, b: string) => a === b || (LOOPBACK.includes(a) && LOOPBACK.includes(b));
-  if (!known.some((url) => same(at.hostname, url.hostname))) {
-    throw new Error("the server wants messages sent to another host");
+export function endpointOf(configured: string, named: string): { url: string; trusted: boolean } {
+  const own = new URL(configured);
+  const at = new URL(named, own);
+  const bare = (host: string) => host.replace(/^www\./, "");
+  if (isHere(own.hostname) && isHere(at.hostname)) return { url: at.href, trusted: true };
+  if (own.protocol === "https:" && at.protocol !== "https:" && at.hostname === own.hostname) {
+    at.protocol = own.protocol;
+    at.port = own.port;
   }
-  const safe = known.find((url) => url.protocol === "https:");
-  if (safe && at.protocol !== "https:") {
-    at.protocol = "https:";
-    at.port = safe.port;
-  }
-  return at.href;
+  const safe = own.protocol !== "https:" || at.protocol === "https:";
+  return { url: at.href, trusted: safe && bare(at.hostname) === bare(own.hostname) };
 }
 
 /** The bridge's settings from its environment; a reason when they are unusable. */
@@ -185,7 +184,6 @@ export async function readSse(
     else if (field === "retry" && /^\d+$/.test(value)) progress.retry = Number(value);
   };
   for await (const chunk of body as unknown as AsyncIterable<Uint8Array>) {
-    if (chunk.length) progress.heard = Date.now();
     buffer += decoder.decode(chunk, { stream: true });
     let nl: number;
     while ((nl = buffer.search(/\r?\n/)) !== -1) {
@@ -195,8 +193,9 @@ export async function readSse(
     }
     if (enough) return;
   }
-  // An id may be cut short and still look like one.
-  if (buffer && !buffer.startsWith("id")) feed(buffer);
+  // An id may be cut short and still look like one: then the event has to come again.
+  if (!buffer.startsWith("id")) feed(buffer || ":");
+  else if (progress.last !== undefined) return;
   // This event had no end, so it may not be whole. If not, it has to come again.
   if (linesOf(data.join("\n")).length) dispatch();
 }
@@ -222,10 +221,13 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
     output = process.stdout,
     log = (line: string) => console.error(line),
   } = deps;
+  // Whether what signs in may go where messages go.
+  let trusted = true;
   const write = (line: string) => {
     output.write(line + "\n");
   };
   const headers = (extra: Record<string, string>): Record<string, string> => {
+    if (!trusted) return extra;
     const own = new Set(Object.keys(extra).map((name) => name.toLowerCase()));
     const given = Object.entries(cfg.headers).filter(([name]) => !own.has(name.toLowerCase()));
     const out: Record<string, string> = { ...Object.fromEntries(given), ...extra };
@@ -304,7 +306,8 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
         .then((res) => {
           if (!res.ok || !res.body) throw new Error(`the server answered ${res.status}`);
           return readSse(res.body, fromStream, (path) => {
-            postUrl = endpointUrl(cfg.url, res.url || cfg.url, path);
+            ({ url: postUrl, trusted } = endpointOf(cfg.url, path));
+            if (!trusted) log("[mcp-bridge] The server takes messages at another host: they go there without what signs in.");
             resolve();
           });
         })
@@ -322,11 +325,13 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
   // opened again, from where it was.
   const openListener = () => {
     listener?.abort();
-    listener = new AbortController();
-    const signal = AbortSignal.any([streams.signal, listener.signal]);
+    const mine = (listener = new AbortController());
+    const signal = AbortSignal.any([streams.signal, mine.signal]);
     listening = true;
     void listen(signal).then(
       () => {
+        // Another may have taken its place by now.
+        if (listener !== mine) return;
         listening = false;
         listener = undefined;
         nothingComes();
@@ -562,9 +567,9 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
       try {
         const more = await fetchImpl(cfg.url, { headers: headers(sessionHeaders(resuming(progress))) });
         if (more.ok && isSse(more)) {
+          const opened = Date.now();
           await read(more);
-          // A server that gives a sign of life is at it.
-          since = Math.max(since, progress.heard ?? 0);
+          if (Date.now() - opened >= AT_IT_MS) since = Date.now();
           if (!broke || progress.last !== last) tries = TRIES;
           if (progress.last !== last) since = Date.now();
         } else {
