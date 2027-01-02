@@ -25,33 +25,45 @@ function program() {
     );
   }
   try {
-    return require.resolve(`${own}/bin/acp-gateway${windows ? ".exe" : ""}`);
+    return require.resolve(`${own}/${file(machine)}`);
   } catch {
-    const again = forget()
-      ? "Start it again: npx fetches it anew then."
-      : "Install it again, and not from a node_modules folder of another machine.";
     fail(
-      `npm did not install ${own}, which has the program for this machine. ${again} ` +
+      `npm did not install ${own}, which has the program for this machine. ${remedy()} ` +
         "If that does not help, see whether npm is set to leave out optional packages.",
     );
   }
 }
 
+/** The program in the package for `platform`. */
+function file(platform) {
+  return `bin/acp-gateway${platform.startsWith("win32") ? ".exe" : ""}`;
+}
+
 /**
  * npm takes it for a success when it could not fetch the program, and npx would
- * never try again. Without its folder it does. Says whether that is gone. With a
- * program for another machine it stays: one that shares the folder may run it.
+ * never try again. Without its folder it does, so that is removed. With a program
+ * for another machine it stays: one that shares the folder may run it.
  */
-function forget() {
+function remedy() {
   const npx = /^(.*[\\/]_npx[\\/][^\\/]+)[\\/]node_modules[\\/]/.exec(__dirname);
+  if (!npx) return "Install it again, and not from a node_modules folder of another machine.";
   const scope = path.join(__dirname, "..", "..");
-  const packages = Object.keys(optionalDependencies).map((own) => own.split("/")[1]);
+  const another = Object.keys(optionalDependencies).some((own) => {
+    const platform = own.slice(name.length + 1);
+    const program = path.join(scope, own.split("/")[1], file(platform));
+    return platform !== machine && fs.existsSync(program);
+  });
+  if (another) {
+    return (
+      `${npx[1]} has the one for another kind of machine. If that still uses it, set npm_config_cache ` +
+      "to a folder of this machine's own. Otherwise delete it. Then start again."
+    );
+  }
   try {
-    if (!npx || packages.some((own) => fs.existsSync(path.join(scope, own)))) return false;
     fs.rmSync(npx[1], { recursive: true });
-    return true;
+    return "Start it again: npx fetches it anew then.";
   } catch {
-    return false;
+    return `Delete ${npx[1]} and start again.`;
   }
 }
 
@@ -105,14 +117,14 @@ function fail(why) {
   process.exit(1);
 }
 
-const file = program();
+const installed = program();
 const args = process.argv.slice(2);
 
 // The gateway takes the place of this process, which would only need memory.
 // Node cannot do that on Windows, nor before 22.15.
 if (!windows && process.execve) {
   try {
-    process.execve(file, [file, ...args], process.env);
+    process.execve(installed, [installed, ...args], process.env);
   } catch {
     // It starts beside this one then.
   }
@@ -155,4 +167,4 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
     if (!windows && !(signal === "SIGINT" && isatty(0))) child.kill(signal);
   });
 }
-run(windows ? [copied(file), file] : [file]);
+run(windows ? [copied(installed), installed] : [installed]);

@@ -142,7 +142,8 @@ fn npx_fetches_again_what_it_could_not_fetch() {
     std::fs::rename(folder.path().join("node_modules"), npx.join("node_modules")).unwrap();
     let scope = npx.join("node_modules").join("@agentrq");
     for platform in PLATFORMS {
-        std::fs::remove_dir_all(scope.join(format!("acp-gateway-{platform}"))).unwrap();
+        // npm makes the folders before it fills them, and may be cut off.
+        std::fs::remove_dir_all(scope.join(format!("acp-gateway-{platform}/bin"))).unwrap();
     }
     let start = scope.join("acp-gateway/bin/acp-gateway.js");
     let output = Command::new("node").arg(start).output().unwrap();
@@ -172,7 +173,7 @@ fn another_machines_program_is_left_alone() {
     let output = Command::new("node").args(["-e", &code]).output().unwrap();
     let why = told(&output);
     assert_eq!(output.status.code(), Some(1), "{why}");
-    assert!(why.contains("of another machine"), "{why}");
+    assert!(why.contains("npm_config_cache"), "{why}");
     assert!(start.exists());
 }
 
