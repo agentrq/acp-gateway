@@ -27,10 +27,11 @@
  * the agent keeps its tools without ever seeing the 404.
  */
 
+import { existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { setTimeout as pause } from "node:timers/promises";
 import type { Readable, Writable } from "node:stream";
-import { readTokenStore } from "./mcpOAuth.js";
+import { readTokenStoreStrictly, type StoredMcpAuth } from "./mcpOAuth.js";
 
 export const BRIDGE_FLAG = "--mcp-bridge";
 export const BRIDGE_ENV = {
@@ -69,8 +70,14 @@ const TRIES = 5;
 /** How long answers may take once the agent says no more: it may be gone. */
 const LAST_ANSWERS_MS = 300_000;
 
-/** Whether a server that answers this may say something else a little later. */
-const passing = (status: number) => status >= 500 || [401, 408, 429].includes(status);
+/** How long a server may go on saying that an answer is not there yet, with no sign that it comes. */
+const NOTHING_NEW_MS = 600_000;
+
+/**
+ * Whether a server that answers this may say something else a little later.
+ * 409 means that it has not noticed yet that the stream before was cut.
+ */
+const passing = (status: number) => status >= 500 || [401, 408, 409, 429].includes(status);
 
 /** What a stream said about going on with it. */
 export interface SseProgress {
@@ -164,7 +171,9 @@ export async function readSse(
     if (enough) return;
   }
   if (buffer) feed(buffer);
-  // This event had no end, so it may not be whole: it has to come again.
+  // This event had no end, so it may not be whole. One that can come again does;
+  // what comes after it is asked for otherwise.
+  if (id !== undefined && progress.last !== undefined) return;
   id = undefined;
   dispatch();
 }
@@ -196,8 +205,18 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
   const headers = (extra: Record<string, string>): Record<string, string> => {
     const out = { ...cfg.headers, ...extra };
     if (cfg.tokenStore) {
-      const stored = readTokenStore(cfg.tokenStore)[cfg.tokenKey ?? cfg.url] as { accessToken?: string } | undefined;
-      if (stored?.accessToken) out.Authorization = `Bearer ${stored.accessToken}`;
+      try {
+        const stored = readTokenStoreStrictly(cfg.tokenStore)[cfg.tokenKey ?? cfg.url] as Partial<StoredMcpAuth> | undefined;
+        if (!stored?.accessToken) {
+          // Someone signed out, unless the agent keeps the bridge from the file.
+          if (existsSync(cfg.tokenStore)) delete out.Authorization;
+        }
+        // One that ran out may only be there because the gateway could not save
+        // the next one, which it then gave the bridge itself.
+        else if (!out.Authorization || !(stored.expiresAt! <= Date.now())) out.Authorization = `Bearer ${stored.accessToken}`;
+      } catch {
+        // It is there again in a moment.
+      }
     }
     return out;
   };
@@ -217,7 +236,7 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
   let protocolVersion: string | undefined;
   const pending: Promise<void>[] = [];
   const streams = new AbortController();
-  // sse requests whose answer has not come down the event stream yet.
+  // Requests whose answer has not come yet, on whichever stream it comes.
   const awaiting = new Map<unknown, Promise<void>>();
   const answered = new Map<unknown, (failure?: string) => void>();
   /** Ends the wait for an answer; false when nobody waits for it any more. */
@@ -227,8 +246,9 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
     done?.(failure);
     return done !== undefined;
   };
-  // What the agent no longer wants an answer to.
-  const cancelled = new Set<unknown>();
+  // Requests the server took without an answer: it may come on the listener.
+  const later = new Set<unknown>();
+  let listening = false;
   const fromStream = (text: string) => {
     for (const line of linesOf(text)) {
       write(line);
@@ -272,7 +292,14 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
     listener?.abort();
     listener = new AbortController();
     const signal = AbortSignal.any([streams.signal, listener.signal]);
-    void listen(signal).catch(() => {});
+    listening = true;
+    void listen(signal).then(
+      () => {
+        listening = false;
+        for (const id of later) settle(id, `${shown} closed its event stream before it answered`);
+      },
+      () => {},
+    );
   };
   const listen = async (signal: AbortSignal) => {
     const progress: SseProgress = {};
@@ -384,30 +411,31 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
       return log("[mcp-bridge] Dropped a line that is not JSON.");
     }
     const ids = asked(msg);
-    if (msg.method === "notifications/cancelled") cancelled.add((msg.params as Json | undefined)?.requestId);
+    // The agent no longer wants that answer, nor to hear that there is none.
+    if (msg.method === "notifications/cancelled") settle((msg.params as Json | undefined)?.requestId);
     try {
       if (cfg.transport === "sse") await endpointReady;
     } catch (err) {
       return failed(ids, `Could not reach ${shown}: ${why(err)}`);
     }
-    if (cfg.transport === "sse") {
-      if (streamOver) return failed(ids, `Could not reach ${shown}: the server closed its event stream`);
-      for (const id of ids) {
-        awaiting.set(
-          id,
-          new Promise<void>((done) =>
-            answered.set(id, (failure) => {
-              if (failure) failed([id], failure);
-              done();
-            }),
-          ),
-        );
-      }
+    if (streamOver) return failed(ids, `Could not reach ${shown}: the server closed its event stream`);
+    const waiting = new Set(ids);
+    for (const id of ids) {
+      awaiting.set(
+        id,
+        new Promise<void>((done) =>
+          answered.set(id, (failure) => {
+            waiting.delete(id);
+            later.delete(id);
+            if (failure) failed([id], failure);
+            done();
+          }),
+        ),
+      );
     }
-    // On the sse transport the stream may have answered already, or its end did.
-    const unanswered = (id: unknown) => cfg.transport !== "sse" || settle(id);
+    // A stream may have answered already, or its end did.
     const refused = (reason: string) => {
-      const rest = ids.filter(unanswered);
+      const rest = [...waiting].filter((id) => settle(id));
       if (rest.length || !ids.length) failed(rest, reason);
     };
     if (cfg.transport === "http" && msg.method === "initialize") initLine = line;
@@ -437,18 +465,14 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
       // An error that does not say which call it answers (many servers write
       // `"id":null`) would leave the agent waiting for ever.
       for (const l of linesOf(text)) {
-        const at = ids.indexOf((JSON.parse(l) as Json).id);
-        if (at === -1) continue;
-        const [id] = ids.splice(at, 1);
-        if (unanswered(id)) write(l);
-        if (!ids.length) return;
+        const { id } = JSON.parse(l) as Json;
+        if (waiting.has(id) && settle(id)) write(l);
       }
       return refused(`${shown} answered HTTP ${res.status}${text ? `: ${text.slice(0, 200)}` : ""}`);
     }
     // On the sse transport every answer comes on the event stream.
     if (cfg.transport === "sse") return;
     if (msg.method === "notifications/initialized") openListener();
-    const waiting = new Set(ids);
     const onAnswer = (text: string) => {
       for (const l of linesOf(text)) {
         const parsed = JSON.parse(l) as Json;
@@ -456,7 +480,7 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
         if (msg.method === "initialize" && parsed.id === msg.id && typeof result?.protocolVersion === "string") {
           protocolVersion = result.protocolVersion;
         }
-        if (parsed.method === undefined) waiting.delete(parsed.id);
+        if (parsed.method === undefined) settle(parsed.id);
         write(l);
       }
       // A server may leave the stream open when it has answered.
@@ -475,11 +499,15 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
       }
     };
     await read(res);
+    if (res.status === 202 && listening) {
+      for (const id of waiting) later.add(id);
+      return;
+    }
     // A server may end a stream on purpose, and have the answer asked for.
     // Only what fails counts: a slow answer is asked for until it is there.
-    for (let tries = TRIES; progress.last !== undefined && tries > 0; ) {
-      for (const id of waiting) if (cancelled.has(id)) waiting.delete(id);
-      if (!waiting.size) break;
+    let since = Date.now();
+    for (let tries = TRIES; waiting.size && progress.last !== undefined && tries > 0; ) {
+      if (Date.now() - since > NOTHING_NEW_MS) break;
       const { last } = progress;
       await pause(Math.min(Math.max(progress.retry ?? SOON_MS, LEAST_MS), LATE_MS));
       tries--;
@@ -488,6 +516,7 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
         if (more.ok && isSse(more)) {
           await read(more);
           if (!broke || progress.last !== last) tries = TRIES;
+          if (progress.last !== last) since = Date.now();
         } else {
           await more.body?.cancel();
           if (!passing(more.status)) break;
@@ -496,8 +525,7 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
         broke = `: ${why(err)}`;
       }
     }
-    const rest = [...waiting].filter((id) => !cancelled.has(id));
-    if (rest.length) failed(rest, `${shown} broke off its answer${broke}`);
+    if (waiting.size) refused(`${shown} broke off its answer${broke}`);
   };
 
   // Messages go out as they come, except that nothing overtakes initialize:

@@ -182,8 +182,23 @@ describe("runBridge over streamable HTTP", () => {
     writeFileSync(store, JSON.stringify({ k1: { accessToken: "one" }, "http://srv/mcp": { accessToken: "url" } }));
     const ok = () => jsonResponse({ jsonrpc: "2.0", id: 2, result: {} });
     expect((await run({ ...http, tokenStore: store, tokenKey: "k1" }, [list], ok)).calls[0].headers.Authorization).toBe("Bearer one");
-    expect((await run({ ...http, tokenStore: store, tokenKey: "k2" }, [list], ok)).calls[0].headers.Authorization).toBe("Bearer t");
+    expect((await run({ ...http, tokenStore: store, tokenKey: "k2" }, [list], ok)).calls[0].headers.Authorization).toBeUndefined();
     expect((await run({ ...http, tokenStore: store }, [list], ok)).calls[0].headers.Authorization).toBe("Bearer url");
+  });
+
+  it("keeps the token it was given while the file cannot be read, or has only one that ran out", async () => {
+    const store = path.join(mkdtempSync(path.join(tmpdir(), "bridge-")), "tokens.json");
+    const ok = () => jsonResponse({ jsonrpc: "2.0", id: 2, result: {} });
+    const sent = async (text: string, headers = http.headers) => {
+      writeFileSync(store, text);
+      return (await run({ ...http, headers, tokenStore: store }, [list], ok)).calls[0].headers.Authorization;
+    };
+    const saved = (expiresAt: number) => JSON.stringify({ "http://srv/mcp": { accessToken: "saved", expiresAt } });
+    expect(await sent("{")).toBe("Bearer t");
+    expect(await sent("[]")).toBe("Bearer t");
+    expect(await sent(saved(1))).toBe("Bearer t");
+    expect(await sent(saved(1), {})).toBe("Bearer saved");
+    expect(await sent(saved(Date.now() + 60_000))).toBe("Bearer saved");
   });
 
   it("an answer with no content type is read as JSON, and an empty one is an error", async () => {
@@ -338,6 +353,64 @@ describe("runBridge when an answer or a stream breaks off", () => {
     } finally {
       vi.doUnmock("node:timers/promises");
     }
+  });
+
+  it("asks again when the server has not noticed the break, and not for ever", async () => {
+    let gets = 0;
+    const put = () => sseResponse("id: 1\nretry: 1\ndata:\n\n");
+    const { written } = await run(http, [list], (c) => {
+      if (c.method === "POST") return put();
+      return ++gets === 1 ? new Response("", { status: 409 }) : sseResponse(`data: ${JSON.stringify(reply)}\n\n`);
+    });
+    expect(written).toEqual([reply]);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const never = await run(http, [list], (c) => {
+        vi.setSystemTime(Date.now() + 400_000);
+        return c.method === "POST" ? put() : sseResponse("");
+      });
+      expect(never.written[0].error.message).toBe("http://srv broke off its answer");
+      expect(never.calls.filter((c) => c.method === "GET")).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("has a whole message that was cut off come once", async () => {
+    const news = { jsonrpc: "2.0", id: 9, method: "sampling/createMessage" };
+    const event = `id: 2\ndata: ${JSON.stringify(news)}\n`;
+    const { written } = await run(http, [list], (c) =>
+      c.method === "POST"
+        ? sseResponse(`id: 1\nretry: 1\ndata:\n\n${event}`)
+        : sseResponse(`${event}\ndata: ${JSON.stringify(reply)}\n\n`),
+    );
+    expect(written).toEqual([news, reply]);
+  });
+
+  /** A server that takes calls with a 202, and answers as `listener` says. */
+  const taking = async (listener: (line: string) => Response | Promise<Response>, lines: string[]) =>
+    run(http, lines, (c) => {
+      if (c.method === "GET") return listener(JSON.stringify(reply));
+      return new Response(null, { status: 202 });
+    });
+
+  it("waits for an answer that comes on the stream of what the server says on its own", async () => {
+    const late = (line: string) =>
+      new Response(
+        new ReadableStream({ start: (c) => void setTimeout(() => c.enqueue(enc.encode(`data: ${line}\n\n`)), 30) }),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    expect((await taking(late, [initialized, list])).written).toEqual([reply]);
+    const refuse = async () => {
+      await new Promise((r) => setTimeout(r, 30));
+      return new Response(null, { status: 405 });
+    };
+    const { written } = await taking(refuse, [initialized, list]);
+    expect(written).toHaveLength(1);
+    expect(written[0].error.message).toBe("http://srv closed its event stream before it answered");
+    // One that was cancelled is not waited for.
+    const cancel = JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 2 } });
+    expect((await taking(refuse, [initialized, list, cancel])).written).toEqual([]);
   });
 
   it("gives up on one the server no longer has, or never brings", async () => {

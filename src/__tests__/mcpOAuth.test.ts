@@ -22,6 +22,7 @@ import {
   parseWwwAuthenticate,
   probeMcpServer,
   readTokenStore,
+  readTokenStoreStrictly,
   refreshStored,
   registerClient,
   storedLogin,
@@ -831,14 +832,47 @@ describe("authorizeMcpServers", () => {
     });
 
     it("does not bring back a login that was signed out of meanwhile", async () => {
-      const { stop } = await start({ expiresAt: 62_000 }, async () => {
+      const { stop, token } = await start({ expiresAt: 62_000 }, async () => {
         writeTokenStore(store, {});
         return fresh();
       });
       await vi.advanceTimersByTimeAsync(5_000);
       expect(readTokenStore(store)).toEqual({});
-      expect(vi.getTimerCount()).toBe(0);
+      expect(token()).toBeUndefined();
       stop();
+    });
+
+    it("takes the token away when someone signs out, and takes the next sign-in", async () => {
+      const fetchImpl = vi.fn();
+      const { stop, token } = await start({}, fetchImpl);
+      expect(token()).toBe("Bearer at");
+      writeTokenStore(store, {});
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(token()).toBeUndefined();
+      writeTokenStore(store, at({}));
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(token()).toBe("Bearer at");
+      expect(fetchImpl).not.toHaveBeenCalled();
+      stop();
+    });
+
+    it("does not take a file that cannot be read for a sign-out", async () => {
+      const fetchImpl = vi.fn(async () => fresh());
+      const { stop, token } = await start({ expiresAt: 100_000 }, fetchImpl);
+      for (const text of ["{", "[]"]) {
+        writeFileSync(store, text);
+        await vi.advanceTimersByTimeAsync(45_000);
+        expect(token()).toBe("Bearer at");
+      }
+      expect(fetchImpl).not.toHaveBeenCalled();
+      writeTokenStore(store, at({ expiresAt: 100_000 }));
+      await vi.advanceTimersByTimeAsync(70_000);
+      expect(token()).toBe("Bearer fresh");
+      stop();
+      rmSync(store);
+      mkdirSync(store);
+      expect(() => readTokenStoreStrictly(store)).toThrow();
+      expect(readTokenStore(store)).toEqual({});
     });
 
     it("starts no timer once it was stopped while it refreshed", async () => {
@@ -854,7 +888,7 @@ describe("authorizeMcpServers", () => {
     });
   });
 
-  it("does not schedule a refresh it could not make, and stop cancels the one it did", async () => {
+  it("looks after every login, and stop ends that", async () => {
     vi.useFakeTimers();
     writeTokenStore(store, {
       "https://a/": entry({ expiresAt: 10_000_000 }),
@@ -863,7 +897,7 @@ describe("authorizeMcpServers", () => {
     });
     const configs: McpServerConfig[] = ["a", "b", "c"].map((n) => ({ name: n, type: "http", url: `https://${n}/` }));
     const stop = await authorizeMcpServers(configs, { storePath: store, fetch: vi.fn(), now: () => 0 });
-    expect(vi.getTimerCount()).toBe(1);
+    expect(vi.getTimerCount()).toBe(3);
     stop();
     expect(vi.getTimerCount()).toBe(0);
   });
