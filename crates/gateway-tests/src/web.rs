@@ -97,6 +97,12 @@ impl Asked {
         answer.send(&mut self.socket).await;
     }
 
+    /// Answers it with this text, and hangs up.
+    pub async fn send(mut self, text: &str) {
+        self.socket.write_all(text.as_bytes()).await.ok();
+        self.socket.shutdown().await.ok();
+    }
+
     /// Answers it with JSON.
     pub async fn say(self, json: Value) {
         let answer = Answer::new(200, &json.to_string());
