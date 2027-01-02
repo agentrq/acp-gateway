@@ -214,8 +214,8 @@ describe("agentInstall", () => {
 
     it("refuses a download that does not match", () => {
       expect(() =>
-        assertChecksum(agent, { archive: "https://x/y", cmd: "./d", sha256: "b".repeat(64) }, data),
-      ).toThrow(/Checksum mismatch for "demo-acp"/);
+        assertChecksum(agent, { archive: "https://x/y?key=secret", cmd: "./d", sha256: "b".repeat(64) }, data),
+      ).toThrow(/^Checksum mismatch for "demo-acp": the registry expects b+ but https:\/\/x\/y produced /);
     });
 
     it("has nothing to check when the registry publishes no checksum", () => {
