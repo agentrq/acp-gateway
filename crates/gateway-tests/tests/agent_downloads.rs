@@ -76,6 +76,8 @@ fn installed(workspace: &Workspace) -> PathBuf {
 /// Every file below `folder`.
 fn all(folder: &Path) -> Vec<PathBuf> {
     let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    // On Windows the npm package runs the gateway from there.
+    let entries = entries.filter(|entry| entry.file_name() != "programs");
     entries
         .flat_map(|entry| {
             if entry.path().is_dir() {
