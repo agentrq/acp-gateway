@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use aws_lc_rs::digest;
-use gateway_tests::{Answer, Files, Finished, Gateway, Workspace, fake_agent};
+use gateway_tests::{Answer, Files, Finished, Gateway, Server, Workspace, entry, fake_agent};
 use serde_json::{Value, json};
 
 const EXE: &str = std::env::consts::EXE_SUFFIX;
@@ -254,6 +254,25 @@ async fn one_without_a_checksum_takes_a_yes() {
     assert!(finished.stderr.contains(said), "{}", finished.stderr);
 }
 
+#[tokio::test]
+async fn a_bridged_agent_has_the_registrys_name_and_both_environments() {
+    let registry = Registry::new().await;
+    let build =
+        json!({ "cmd": format!("agent{EXE}"), "env": { "FROM": "registry", "KIND": "download" } });
+    registry.builds("/agent", program(), build);
+    let mut server = Server::start().await;
+    let mut agentrq = entry(&server);
+    agentrq["env"] = json!({ "FROM": "config", "KEY": "k" });
+    let workspace = Workspace::with(json!({ "agentrq-workspace": agentrq }));
+    let mut gateway = registry.start(&workspace, &[]).await;
+    let connection = server.welcome("c1").await;
+    assert_eq!(connection.header("x-agentrq-agent"), Some("x"));
+    let agent = gateway.agent().await;
+    // What the registry says of the agent goes before what is set for all.
+    let env = ["FROM", "KIND", "KEY"].map(|name| agent.env(name));
+    assert_eq!(env, [Some("registry"), Some("download"), Some("k")]);
+}
+
 /// Runs with this folder ahead of all others that have programs.
 #[cfg(unix)]
 async fn start_beside(registry: &Registry, workspace: &Workspace, args: &[&str]) -> Gateway {
@@ -287,18 +306,31 @@ async fn a_package_is_run_by_its_manager() {
         "uvx": { "package": "q" },
     }));
     let workspace = Workspace::empty();
-    // Asked where the package is, this one does not know.
+    // Asked where the package is, this one does not know. It writes down how
+    // and from where it was asked.
+    let asked = workspace.dir.join("asked");
     let npx = format!(
-        "[ \"$2\" = -p ] && exit ${{NOT_THERE:-0}}\nexec '{}' \"$@\"",
+        "[ \"$2\" = -p ] && echo \"$1 $3 $(pwd -P)\" >> '{}' && exit\nexec '{}' \"$@\"",
+        asked.display(),
         fake_agent()
     );
     script(&workspace, "npx", &npx);
-    let mut gateway = start_beside(&registry, &workspace, &["--agent-info"]).await;
-    let mut agent = gateway.agent().await;
-    assert_eq!(agent.args, ["-y", "@s/p@1", "--acp"]);
-    assert_eq!(agent.env("KIND"), Some("npm"));
-    agent.exit(1).await;
-    gateway.finish().await;
+    let was_asked = || {
+        let lines = std::fs::read_to_string(&asked).unwrap();
+        std::fs::remove_file(&asked).unwrap();
+        lines
+    };
+    // A person who asks for the models is about to run the agent.
+    for command in ["--agent-info", "--list-models"] {
+        let mut gateway = start_beside(&registry, &workspace, &[command]).await;
+        let mut agent = gateway.agent().await;
+        assert_eq!(agent.args, ["-y", "@s/p@1", "--acp"]);
+        assert_eq!(agent.env("KIND"), Some("npm"));
+        agent.exit(1).await;
+        gateway.finish().await;
+        let here = workspace.dir.display();
+        assert_eq!(was_asked(), format!("-y @s/p@1 {here}\n"));
+    }
 
     // What npx has already may be run where nothing may be installed.
     let models = ["--list-models", "--json"];
@@ -307,6 +339,11 @@ async fn a_package_is_run_by_its_manager() {
     assert_eq!(agent.args, ["--no", "@s/p@1", "--acp"]);
     agent.exit(1).await;
     gateway.finish().await;
+    // It is asked outside the project here, which may have a copy of its own.
+    let own = workspace.home().join("acp-gateway").join("agents");
+    let own = own.canonicalize().unwrap();
+    let line = format!("--no @s/p@1 {}\n", own.display());
+    assert_eq!(was_asked(), line.repeat(2));
     script(&workspace, "npx", "exit 1");
     let finished = start_beside(&registry, &workspace, &models)
         .await

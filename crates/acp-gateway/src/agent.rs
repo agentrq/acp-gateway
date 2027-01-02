@@ -591,6 +591,8 @@ mod tests {
         for (code, signal, routine) in [
             (Some(0), None, true),
             (None, Some("SIGTERM"), true),
+            (None, Some("SIGKILL"), true),
+            (None, Some("SIGINT"), true),
             (Some(1), None, false),
             (None, Some("SIGSEGV"), false),
         ] {

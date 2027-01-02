@@ -804,6 +804,7 @@ mod tests {
         let said = json!({ "authMethods": [
             { "id": "k", "type": "env_var", "vars": [null, { "name": "" }, { "label": "x" }, { "name": "A", "label": "" }] },
             { "id": "odd", "type": "new", "link": "" },
+            { "id": "odder", "link": 5 },
         ] });
         let all = methods(&said);
         assert_eq!(
@@ -814,5 +815,6 @@ mod tests {
             all[1].listing(),
             json!({ "id": "odd", "name": "", "description": "", "type": "agent" })
         );
+        assert_eq!(all[2].listing().get("link"), None);
     }
 }
