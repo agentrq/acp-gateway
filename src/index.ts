@@ -945,8 +945,7 @@ export async function resolveAgentCommand(
   explicitCommand: string[],
   fetchImpl: typeof fetch = fetch,
   npxCached: (pkg: string) => Promise<boolean> = npxHolds,
-  npxBin: (pkg: string, way: string) => Promise<string | undefined> = (pkg, way) =>
-    npxUnlinkedBin(pkg, spawn, undefined, undefined, way),
+  npxBin: (pkg: string, way: string) => Promise<string | undefined> = npxUnlinkedBin,
 ): Promise<{ command: string[]; env?: Record<string, string> }> {
   if (!options.agentId) return { command: explicitCommand };
 
@@ -1005,10 +1004,10 @@ export function packageName(pkgSpec: string): string {
  */
 export async function npxUnlinkedBin(
   pkgSpec: string,
+  way = "-y",
   run: typeof spawn = spawn,
   exists: (p: string) => boolean = existsSync,
   read: (p: string) => string = (p) => readFileSync(p, "utf8"),
-  way = "-y",
 ): Promise<string | undefined> {
   const target = spawnTarget("npx");
   const pathVar = await new Promise<string>((resolve) => {

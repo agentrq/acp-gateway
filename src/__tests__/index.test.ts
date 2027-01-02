@@ -2252,8 +2252,8 @@ describe("index", () => {
       const program = path.join(nm, "cline", "bin", "cline");
       const exists = (p: string) => p === program;
       const read = () => JSON.stringify({ bin: { cline: "bin/cline" } });
-      await expect(npxUnlinkedBin("cline@3.0.76", run, exists, read)).resolves.toBe(program);
-      await expect(npxUnlinkedBin("cline@3.0.76", run, exists, read, "--no")).resolves.toBe(program);
+      await expect(npxUnlinkedBin("cline@3.0.76", "-y", run, exists, read)).resolves.toBe(program);
+      await expect(npxUnlinkedBin("cline@3.0.76", "--no", run, exists, read)).resolves.toBe(program);
       expect(run.mock.calls.map(([, args, how]: any) => [args[0], how.cwd])).toEqual([["-y", undefined], ["--no", tmpdir()]]);
       expect(run.mock.calls[0][1]).toEqual(expect.arrayContaining(["-y", "-p", "cline@3.0.76", "--", "node"]));
     });
@@ -2268,7 +2268,7 @@ describe("index", () => {
       fs.writeFileSync(path.join(modules, "cline", "package.json"), JSON.stringify({ bin: { cline: "bin/cline" } }));
       fs.writeFileSync(path.join(modules, "cline", "bin", "cline"), "#!/usr/bin/env node\n");
       try {
-        await expect(npxUnlinkedBin("cline@3.0.76", npxPrinting(path.join(modules, ".bin")))).resolves.toBe(
+        await expect(npxUnlinkedBin("cline@3.0.76", "-y", npxPrinting(path.join(modules, ".bin")))).resolves.toBe(
           path.join(modules, "cline", "bin", "cline"),
         );
       } finally {
@@ -2279,7 +2279,7 @@ describe("index", () => {
     it("leaves a linked command alone", async () => {
       const exists = () => true;
       const read = () => JSON.stringify({ bin: "cli.js" });
-      await expect(npxUnlinkedBin("@scope/tool@1.0.0", npxPrinting(pathVar), exists, read)).resolves.toBeUndefined();
+      await expect(npxUnlinkedBin("@scope/tool@1.0.0", "-y", npxPrinting(pathVar), exists, read)).resolves.toBeUndefined();
     });
 
     it("reads a scoped package's single command under its own name", async () => {
@@ -2289,16 +2289,16 @@ describe("index", () => {
         expect(p).toBe(path.join(nm, "@scope", "tool", "package.json"));
         return JSON.stringify({ bin: { other: "dist/x.js" } });
       };
-      await expect(npxUnlinkedBin("@scope/tool@1.0.0", npxPrinting(pathVar), exists, read)).resolves.toBe(program);
+      await expect(npxUnlinkedBin("@scope/tool@1.0.0", "-y", npxPrinting(pathVar), exists, read)).resolves.toBe(program);
     });
 
     it("gives up when it cannot tell: no npx, no package.json, several commands, or no program", async () => {
       const none = () => false;
-      await expect(npxUnlinkedBin("x@1", npxPrinting(undefined, "error"), none, () => "{}")).resolves.toBeUndefined();
-      await expect(npxUnlinkedBin("x@1", npxPrinting(pathVar), none, () => { throw new Error("ENOENT"); })).resolves.toBeUndefined();
-      await expect(npxUnlinkedBin("x@1", npxPrinting(pathVar), none, () => JSON.stringify({ bin: { a: "a", b: "b" } }))).resolves.toBeUndefined();
-      await expect(npxUnlinkedBin("x@1", npxPrinting(pathVar), none, () => JSON.stringify({}))).resolves.toBeUndefined();
-      await expect(npxUnlinkedBin("x@1", npxPrinting(pathVar), none, () => JSON.stringify({ bin: "cli.js" }))).resolves.toBeUndefined();
+      await expect(npxUnlinkedBin("x@1", "-y", npxPrinting(undefined, "error"), none, () => "{}")).resolves.toBeUndefined();
+      await expect(npxUnlinkedBin("x@1", "-y", npxPrinting(pathVar), none, () => { throw new Error("ENOENT"); })).resolves.toBeUndefined();
+      await expect(npxUnlinkedBin("x@1", "-y", npxPrinting(pathVar), none, () => JSON.stringify({ bin: { a: "a", b: "b" } }))).resolves.toBeUndefined();
+      await expect(npxUnlinkedBin("x@1", "-y", npxPrinting(pathVar), none, () => JSON.stringify({}))).resolves.toBeUndefined();
+      await expect(npxUnlinkedBin("x@1", "-y", npxPrinting(pathVar), none, () => JSON.stringify({ bin: "cli.js" }))).resolves.toBeUndefined();
     });
 
     it("runs a Node program under this Node, and anything else as itself", () => {

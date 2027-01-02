@@ -12,8 +12,8 @@
 
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
-import { existsSync, renameSync, rmSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { existsSync, renameSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import * as path from "node:path";
 import { createDownloadProgress, type DownloadProgress } from "./progress.js";
@@ -440,9 +440,9 @@ async function removeFolder(dir: string): Promise<void> {
   );
 }
 
-async function isOlder(dir: string, ms: number): Promise<boolean> {
-  const changed = await stat(dir).catch(() => undefined);
-  return changed !== undefined && Date.now() - changed.mtimeMs > ms;
+function isOlder(dir: string, ms: number): boolean {
+  const about = statSync(dir, { throwIfNoEntry: false });
+  return about !== undefined && Date.now() - about.mtimeMs > ms;
 }
 
 /** Removes what gateways left that were killed while they installed something. */
@@ -450,7 +450,7 @@ export async function sweepStaging(cacheDir: string, target: PlatformTarget): Pr
   for (const agent of await readdir(cacheDir).catch(() => [])) {
     for (const name of await readdir(path.join(cacheDir, agent)).catch(() => [])) {
       const left = path.join(cacheDir, agent, name);
-      if (name.startsWith(`${target}.`) && (await isOlder(left, ABANDONED_MS))) await removeFolder(left);
+      if (name.startsWith(`${target}.`) && isOlder(left, ABANDONED_MS)) await removeFolder(left);
     }
   }
 }

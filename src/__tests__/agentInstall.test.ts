@@ -476,6 +476,7 @@ describe("agentInstall", () => {
       if (!name.endsWith(".new")) await utimes(at(name), before, before);
     }
     await writeFile(path.join(cacheDir, "a file"), "");
+    await sweepStaging(path.join(cacheDir, "missing"), "linux-x86_64");
     // One that cannot be removed is no failure.
     const stuck = at("darwin-aarch64.old");
     await writeFile(path.join(stuck, "file"), "");
