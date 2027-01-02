@@ -23,6 +23,7 @@ pub mod logins;
 pub mod mcp_bridge;
 pub mod mcp_login;
 pub mod models;
+mod names;
 mod npx;
 pub mod options;
 mod process;

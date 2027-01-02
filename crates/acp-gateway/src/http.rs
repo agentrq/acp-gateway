@@ -331,6 +331,7 @@ fn builder_with(
         // An address may hold what signs in, which is not for where it leads.
         .referer(false)
         .connect_timeout(connect)
+        .dns_resolver(std::sync::Arc::new(crate::names::Names))
         .tls_backend_preconfigured(tls))
 }
 

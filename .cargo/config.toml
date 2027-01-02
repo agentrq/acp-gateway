@@ -3,3 +3,7 @@
 # which takes 20 to 40 ms at every start. Without, it takes the system's and the
 # processor's, as other libraries do.
 AWS_LC_SYS_NO_JITTER_ENTROPY = "1"
+
+# A Windows without Visual C++'s runtime has to run it too.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

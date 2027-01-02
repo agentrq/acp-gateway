@@ -51,6 +51,9 @@ jobs:
           echo "GATEWAY_UNDER_TEST=$program" >> "$GITHUB_ENV"
           "$program" --help > help.txt
           grep -F "acp-gateway $ACP_GATEWAY_VERSION " help.txt
+          if [ "$RUNNER_OS" = Windows ] && grep -aqi 'vcruntime140.*\.dll' "$program"; then
+            echo "::error::The program needs Visual C++'s runtime"; exit 1
+          fi
       - run: cargo test --package gateway-tests --locked --no-fail-fast
       - uses: actions/upload-artifact@v7
         with:
