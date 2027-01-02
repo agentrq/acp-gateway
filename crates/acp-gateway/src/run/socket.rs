@@ -31,8 +31,9 @@ use crate::names;
 
 /// How long an address may take to answer before the next one is tried beside it.
 const NEXT_ADDRESS: Duration = Duration::from_millis(250);
-/// How long AgentRQ may take to close a connection that is over.
-const GOODBYE: Duration = Duration::from_secs(5);
+/// How long AgentRQ may take to close a connection that is over. Someone who
+/// ends the gateway while AgentRQ is away waits for this.
+const GOODBYE: Duration = Duration::from_secs(2);
 /// A frame AgentRQ may send: what fits in a line, and room for more.
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 /// What a proxy may answer before it connects.

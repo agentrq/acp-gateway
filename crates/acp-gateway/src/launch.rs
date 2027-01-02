@@ -119,6 +119,9 @@ fn along(path: &OsStr, command: &str, endings: &str) -> Option<PathBuf> {
 pub(crate) struct Owned {
     child: Child,
     asked: bool,
+    /// What ends it, with everything it started.
+    #[cfg(windows)]
+    killer: Option<std::process::Child>,
 }
 
 impl Owned {
@@ -126,6 +129,8 @@ impl Owned {
         Self {
             child,
             asked: false,
+            #[cfg(windows)]
+            killer: None,
         }
     }
 
@@ -136,7 +141,12 @@ impl Owned {
     pub(crate) fn end(&mut self) {
         // Once only: some agents take a second time for "at once".
         if !std::mem::replace(&mut self.asked, true) {
-            end(&mut self.child);
+            #[cfg(unix)]
+            end(&self.child);
+            #[cfg(windows)]
+            {
+                self.killer = end(&mut self.child);
+            }
         }
     }
 }
@@ -144,31 +154,43 @@ impl Owned {
 impl Drop for Owned {
     fn drop(&mut self) {
         self.end();
+        // The gateway may be about to exit, and a console that closes would
+        // take the killer along before it has done its work.
+        #[cfg(windows)]
+        if let Some(killer) = &mut self.killer {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while matches!(killer.try_wait(), Ok(None)) && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
     }
 }
 
-/// Asks a program to end, and on Windows everything it started as well: a batch
-/// file runs its program as a child, which would go on with nobody to talk to.
-fn end(child: &mut Child) {
-    #[cfg(unix)]
+/// Asks a program to end.
+#[cfg(unix)]
+fn end(child: &Child) {
     if let Some(process) = child
         .id()
         .and_then(|id| rustix::process::Pid::from_raw(id.try_into().ok()?))
     {
         let _gone = rustix::process::kill_process(process, rustix::process::Signal::TERM);
     }
-    #[cfg(windows)]
-    if let Some(id) = child.id() {
-        let ended = std::process::Command::new("taskkill")
-            .args(["/pid", &id.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        if ended.is_err() {
-            let _gone = child.start_kill();
-        }
+}
+
+/// Ends a program and everything it started: a batch file runs its program as
+/// a child, which would go on with nobody to talk to. Returns what does it.
+#[cfg(windows)]
+fn end(child: &mut Child) -> Option<std::process::Child> {
+    let killer = std::process::Command::new("taskkill")
+        .args(["/pid", &child.id()?.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if killer.is_err() {
+        let _gone = child.start_kill();
     }
+    killer.ok()
 }
 
 #[cfg(test)]
