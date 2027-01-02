@@ -6,7 +6,6 @@ USAGE
   The agent is either a command you supply after `--`, or an id from the ACP
   registry. Everything after `--` is passed to the agent untouched. Its ACP
   stream is piped to AgentRQ's ACP v1 endpoint, which speaks ACP itself.
-  Needs Node 22 or newer.
 
 AGENT
   --agent <registry-id>       Run an agent from the ACP registry, installing it

@@ -471,6 +471,8 @@ async fn tells_all_when_asked_to() {
         "[acp] Spawning agent for login: ",
         "starting up\n",
         "[acp] Connected to agent for login (protocol v1)",
+        "[auth] Agent offers these login methods:\n",
+        "[acp] Session update: available_commands_update",
         "[acp] Refusing permission request outside a task: rm",
         "[auth] Sign-in with \"Browser\" (browser) finished.",
         "[acp] Agent process for login check exited (code=0, signal=null)",
