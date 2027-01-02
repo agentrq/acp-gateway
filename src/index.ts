@@ -12,7 +12,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { Writable, Readable } from "node:stream";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import * as acp from "@agentclientprotocol/sdk";
@@ -36,7 +36,7 @@ import {
   type AuthConnection,
   type LoginOptions,
 } from "./auth.js";
-import { AgentNotInstalled, resolveAgentLaunch } from "./agentInstall.js";
+import { AgentNotInstalled, defaultCacheDir, resolveAgentLaunch } from "./agentInstall.js";
 import { describeAgentInfo } from "./agentInfo.js";
 import {
   availableKinds,
@@ -1014,7 +1014,7 @@ export async function npxUnlinkedBin(
     let out = "";
     const child = run(
       ...spawnArgsFor(target, [way, "-p", pkgSpec, "--", "node", "-e", "process.stdout.write(process.env.PATH || '')"]),
-      { stdio: ["ignore", "pipe", "ignore"], shell: needsShell(target), cwd: way === "--no" ? tmpdir() : undefined },
+      { stdio: ["ignore", "pipe", "ignore"], shell: needsShell(target), cwd: way === "--no" ? ownDir() : undefined },
     );
     child.stdout?.on("data", (chunk: Buffer) => (out += chunk.toString()));
     child.on("error", () => resolve(""));
@@ -1041,6 +1041,17 @@ export async function npxUnlinkedBin(
   return exists(program) ? program : undefined;
 }
 
+/** A folder of the gateway's own, or undefined where it cannot have one. */
+function ownDir(): string | undefined {
+  try {
+    const dir = path.resolve(defaultCacheDir());
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Whether npx already holds a package, asked of npm itself: `npx --no`
  * refuses, rather than installs, a package it does not have. Asked elsewhere,
@@ -1052,7 +1063,7 @@ export function npxHolds(pkg: string, run: typeof spawn = spawn): Promise<boolea
     const child = run(...spawnArgsFor(target, ["--no", "-p", pkg, "--", "node", "-e", ""]), {
       stdio: "ignore",
       shell: needsShell(target),
-      cwd: tmpdir(),
+      cwd: ownDir(),
     });
     child.on("error", () => resolve(false));
     child.on("exit", (code) => resolve(code === 0));
@@ -1143,7 +1154,10 @@ export function loadWorkspace(
  * finds nothing to connect to.
  */
 export function makeIsolatedDir(): { dir: string; remove: () => void } {
-  const dir = mkdtempSync(path.join(tmpdir(), "acp-gateway-list-models-"));
+  // Of this person alone, where the system has such a folder.
+  const own = process.platform === "win32" ? undefined : process.env.XDG_RUNTIME_DIR;
+  const parent = own && path.isAbsolute(own) && existsSync(own) ? own : tmpdir();
+  const dir = mkdtempSync(path.join(parent, "acp-gateway-list-models-"));
   return {
     dir,
     remove: () => {

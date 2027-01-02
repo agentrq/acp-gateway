@@ -162,6 +162,10 @@ describe("agentInstall", () => {
         path.join("/cache", "demo@1.2.3", "darwin-aarch64"),
       );
     });
+
+    it.each([["../x", "1"], ["x", "1/../y@3"], ["x", "1\\2"]])("refuses %s@%s, which leads elsewhere", (id, version) => {
+      expect(() => installDir("/cache", id, "darwin-aarch64", version)).toThrow(/no name for a folder/);
+    });
   });
 
   describe("resolveExecutable", () => {
@@ -473,10 +477,20 @@ describe("agentInstall", () => {
     const before = new Date(Date.now() - 48 * 60 * 60 * 1000);
     for (const name of ["linux-x86_64", "linux-x86_64.old", "linux-x86_64.new", "darwin-aarch64.old"]) {
       await mkdir(at(name), { recursive: true });
-      if (!name.endsWith(".new")) await utimes(at(name), before, before);
     }
+    const makeOld = async () => {
+      for (const name of ["linux-x86_64", "linux-x86_64.old", "darwin-aarch64.old"]) await utimes(at(name), before, before);
+    };
+    await makeOld();
     await writeFile(path.join(cacheDir, "a file"), "");
     await sweepStaging(path.join(cacheDir, "missing"), "linux-x86_64");
+    // One that may be listed and not entered is none of ours.
+    const closed = path.join(cacheDir, "closed");
+    await mkdir(path.join(closed, "linux-x86_64.old"), { recursive: true });
+    await chmod(closed, 0o444);
+    await sweepStaging(cacheDir, "linux-x86_64");
+    await chmod(closed, 0o755);
+    expect(existsSync(path.join(closed, "linux-x86_64.old"))).toBe(true);
     // One that cannot be removed is no failure.
     const stuck = at("darwin-aarch64.old");
     await writeFile(path.join(stuck, "file"), "");

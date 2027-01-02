@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { setVerbose } from "../log.js";
 import { Writable, Readable } from "node:stream";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
@@ -48,7 +48,7 @@ import {
   verifyLogin,
 } from "../index.js";
 import { AUTH_REQUIRED_CODE } from "../auth.js";
-import { AgentNotInstalled } from "../agentInstall.js";
+import { AgentNotInstalled, defaultCacheDir } from "../agentInstall.js";
 import type { McpServerConfig } from "../config.js";
 
 // Real emitters so the agent-process lifecycle handlers can be exercised.
@@ -1373,7 +1373,19 @@ describe("index", () => {
   });
 
   describe("makeIsolatedDir", () => {
+    afterEach(() => vi.unstubAllEnvs());
+
+    it("should make it where only this person may, if there is such a folder", () => {
+      const own = mkdtempSync(join(tmpdir(), "acp-gateway-own-"));
+      vi.stubEnv("XDG_RUNTIME_DIR", own);
+      const isolated = makeIsolatedDir();
+      expect(isolated.dir.startsWith(join(own, "acp-gateway-list-models-"))).toBe(true);
+      isolated.remove();
+      rmSync(own, { recursive: true });
+    });
+
     it("should make an empty directory and remove it again", () => {
+      vi.stubEnv("XDG_RUNTIME_DIR", "");
       const isolated = makeIsolatedDir();
 
       expect(existsSync(isolated.dir)).toBe(true);
@@ -2204,7 +2216,14 @@ describe("index", () => {
 
       await expect(npxHolds("@google/gemini-cli@0.58.0", run)).resolves.toBe(true);
       expect(run.mock.calls[0][1]).toEqual(["--no", "-p", "@google/gemini-cli@0.58.0", "--", "node", "-e", ""]);
-      expect(run.mock.calls[0][2]).toMatchObject({ stdio: "ignore", cwd: tmpdir() });
+      expect(run.mock.calls[0][2]).toMatchObject({ stdio: "ignore", cwd: defaultCacheDir() });
+
+      // Where it cannot have a folder of its own, it asks from here.
+      vi.stubEnv("XDG_CACHE_HOME", "/dev/null/none");
+      vi.stubEnv("LOCALAPPDATA", "/dev/null/none");
+      await npxHolds("x@1", run);
+      vi.unstubAllEnvs();
+      expect(run.mock.calls[1][2].cwd).toBeUndefined();
     });
 
     it("takes a refusal, or no npx at all, as not held", async () => {
@@ -2254,7 +2273,7 @@ describe("index", () => {
       const read = () => JSON.stringify({ bin: { cline: "bin/cline" } });
       await expect(npxUnlinkedBin("cline@3.0.76", "-y", run, exists, read)).resolves.toBe(program);
       await expect(npxUnlinkedBin("cline@3.0.76", "--no", run, exists, read)).resolves.toBe(program);
-      expect(run.mock.calls.map(([, args, how]: any) => [args[0], how.cwd])).toEqual([["-y", undefined], ["--no", tmpdir()]]);
+      expect(run.mock.calls.map(([, args, how]: any) => [args[0], how.cwd])).toEqual([["-y", undefined], ["--no", defaultCacheDir()]]);
       expect(run.mock.calls[0][1]).toEqual(expect.arrayContaining(["-y", "-p", "cline@3.0.76", "--", "node"]));
     });
 

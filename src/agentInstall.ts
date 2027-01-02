@@ -69,7 +69,9 @@ export function archiveKind(url: string): ArchiveKind {
 export function installDir(cacheDir: string, agentId: string, target: PlatformTarget, version: string): string {
   // The version is part of the path so a registry bump installs alongside the
   // old build rather than half-overwriting it.
-  return path.join(cacheDir, `${agentId}@${version}`, target);
+  const name = `${agentId}@${version}`;
+  if (/[\\/]/.test(name)) throw new Error(`The registry's name for "${agentId}" is no name for a folder.`);
+  return path.join(cacheDir, name, target);
 }
 
 /**
@@ -441,8 +443,12 @@ async function removeFolder(dir: string): Promise<void> {
 }
 
 function isOlder(dir: string, ms: number): boolean {
-  const about = statSync(dir, { throwIfNoEntry: false });
-  return about !== undefined && Date.now() - about.mtimeMs > ms;
+  try {
+    return Date.now() - statSync(dir).mtimeMs > ms;
+  } catch {
+    // Gone meanwhile, or not for us to see.
+    return false;
+  }
 }
 
 /** Removes what gateways left that were killed while they installed something. */
