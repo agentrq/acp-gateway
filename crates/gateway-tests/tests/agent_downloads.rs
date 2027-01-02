@@ -430,3 +430,43 @@ async fn a_download_that_is_stopped_leaves_nothing() {
     gateway.finish().await;
     assert_eq!(all(&workspace.home()), Vec::<PathBuf>::new());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_that_may_not_be_changed_is_installed() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let packed = Workspace::empty();
+    let folder = packed.dir.join("agent");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::copy(fake_agent(), folder.join("run")).unwrap();
+    let allow = |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode));
+    allow(0o555).unwrap();
+    let made = std::process::Command::new("tar")
+        .args(["-czf", "../a.tar", "."])
+        .current_dir(&folder)
+        .status();
+    allow(0o755).unwrap();
+    assert!(made.unwrap().success());
+    let archive = std::fs::read(packed.dir.join("a.tar")).unwrap();
+
+    let registry = Registry::new().await;
+    registry.builds("/a.tgz", archive, json!({ "cmd": "./run" }));
+    let workspace = Workspace::empty();
+    // From where it runs, as no shell would take it.
+    let args = [
+        "--agent-info",
+        "--agent",
+        "x",
+        "--registry-url",
+        &registry.url,
+    ];
+    let cache = [("XDG_CACHE_HOME", ".cache")];
+    let mut gateway = Gateway::start_with(&workspace, &args, &cache).await;
+    gateway.agent().await.exit(1).await;
+    gateway.finish().await;
+    let agents = workspace.dir.join(".cache/acp-gateway/agents");
+    assert_eq!(
+        all(&agents),
+        [agents.join("x@1.0").join(target()).join("run")]
+    );
+}

@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::json;
 use crate::launch::{Launch, Owned};
+use crate::process;
 
 /// Prints the `PATH` that npx gives a package's command.
 const PRINT_PATH: &str = "process.stdout.write(process.env.PATH || '')";
@@ -35,7 +36,6 @@ pub async fn unlinked(package: &str) -> Option<Vec<String>> {
 
 /// What npx prints, when it ends well.
 async fn run(args: &[&str]) -> Option<String> {
-    use tokio::io::AsyncReadExt as _;
     let npx = ["npx"].iter().chain(args);
     let launch = Launch {
         command: npx.map(|&word| word.to_owned()).collect(),
@@ -50,11 +50,9 @@ async fn run(args: &[&str]) -> Option<String> {
     let mut child = command.spawn().ok()?;
     let stdout = child.stdout.take();
     let mut child = Owned::new(child);
-    let mut printed = String::new();
-    if let Some(mut stdout) = stdout {
-        stdout.read_to_string(&mut printed).await.ok()?;
-    }
-    child.wait().await.ok()?.success().then_some(printed)
+    let (status, printed) = process::hear(stdout, child.wait()).await;
+    let printed = || String::from_utf8_lossy(&printed).into_owned();
+    status.ok()?.success().then(printed)
 }
 
 /// The package's name, without its version.

@@ -68,6 +68,30 @@ impl<S: AsyncRead + Unpin> Reader<S> {
     }
 }
 
+/// Waits for a program to exit, and returns what it said on `stream` until then.
+pub(crate) async fn hear(
+    stream: Option<impl AsyncRead + Unpin>,
+    exit: impl Future<Output = std::io::Result<ExitStatus>>,
+) -> (std::io::Result<ExitStatus>, Vec<u8>) {
+    let mut said = Vec::new();
+    let status = {
+        let listen = async {
+            if let Some(mut stream) = stream {
+                let _length = stream.read_to_end(&mut said).await;
+            }
+        };
+        tokio::pin!(listen, exit);
+        tokio::select! {
+            () = &mut listen => exit.await,
+            status = &mut exit => {
+                let _over = tokio::time::timeout(LAST_WORDS, listen).await;
+                status
+            }
+        }
+    };
+    (status, said)
+}
+
 impl Process {
     pub(crate) fn start(launch: &Launch) -> std::io::Result<Self> {
         let mut child = launch.start()?;

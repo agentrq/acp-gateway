@@ -162,6 +162,65 @@ async fn many_gateways_install_at_once() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_lock_nobody_holds_is_taken_away() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let in_temp = |name: &str| temp.path().join(name);
+    let (ready, folder, aside) = (in_temp("ready"), in_temp("folder"), in_temp("aside"));
+    for file in [ready.join("a"), folder.join("half")] {
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "").unwrap();
+    }
+    let lock = in_temp("folder.lock");
+    std::fs::create_dir(&lock).unwrap();
+    let failed = put(&ready, &folder, "a", &aside).await;
+    assert!(failed.is_err() && folder.join("half").exists());
+    age(&lock, Duration::from_secs(60));
+    put(&ready, &folder, "a", &aside).await.unwrap();
+    assert!(folder.join("a").exists() && !lock.exists());
+}
+
+/// Makes a folder look this old.
+#[cfg(unix)]
+fn age(folder: &Path, age: Duration) {
+    let folder = std::fs::File::open(folder).unwrap();
+    folder
+        .set_modified(std::time::SystemTime::now() - age)
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn what_was_left_is_removed_in_time() {
+    let cache = tempfile::TempDir::new().unwrap();
+    let at = |name: &str| cache.path().join("x@1").join(name);
+    for name in ["t", "t.old", "t.new", "t2.old"] {
+        std::fs::create_dir_all(at(name)).unwrap();
+        if name != "t.new" {
+            age(&at(name), ABANDONED * 2);
+        }
+    }
+    sweep(cache.path(), "t");
+    let left = ["t", "t.old", "t.new", "t2.old"].map(|name| at(name).exists());
+    assert_eq!(left, [true, false, true, true]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_tool_is_not_waited_for_once_it_is_gone() {
+    // What it started holds its stream open.
+    let started = Instant::now();
+    let why = run_tool(
+        Path::new("sh"),
+        &["-c", "echo no >&2; sleep 30 & exit 3"],
+        Path::new("/"),
+    );
+    let why = why.await.unwrap_err();
+    assert!(why.ends_with("(code=3): no"), "{why}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn a_tool_that_is_stopped_writes_nothing_more() {
     let temp = tempfile::TempDir::new().unwrap();
     let busy = ["-c", "trap '' TERM; while :; do echo >> busy; done"];

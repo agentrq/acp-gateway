@@ -15,12 +15,17 @@ use crate::endpoint::node_platform;
 use crate::http;
 use crate::log::{debug, say};
 use crate::npx;
+use crate::process;
 use crate::progress::Progress;
 use crate::registry::{Agent, Binary, Package, Registry};
 
 /// How long the folders may be in use: by another gateway that installs the
 /// same, and on Windows by a virus scanner that reads a file in one.
 const IN_USE: Duration = Duration::from_secs(if cfg!(windows) { 20 } else { 1 });
+/// How old a lock is that nobody holds any more: it is needed for two renames.
+const LOCKED: Duration = Duration::from_secs(10);
+/// How old a folder is that no gateway gets an agent ready in any more.
+const ABANDONED: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How an agent of the registry is started.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,9 +51,11 @@ pub struct Terms {
 
 /// Where downloaded agents are kept on this machine.
 pub fn cache() -> PathBuf {
-    cache_of(cfg!(windows), |name| {
+    let cache = cache_of(cfg!(windows), |name| {
         std::env::var_os(name).filter(|value| !value.is_empty())
-    })
+    });
+    // The agent may run in another folder than this does.
+    std::path::absolute(&cache).unwrap_or(cache)
 }
 
 fn cache_of(windows: bool, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
@@ -191,6 +198,7 @@ async fn download(
         "[registry] Downloading {id} {version} from {}",
         build.archive
     ));
+    sweep(&terms.cache, target);
     // Beside its place, so that one step puts it there, whole or not at all.
     let staging = Staging::new(&folder).map_err(|why| cannot_write(&folder, &why))?;
     let kind = Kind::of(&build.archive);
@@ -224,7 +232,7 @@ async fn download(
             build.cmd
         ));
     }
-    make_runnable(&staged).map_err(|why| cannot_write(&staged, &why))?;
+    make_runnable(&unpacked, &staged).map_err(|why| cannot_write(&staged, &why))?;
     put(&unpacked, &folder, &build.cmd, &staging.0.join("aside"))
         .await
         .map_err(|why| cannot_write(&folder, &why))?;
@@ -262,12 +270,10 @@ fn inside(folder: &Path, name: &str) -> Option<PathBuf> {
 struct Staging(PathBuf);
 
 impl Staging {
-    fn new(beside: &Path) -> std::io::Result<Self> {
+    fn new(place: &Path) -> std::io::Result<Self> {
         let mut random = [0; 8];
         let _ = aws_lc_rs::rand::fill(&mut random);
-        let mut name = beside.as_os_str().to_owned();
-        name.push(format!(".{:016x}", u64::from_ne_bytes(random)));
-        let folder = PathBuf::from(name);
+        let folder = beside(place, &format!("{:016x}", u64::from_ne_bytes(random)));
         std::fs::create_dir_all(&folder)?;
         Ok(Self(folder))
     }
@@ -415,12 +421,8 @@ async fn run_tool(tool: &Path, args: &[&str], folder: &Path) -> Result<(), Strin
         .map_err(cannot)?;
     let stderr = child.stderr.take();
     let mut child = Unpacking(child);
-    let mut said = Vec::new();
-    if let Some(mut stderr) = stderr {
-        use tokio::io::AsyncReadExt as _;
-        let _length = stderr.read_to_end(&mut said).await;
-    }
-    let status = child.0.wait().await.map_err(cannot)?;
+    let (status, said) = process::hear(stderr, child.0.wait()).await;
+    let status = status.map_err(cannot)?;
     if status.success() {
         return Ok(());
     }
@@ -433,17 +435,23 @@ async fn run_tool(tool: &Path, args: &[&str], folder: &Path) -> Result<(), Strin
     ))
 }
 
-/// Not every archive says that a program is one.
+/// Not every archive says that a program is one, and some say that nothing may
+/// be changed, which a folder that is to be moved must allow.
 #[cfg(unix)]
-fn make_runnable(program: &Path) -> std::io::Result<()> {
+fn make_runnable(folder: &Path, program: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755))
+    for path in [folder, program] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    // It counts as installed from when it is in its place, whatever happens to
+    // the machine then.
+    std::fs::File::open(program)?.sync_all()
 }
 
 /// Windows has nothing that says so.
 #[cfg(not(unix))]
 #[allow(clippy::unnecessary_wraps)]
-fn make_runnable(_program: &Path) -> std::io::Result<()> {
+fn make_runnable(_folder: &Path, _program: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -451,29 +459,60 @@ fn make_runnable(_program: &Path) -> std::io::Result<()> {
 /// its agent may run already: that one stays. What has no program is no agent,
 /// and goes to `aside`.
 async fn put(ready: &Path, folder: &Path, cmd: &str, aside: &Path) -> std::io::Result<()> {
-    let has_program = |folder: &Path| inside(folder, cmd).is_some_and(|program| program.exists());
+    let has_program = || inside(folder, cmd).is_some_and(|program| program.exists());
+    let lock = beside(folder, "lock");
     let until = Instant::now() + IN_USE;
     loop {
         let Err(why) = std::fs::rename(ready, folder) else {
             return Ok(());
         };
-        if has_program(folder) {
+        if has_program() {
             return Ok(());
         }
-        // Moved and looked at again, not deleted where it is: the other gateway
-        // may have put its agent there just now.
-        if std::fs::rename(folder, aside).is_ok() {
-            if has_program(aside) && std::fs::rename(aside, folder).is_ok() {
+        // One at a time: what is moved away must not be what another gateway
+        // has put there just now.
+        if std::fs::create_dir(&lock).is_ok() {
+            if folder.exists() && !has_program() {
+                let _moved = std::fs::rename(folder, aside);
+            }
+            let put = std::fs::rename(ready, folder).is_ok();
+            let _unlocked = std::fs::remove_dir(&lock);
+            if put || has_program() {
                 return Ok(());
             }
-            if std::fs::rename(ready, folder).is_ok() || has_program(folder) {
-                return Ok(());
-            }
+        } else if is_older(&lock, LOCKED) {
+            let _unlocked = std::fs::remove_dir(&lock);
         }
         if Instant::now() >= until {
             return Err(why);
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The path of `folder` with `.` and this after it.
+fn beside(folder: &Path, ending: &str) -> PathBuf {
+    let mut name = folder.as_os_str().to_owned();
+    name.push(".");
+    name.push(ending);
+    name.into()
+}
+
+fn is_older(folder: &Path, age: Duration) -> bool {
+    let changed = std::fs::metadata(folder).and_then(|about| about.modified());
+    changed.is_ok_and(|changed| changed.elapsed().is_ok_and(|elapsed| elapsed > age))
+}
+
+/// Removes what gateways left that were killed while they installed something.
+fn sweep(cache: &Path, target: &str) {
+    let entries = |folder: &Path| std::fs::read_dir(folder).into_iter().flatten().flatten();
+    for left in entries(cache).flat_map(|agent| entries(&agent.path())) {
+        let name = left.file_name();
+        let ending = name.to_str().and_then(|name| name.strip_prefix(target));
+        if ending.is_some_and(|ending| ending.starts_with('.')) && is_older(&left.path(), ABANDONED)
+        {
+            let _gone = std::fs::remove_dir_all(left.path());
+        }
     }
 }
 
