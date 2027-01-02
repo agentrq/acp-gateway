@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest;
 
-use crate::endpoint::node_platform;
+use crate::endpoint::{node_platform, shown};
 use crate::http;
 use crate::log::{debug, hex, say};
 use crate::npx;
@@ -189,7 +189,7 @@ async fn download(
 
     say(&format!(
         "[registry] Downloading {id} {version} from {}",
-        build.archive
+        shown(&build.archive)
     ));
     sweep(&terms.cache, target);
     // Beside its place, so that one step puts it there, whole or not at all.
@@ -207,7 +207,7 @@ async fn download(
             return Err(format!(
                 "Checksum mismatch for \"{id}\": the registry expects {} but {} produced {sum}. Refusing to run it.",
                 expected.to_ascii_lowercase(),
-                build.archive
+                shown(&build.archive)
             ));
         }
         Some(_) => {}
@@ -321,15 +321,16 @@ impl Kind {
 
 /// Downloads `url` to `file`, and returns its SHA-256.
 async fn fetch(url: &str, file: &Path, label: String) -> Result<String, String> {
+    let from = shown(url);
     let failed = |error: reqwest::Error| {
         format!(
-            "Failed to download {url}: {}",
+            "Failed to download {from}: {}",
             http::because(&error.without_url())
         )
     };
     let mut response = http::client()?.get(url).send().await.map_err(failed)?;
     if !response.status().is_success() {
-        return Err(format!("Failed to download {url}: {}", response.status()));
+        return Err(format!("Failed to download {from}: {}", response.status()));
     }
     let total = response.content_length();
     let mut progress = Progress::new(label);

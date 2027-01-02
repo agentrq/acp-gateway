@@ -6,6 +6,7 @@
     reason = "a test is written to be read"
 )]
 
+mod random;
 mod takeover;
 mod watching;
 
@@ -351,6 +352,10 @@ fn what_cannot_be_passed_on_is_dropped_aloud() {
     ] {
         assert!(bench.said.contains(said), "{said}");
     }
+    // Dropped or not, AgentRQ need not send it again.
+    bench.closes(1006, "");
+    bench.wait(1.0);
+    assert_eq!(bench.headers["X-AgentRQ-Resume"], "A:1");
 }
 
 #[test]
@@ -599,6 +604,30 @@ fn a_connection_that_cannot_be_asked_for_ends_the_gateway() {
             .contains("Cannot connect to wss://h/api/acp/v1: bad header")
     );
     assert!(bench.take_did().ends_with("close, kill, exit 1"));
+}
+
+#[test]
+fn what_of_the_address_signs_in_is_not_shown() {
+    let settings = Settings {
+        endpoint: "wss://h/acp?key=secret".into(),
+        ..settings()
+    };
+    let mut bench = Bench::with(settings, false);
+    bench.on(Event::Preflight(Err("refused".into())));
+    for status in [404, 502] {
+        fails_until_it_asks(&mut bench);
+        bench.answers_http(status, "");
+    }
+    bench.on(Event::Unusable("bad header".into()));
+    for shown in [
+        "cannot be reached at https://h/acp (refused)",
+        "https://h/acp answers HTTP 404",
+        "https://h/acp answers HTTP 502",
+        "Cannot connect to wss://h/acp: bad header",
+    ] {
+        assert!(bench.said.contains(shown), "{shown}: {}", bench.said);
+    }
+    assert!(!bench.said.contains("secret"), "{}", bench.said);
 }
 
 #[test]

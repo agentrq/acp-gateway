@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use crate::config::plain;
-use crate::endpoint::node_platform;
+use crate::endpoint::{node_platform, shown};
 use crate::http;
 use crate::json;
 use crate::log::debug;
@@ -96,21 +96,22 @@ pub fn host_target() -> Option<String> {
 impl Registry {
     /// Downloads the index.
     pub async fn fetch(url: &str) -> Result<Self, String> {
+        let shown = shown(url);
         let failed = |error: reqwest::Error| {
             format!(
-                "Failed to fetch the ACP registry from {url}: {}",
+                "Failed to fetch the ACP registry from {shown}: {}",
                 http::because(&error.without_url())
             )
         };
         let response = http::client()?.get(url).send().await.map_err(failed)?;
         if !response.status().is_success() {
             return Err(format!(
-                "Failed to fetch the ACP registry from {url}: {}",
+                "Failed to fetch the ACP registry from {shown}: {}",
                 response.status()
             ));
         }
         let body = response.text().await.map_err(failed)?;
-        Self::read(&body).ok_or_else(|| format!("{url} did not return an ACP registry index."))
+        Self::read(&body).ok_or_else(|| format!("{shown} did not return an ACP registry index."))
     }
 
     /// Reads an index. What makes no sense in it is left out by itself: an odd
@@ -424,7 +425,9 @@ pub(crate) mod tests {
         let url = serve("404 Not Found", "");
         let failed = format!("Failed to fetch the ACP registry from {url}: ");
         assert_eq!(
-            Registry::fetch(&url).await.unwrap_err(),
+            Registry::fetch(&format!("{url}?key=secret"))
+                .await
+                .unwrap_err(),
             format!("{failed}404 Not Found")
         );
         let url = serve("200 OK", "<html>");

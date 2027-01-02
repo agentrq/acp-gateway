@@ -29,6 +29,9 @@ pub fn endpoint(mcp_url: &str, given: Option<&str>) -> Option<String> {
         _ => return None,
     };
     url.set_scheme(scheme).ok()?;
+    // AgentRQ takes only the token.
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
     if given.is_some() {
         return Some(url.into());
     }
@@ -36,6 +39,25 @@ pub fn endpoint(mcp_url: &str, given: Option<&str>) -> Option<String> {
     url.set_query(None);
     url.set_fragment(None);
     Some(url.into())
+}
+
+/// An address as a message may show it: where it leads, without what may sign
+/// someone in. A password with a character of its own in it, such as a slash,
+/// makes another address of it: an @ that is left over says that nobody knows
+/// what is what.
+pub fn shown(address: &str) -> String {
+    let mut read = Url::parse(address).ok();
+    if let Some(url) = &mut read {
+        // It fails only for an address that can have neither.
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+    }
+    let whole = read.as_ref().map_or(address, Url::as_str);
+    let hostless = read.as_ref().is_some_and(|url| !url.has_host());
+    if hostless || whole.contains('@') {
+        return "the configured address".into();
+    }
+    whole.split(['?', '#']).next().unwrap_or_default().into()
 }
 
 /// The same endpoint over plain HTTP, to ask before connecting.
@@ -274,6 +296,38 @@ mod tests {
     }
 
     #[test]
+    fn an_address_is_shown_without_what_signs_in() {
+        let unsure = "the configured address";
+        for (url, expected) in [
+            ("https://w.example:8443/mcp", "https://w.example:8443/mcp"),
+            (
+                "https://me:pw@w.example/mcp?token=secret#x",
+                "https://w.example/mcp",
+            ),
+            (
+                "htps://me:pw@w.example/mcp?token=secret",
+                "htps://w.example/mcp",
+            ),
+            ("w.example/mcp?token=secret\nmore", "w.example/mcp"),
+            ("no url", "no url"),
+            ("", ""),
+            // Nothing tells where the password ends.
+            ("https://w.example/a@b", unsure),
+            ("https://me:123#w@w.example/mcp", unsure),
+            ("https://me:12/3@w.example", unsure),
+            ("https://to?ken@w.example", unsure),
+            ("mailto:me", unsure),
+            ("https://me:p/w@w.example", unsure),
+            ("https://me:p#w@w.example", unsure),
+            ("https://me:p?w@w.example", unsure),
+            ("me:pw@w.example", unsure),
+            ("//me:pw@w.example", unsure),
+        ] {
+            assert_eq!(shown(url), expected);
+        }
+    }
+
+    #[test]
     fn the_endpoint_is_on_the_workspaces_host() {
         for (mcp, acp) in [
             (
@@ -282,12 +336,14 @@ mod tests {
             ),
             ("https://host/mcp/workspace", "wss://host/api/acp/v1"),
             ("http://localhost:8080/", "ws://localhost:8080/api/acp/v1"),
+            ("https://me:pw@h/mcp", "wss://h/api/acp/v1"),
         ] {
             assert_eq!(endpoint(mcp, None).as_deref(), Some(acp));
         }
         for (given, acp) in [
             ("https://h/api?a", Some("wss://h/api?a")),
             ("http://h:1/x", Some("ws://h:1/x")),
+            ("https://me:pw@h/x?y", Some("wss://h/x?y")),
             ("localhost:8080", None),
             ("ftp://h/", None),
         ] {

@@ -13,7 +13,14 @@ async fn serve(answer: impl Fn(&str) -> (&'static str, String) + Send + 'static)
 async fn serve_by_body(
     answer: impl Fn(&str, &str) -> (&'static str, String) + Send + 'static,
 ) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    serve_at("127.0.0.1".parse().unwrap(), answer).await
+}
+
+async fn serve_at(
+    ip: std::net::IpAddr,
+    answer: impl Fn(&str, &str) -> (&'static str, String) + Send + 'static,
+) -> String {
+    let listener = TcpListener::bind((ip, 0)).await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
         loop {
@@ -470,6 +477,125 @@ async fn a_sign_in_the_sdk_does_not_go_to_is_explained() {
         why.starts_with(expected) && why.contains("10.0.0.1"),
         "{why}"
     );
+}
+
+/// The address of this machine in its network, if that is a private one.
+fn private_address() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    // Nothing is sent: it only chooses the way there.
+    socket.connect("192.0.2.1:9").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    matches!(ip, std::net::IpAddr::V4(ip) if ip.is_private()).then_some(ip)
+}
+
+#[tokio::test]
+async fn a_server_in_the_local_network_signs_in_at_its_neighbour() {
+    let Some(ip) = private_address() else {
+        return;
+    };
+    let name = Arc::new(std::sync::OnceLock::new());
+    let named = Arc::clone(&name);
+    let authorization = serve_at(ip, move |path, _| match path {
+        "/.well-known/oauth-authorization-server/a" => {
+            let said = json!({
+                "issuer": named.get().unwrap(),
+                "authorization_endpoint": "http://h/authorize",
+                "token_endpoint": "http://h/token",
+                "response_types_supported": ["code"],
+            });
+            ("200 OK", said.to_string())
+        }
+        _ => ("404 No", String::new()),
+    });
+    let authorization = format!("{}/a/", authorization.await);
+    name.set(authorization.clone()).unwrap();
+    // The first says nothing of itself, which is no reason to guess.
+    let silent = serve_at(ip, |_, _| ("404 No", String::new())).await;
+    let at = Arc::new(std::sync::OnceLock::new());
+    let known = Arc::clone(&at);
+    let url = serve_at(ip, move |path, _| match path {
+        "/mcp" => ("401 No", String::new()),
+        "/.well-known/oauth-protected-resource/mcp" => {
+            let at: &String = known.get().unwrap();
+            let said = json!({ "resource": at, "authorization_servers": [silent, authorization] });
+            ("200 OK", said.to_string())
+        }
+        _ => ("404 No", String::new()),
+    });
+    let server = web(&format!("{}/mcp", url.await));
+    at.set(server.url.clone().unwrap()).unwrap();
+    let folder = tempfile::TempDir::new().unwrap();
+    let time = Duration::from_secs(5);
+    let done = sign_in_within(&server, &kept(folder.path(), "x"), false, time).await;
+    // It was found and asked: what it lacks is what stops the sign-in.
+    let why = done.unwrap_err();
+    assert!(why.contains("no registration_endpoint"), "{why}");
+}
+
+#[test]
+fn only_a_server_in_the_local_network_has_neighbours() {
+    let named = |servers: &[&str]| AuthError::AuthorizationServersUnavailable {
+        resource_metadata_url: Url::parse("http://h/").unwrap(),
+        authorization_servers: servers.iter().map(ToString::to_string).collect(),
+    };
+    let found =
+        |server: &str, named: &AuthError| neighbours(&Url::parse(server).unwrap(), named).join(" ");
+    let servers = named(&[
+        "no url",
+        "ftp://10.0.0.1/",
+        "http://127.0.0.1/",
+        "http://localhost/",
+        "http://metadata.google.internal/",
+        "http://169.254.169.254/",
+        "https://w.example/",
+        "http://10.0.0.2:9/a/",
+        "http://[fd00::1]/",
+    ]);
+    for server in ["http://10.0.0.1/mcp", "https://[fd00::2]/mcp"] {
+        assert_eq!(
+            found(server, &servers),
+            "http://10.0.0.2:9/a/ http://[fd00::1]/"
+        );
+    }
+    for server in [
+        "https://w.example/mcp",
+        "https://93.184.216.34/mcp",
+        "http://localhost/mcp",
+    ] {
+        assert_eq!(found(server, &servers), "");
+    }
+    assert_eq!(
+        found("http://10.0.0.1/", &AuthError::NoAuthorizationSupport),
+        ""
+    );
+}
+
+#[tokio::test]
+async fn a_neighbour_goes_by_its_own_name() {
+    let courier = Courier::new(None).unwrap();
+    for (issuer, known) in [
+        (Value::Null, true),
+        (json!("http://other"), false),
+        (json!(5), false),
+    ] {
+        let said = json!({ "issuer": issuer, "authorization_endpoint": "http://h/a", "token_endpoint": "http://h/t" });
+        let server = always("200 OK", &said.to_string()).await;
+        assert_eq!(said_by(&server, &courier).await.is_some(), known, "{said}");
+    }
+    assert!(said_by("no url", &courier).await.is_none());
+}
+
+#[test]
+fn what_signs_in_is_not_in_what_went_wrong() {
+    let without = |why: &str, url: &str| without_secrets(why, &Url::parse(url).unwrap());
+    for (why, url, expected) in [
+        ("no https://h/a?k=s!", "https://h/a?k=s", "no https://h/a!"),
+        ("no https://u:p@h/x", "https://u:p@h/a", "no https://h/x"),
+        ("no https://u@h/x", "https://u@h/a", "no https://h/x"),
+        ("no me@h", "https://h/a", "no me@h"),
+    ] {
+        assert_eq!(without(why, url), expected);
+    }
 }
 
 #[tokio::test]

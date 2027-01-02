@@ -2,7 +2,7 @@
 //!
 //! `GATEWAY_UNDER_TEST` names the gateway, as in the tests. What to do is one of:
 //! `start ROUNDS`, `memory`, `speed`, `both`, `slow`, `freeze SECONDS`,
-//! `soak SECONDS SEED`. It ends with an error when a message is lost, comes
+//! `many TASKS`, `storm CUTS`, `soak SECONDS SEED`. It ends with an error when a message is lost, comes
 //! twice or comes out of order.
 //!
 //! Build it together with the fake agent, which cargo does not do by itself:
@@ -260,6 +260,91 @@ async fn freeze(seconds: u64) {
     println!("freeze: {seconds} s, all there {took:.1} s after it went on, nothing lost");
 }
 
+/// What the agent says in one of several sessions.
+fn said_in(session: u64, n: u64) -> Value {
+    let mut said = said(n, 500);
+    said["params"]["sessionId"] = json!(format!("s{session}"));
+    said
+}
+
+/// This many tasks work at once on one connection, which is lost halfway.
+async fn many(sessions: u64) {
+    const EACH: u64 = 200;
+    let (mut server, mut connection, _gateway, mut agent) = ready().await;
+    for session in 0..sessions {
+        open_session(&mut connection, &mut agent, &format!("s{session}")).await;
+    }
+    let mut requests = Vec::new();
+    for session in 0..sessions {
+        let name = format!("s{session}");
+        let params = turn(&format!("t{session}"), &format!("turn{session}"), &name);
+        connection
+            .request(json!(100 + session), "session/prompt", params)
+            .await;
+        requests.push(agent.expect("session/prompt").await);
+    }
+    let begin = Instant::now();
+    // `initialize` and each `session/new` were answered before.
+    let mut got = sessions + 1;
+    for n in 0..EACH {
+        for session in 0..sessions {
+            agent.say(said_in(session, n)).await;
+        }
+        for session in 0..sessions {
+            let message = connection.message().await;
+            assert_eq!(message["params"], said_in(session, n)["params"]);
+            got += 1;
+        }
+        connection.control(ack(got)).await;
+        if n == EACH / 2 {
+            connection.cut();
+            connection = server.connection().await;
+            let welcome = json!({ "agentrqBridge": "welcome", "connectionId": "c1", "resumed": true, "received": got });
+            connection.control(welcome).await;
+        }
+    }
+    for request in &requests {
+        agent
+            .answer(request, json!({ "stopReason": "end_turn" }))
+            .await;
+    }
+    for session in 0..sessions {
+        let answer = connection.message().await;
+        assert_eq!(
+            (&answer["id"], &answer["result"]["stopReason"]),
+            (&json!(100 + session), &json!("end_turn"))
+        );
+    }
+    let took = begin.elapsed().as_secs_f64();
+    println!(
+        "many: {sessions} tasks at once, {} messages in {took:.1} s with a lost connection, nothing lost",
+        EACH * sessions
+    );
+}
+
+/// The connection is lost this many times in a row, each time as soon as it is
+/// there, while the agent goes on.
+async fn storm(cuts: u64) {
+    let (mut server, mut connection, _gateway, mut agent) = ready().await;
+    open_session(&mut connection, &mut agent, "s1").await;
+    let begin = Instant::now();
+    let before = gateways()[0].megabytes;
+    for n in 0..cuts {
+        connection.cut();
+        agent.say(said(n, 2000)).await;
+        connection = server.connection().await;
+        let resume = connection.header("x-agentrq-resume").map(str::to_owned);
+        assert_eq!(resume.as_deref(), Some("c1:2"), "after {n} cuts");
+        let welcome = json!({ "agentrqBridge": "welcome", "connectionId": "c1", "resumed": true, "received": n + 2 });
+        connection.control(welcome).await;
+        assert_eq!(connection.message().await["params"]["n"], n);
+    }
+    let (took, after) = (begin.elapsed().as_secs_f64(), gateways()[0].megabytes);
+    println!(
+        "storm: {cuts} connections lost in a row in {took:.0} s, nothing lost; {before:.1} MB before, {after:.1} MB after"
+    );
+}
+
 /// Numbers that are the same for the same seed.
 struct Random(u64);
 impl Random {
@@ -459,10 +544,12 @@ async fn main() {
         Some("both") => both().await,
         Some("slow") => slow().await,
         Some("freeze") => freeze(number(1, 30)).await,
+        Some("many") => many(number(1, 50)).await,
+        Some("storm") => storm(number(1, 100)).await,
         Some("soak") => soak(number(1, 60), number(2, 1)).await,
         _ => {
             eprintln!(
-                "start ROUNDS | memory | speed | both | slow | freeze SECONDS | soak SECONDS SEED"
+                "start ROUNDS | memory | speed | both | slow | freeze SECONDS | many TASKS | storm CUTS | soak SECONDS SEED"
             );
             std::process::exit(2);
         }

@@ -175,6 +175,9 @@ describe("probeMcpServer", () => {
       new Promise<Response>((_r, reject) => init.signal!.addEventListener("abort", () => reject(new Error("aborted")))),
     );
     await expect(probeMcpServer({ name: "m", type: "http", url: "https://m/" }, hang as any, 5)).rejects.toThrow("aborted");
+    // fetch takes no address with a password in it, and quotes it.
+    const probe = probeMcpServer({ name: "m", type: "http", url: "https://me:pw@m/mcp?token=secret" });
+    await expect(probe).rejects.toThrow(/credentials: https:\/\/m\/mcp$/);
   });
 });
 
