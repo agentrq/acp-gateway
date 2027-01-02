@@ -87,12 +87,32 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           case "$version" in *-*) tag=next ;; *) tag=latest ;; esac
           node npm/pack.cjs "$version" programs packages
-          # The one that people install comes last, when all it needs is there.
-          for folder in linux-x64 linux-arm64 darwin-arm64 win32-x64 win32-arm64 main; do
-            name=$(node -p "require('./packages/$folder/package.json').name")
-            if npm view "$name@$version" version > /dev/null 2>&1; then
+          on_npm() { npm view "$1@$version" version --prefer-online 2> /dev/null | grep -qxF "$version"; }
+          name_of() { node -p "require('./packages/$1/package.json').name"; }
+          publish() {
+            name=$(name_of "$1")
+            if on_npm "$name"; then
               echo "$name@$version is on npm already."
             else
-              npm publish "./packages/$folder" --provenance --access public --tag "$tag"
+              npm publish "./packages/$1" --provenance --access public --tag "$tag"
             fi
+          }
+          programs="linux-x64 linux-arm64 darwin-arm64 win32-x64 win32-arm64"
+          for folder in $programs; do publish "$folder"; done
+          # npm takes minutes to hand out what it was given, and not in order.
+          # Who gets the main package without its program has one that does not
+          # start, and npx keeps it. So the main one waits for all the others.
+          for folder in $programs; do
+            name=$(name_of "$folder")
+            tries=0
+            until on_npm "$name"; do
+              tries=$((tries + 1))
+              if [ "$tries" -gt 90 ]; then
+                echo "::error::$name@$version is not on npm after 15 minutes. Run this job again later."
+                exit 1
+              fi
+              sleep 10
+            done
+            echo "$name@$version is there."
           done
+          publish main
