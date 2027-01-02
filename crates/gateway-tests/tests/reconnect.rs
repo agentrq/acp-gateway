@@ -437,6 +437,36 @@ async fn hands_the_running_turn_to_a_new_connection() {
 }
 
 #[tokio::test]
+async fn a_turn_of_over_16_mib_is_not_handed_over_but_cancelled() {
+    let (mut server, mut connection, _gateway, mut agent) = ready().await;
+    start_turn(&mut connection, &mut agent).await;
+    let long = chunk("s1", &"x".repeat(1024 * 1024));
+    for _ in 0..17 {
+        agent.say(long.clone()).await;
+        assert_eq!(connection.message().await, long);
+    }
+    connection.cut();
+    let mut connection = server.connection().await;
+    connection
+        .control(json!({ "agentrqBridge": "welcome", "connectionId": "c2", "resumed": false }))
+        .await;
+    assert_eq!(
+        connection.told("turn").await,
+        json!({ "agentrqBridge": "turn", "connectionId": "c1" }),
+        "it names no turn"
+    );
+    assert_eq!(
+        agent.expect("session/cancel").await["params"]["sessionId"],
+        "s1"
+    );
+    // What comes next is not disturbed by it.
+    connection
+        .request(json!(9), "session/new", json!({ "mcpServers": [] }))
+        .await;
+    agent.expect("session/new").await;
+}
+
+#[tokio::test]
 async fn a_turn_that_ended_meanwhile_is_handed_over_with_its_answer() {
     let (mut server, mut connection, _gateway, mut agent) = ready().await;
     let prompt = start_turn(&mut connection, &mut agent).await;

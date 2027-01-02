@@ -2,7 +2,7 @@
 //!
 //! `GATEWAY_UNDER_TEST` names the gateway, as in the tests. What to do is one of:
 //! `start ROUNDS`, `memory`, `speed`, `both`, `slow`, `freeze SECONDS`,
-//! `many TASKS`, `storm CUTS`, `soak SECONDS SEED`. It ends with an error when a message is lost, comes
+//! `many TASKS`, `storm CUTS`, `crash`, `soak SECONDS SEED`. It ends with an error when a message is lost, comes
 //! twice or comes out of order.
 //!
 //! Build it together with the fake agent, which cargo does not do by itself:
@@ -21,7 +21,7 @@ use std::collections::HashSet;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use common::{open_session, ready, turn};
+use common::{bridged, open_session, ready, turn};
 use gateway_tests::{Agent, Connection, Gateway, Server, Workspace};
 use serde_json::{Value, json};
 
@@ -345,6 +345,33 @@ async fn storm(cuts: u64) {
     );
 }
 
+/// The agent ends again and again, as soon as it is there.
+async fn crash() {
+    let (mut server, mut connection, mut gateway, mut agent) = bridged().await;
+    let begin = Instant::now();
+    for n in 1_u64.. {
+        agent.complain(&format!("crash {n}")).await;
+        agent.exit(3).await;
+        connection.told("exit").await;
+        println!("crash: {n} after {:.1} s", begin.elapsed().as_secs_f64());
+        if n == 5 {
+            break;
+        }
+        // It is started later each time.
+        pause((1 << n) - 1).await;
+        agent = gateway.agent().await;
+        connection = server.connection().await;
+        let welcome = json!({ "agentrqBridge": "welcome", "connectionId": format!("c{n}"), "resumed": false, "received": 0 });
+        connection.control(welcome).await;
+    }
+    let ended = gateway.finish().await;
+    println!(
+        "crash: the gateway ended with {:?}: {}",
+        ended.code,
+        ended.stderr.lines().last().unwrap_or_default()
+    );
+}
+
 /// Numbers that are the same for the same seed.
 struct Random(u64);
 impl Random {
@@ -546,10 +573,11 @@ async fn main() {
         Some("freeze") => freeze(number(1, 30)).await,
         Some("many") => many(number(1, 50)).await,
         Some("storm") => storm(number(1, 100)).await,
+        Some("crash") => crash().await,
         Some("soak") => soak(number(1, 60), number(2, 1)).await,
         _ => {
             eprintln!(
-                "start ROUNDS | memory | speed | both | slow | freeze SECONDS | many TASKS | storm CUTS | soak SECONDS SEED"
+                "start ROUNDS | memory | speed | both | slow | freeze SECONDS | many TASKS | storm CUTS | crash | soak SECONDS SEED"
             );
             std::process::exit(2);
         }
