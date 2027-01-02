@@ -12,9 +12,9 @@
 
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { chmod, cp, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { existsSync, renameSync, rmSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import * as path from "node:path";
 import { createDownloadProgress, type DownloadProgress } from "./progress.js";
 import {
@@ -28,6 +28,7 @@ import {
   type Registry,
   type RegistryAgent,
 } from "./registry.js";
+import { endWithGateway, whenGatewayEnds } from "./index.js";
 import { debug } from "./log.js";
 
 /**
@@ -68,7 +69,9 @@ export function archiveKind(url: string): ArchiveKind {
 export function installDir(cacheDir: string, agentId: string, target: PlatformTarget, version: string): string {
   // The version is part of the path so a registry bump installs alongside the
   // old build rather than half-overwriting it.
-  return path.join(cacheDir, `${agentId}@${version}`, target);
+  const name = `${agentId}@${version}`;
+  if (/[\\/]/.test(name)) throw new Error(`The registry's name for "${agentId}" is no name for a folder.`);
+  return path.join(cacheDir, name, target);
 }
 
 /**
@@ -220,6 +223,7 @@ export async function runExtractionTool(
   cwd: string,
 ): Promise<void> {
   const child = spawn(command, args, { cwd, stdio: ["ignore", "ignore", "pipe"] });
+  endWithGateway(child);
   let stderr = "";
   child.stderr?.on("data", (chunk: Buffer) => {
     stderr += chunk.toString();
@@ -235,7 +239,8 @@ export async function runExtractionTool(
       ),
     );
     child.on("exit", (code: number | null) => {
-      if (code === 0) return resolve();
+      // `unzip` has unpacked everything then, and only warns.
+      if (code === 0 || (code === 1 && command === "unzip")) return resolve();
       reject(new Error(`"${command}" failed to unpack the agent archive (code=${code}): ${stderr.trim()}`));
     });
   });
@@ -273,6 +278,9 @@ export async function extractArchive(
       await runExtractionTool("tar", ["-xf", archivePath], dir);
     }
   } finally {
+    // Some archives say that the folder may not be changed, which it must to
+    // lose the archive, and to be moved.
+    if (platform !== "win32") await chmod(dir, 0o755);
     await rm(archivePath, { force: true });
   }
 }
@@ -317,19 +325,20 @@ export async function installBinaryAgent({
   progress,
   install = true,
 }: InstallOptions): Promise<LaunchSpec> {
-  cacheDir ??= defaultCacheDir(platform);
+  // The tools that unpack it, and the agent, run in other folders than this.
+  cacheDir = path.resolve(cacheDir ?? defaultCacheDir(platform));
   const dir = installDir(cacheDir, agent.id, platformTarget, agent.version);
-  const executable = resolveExecutable(dir, target.cmd);
-  const spec: LaunchSpec = {
-    command: executable,
+  const launch = (command: string): LaunchSpec => ({
+    command,
     args: target.args ?? [],
     env: target.env,
     kind: "binary",
-  };
+  });
 
-  if (existsSync(executable)) {
+  const cached = installedProgram(dir, target.cmd);
+  if (cached) {
     debug(`[registry] Using cached ${agent.id} ${agent.version} from ${dir}`);
-    return spec;
+    return launch(cached);
   }
   if (!install) throw new AgentNotInstalled(agent.id);
 
@@ -346,40 +355,109 @@ export async function installBinaryAgent({
     );
   }
 
-  // Unpack somewhere temporary and move into place only once it succeeded, so
-  // a failed extraction never leaves a half-installed agent to be cached.
-  const staging = await mkdtemp(path.join(tmpdir(), `acp-gateway-${agent.id}-`));
+  // Unpack beside its place and move it there only once it is ready to run, so
+  // that whatever stops this never leaves a half-installed agent to be cached.
+  // Beside it, as a move from another disk is a copy, which can stop halfway.
+  await sweepStaging(cacheDir, platformTarget);
+  await mkdir(path.dirname(dir), { recursive: true });
+  const staging = await mkdtemp(`${dir}.`);
+  const done = whenGatewayEnds(() => {
+    try {
+      rmSync(staging, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    } catch {
+      // Something in it is still open, and the gateway has to go.
+    }
+  });
+  let program: string;
   try {
-    await extractArchive(data, archiveKind(target.archive), staging, target.cmd, platform);
-    const staged = resolveExecutable(staging, target.cmd);
+    const unpacked = path.join(staging, "agent");
+    await extractArchive(data, archiveKind(target.archive), unpacked, target.cmd, platform);
+    const staged = resolveExecutable(unpacked, target.cmd);
     if (!existsSync(staged)) {
       throw new Error(
         `The archive for "${agent.id}" does not contain "${target.cmd}" where the registry says it should.`,
       );
     }
-    await rm(dir, { recursive: true, force: true });
-    await mkdir(path.dirname(dir), { recursive: true });
-    await moveInto(staging, dir);
+    // Archive formats do not always carry the executable bit. Windows has no
+    // such bit — chmod there only toggles the read-only flag — so skip it.
+    if (platform !== "win32") await chmod(staged, 0o755);
+    program = await moveInto(unpacked, dir, target.cmd, platform === "win32" ? 20_000 : 0);
   } finally {
-    await rm(staging, { recursive: true, force: true });
-  }
-
-  // Archive formats do not always carry the executable bit. Windows has no
-  // such bit — chmod there only toggles the read-only flag — so skip it.
-  if (platform !== "win32") {
-    await chmod(executable, 0o755);
+    await removeFolder(staging);
+    done();
   }
   console.error(`[registry] Installed ${agent.id} ${agent.version} to ${dir}`);
-  return spec;
+  return launch(program);
 }
 
-/** Moves a staged install into the cache, copying across filesystems if needed. */
-export async function moveInto(from: string, to: string): Promise<void> {
+/** How old a folder is that no gateway gets an agent ready in any more. */
+const ABANDONED_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * The places an agent may be at. One after the first is only needed where what
+ * is there has no program, which an install that was stopped halfway left.
+ */
+const placesFor = (dir: string) => [dir, ...[2, 3, 4, 5, 6, 7, 8, 9].map((n) => `${dir}-${n}`)];
+
+/** The agent's program, if it is installed. */
+function installedProgram(dir: string, cmd: string): string | undefined {
+  return placesFor(dir)
+    .map((place) => resolveExecutable(place, cmd))
+    .find((program) => existsSync(program));
+}
+
+/**
+ * Moves a staged install to the first place in the cache that is free, and
+ * returns its program. What is there already is never touched: an agent may be
+ * running from it. Another gateway may have been faster, and then its program
+ * is the one.
+ *
+ * Tries again for `patienceMs`: Windows moves no folder while a virus scanner
+ * reads a file in it.
+ */
+export async function moveInto(from: string, to: string, cmd: string, patienceMs: number): Promise<string> {
+  const until = Date.now() + patienceMs;
+  for (;;) {
+    const earlier = installedProgram(to, cmd);
+    if (earlier) return earlier;
+    let failure: unknown = new Error(`Only broken installs are in ${path.dirname(to)}; delete them.`);
+    const free = placesFor(to).find((place) => !existsSync(place));
+    try {
+      // At once, so that nothing takes the folder away halfway through.
+      if (free) renameSync(from, free);
+    } catch (err) {
+      failure = err;
+    }
+    const program = installedProgram(to, cmd);
+    if (program) return program;
+    if (Date.now() >= until) throw failure;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+/** Removes a folder that is not needed. That it cannot be is no failure. */
+async function removeFolder(dir: string): Promise<void> {
+  await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch((err: Error) =>
+    debug(`[registry] Could not remove ${dir}: ${err.message}`),
+  );
+}
+
+function isOlder(dir: string, ms: number): boolean {
   try {
-    await rename(from, to);
+    return Date.now() - statSync(dir).mtimeMs > ms;
   } catch {
-    // rename() fails across devices — the temp dir is often a different mount.
-    await cp(from, to, { recursive: true });
+    // Gone meanwhile, or not for us to see.
+    return false;
+  }
+}
+
+/** Removes what gateways left that were killed while they installed something. */
+export async function sweepStaging(cacheDir: string, target: PlatformTarget): Promise<void> {
+  for (const agent of await readdir(cacheDir).catch(() => [])) {
+    for (const name of await readdir(path.join(cacheDir, agent)).catch(() => [])) {
+      const left = path.join(cacheDir, agent, name);
+      if (name.startsWith(`${target}.`) && isOlder(left, ABANDONED_MS)) await removeFolder(left);
+    }
   }
 }
 
