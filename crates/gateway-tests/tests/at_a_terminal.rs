@@ -535,6 +535,7 @@ async fn a_connected_agent_is_signed_in_at_the_terminal() {
     gateway
         .says("[acp-gateway] The agent needs a login AgentRQ cannot run; logging it in at this terminal.")
         .await;
+    assert!(!gateway.said().contains("Sign in."), "it is done here");
     agent.gone().await;
 
     let methods =
@@ -553,26 +554,6 @@ async fn a_connected_agent_is_signed_in_at_the_terminal() {
 
     // It goes on with an agent of its own, and does not ask twice.
     let connection = server.welcome("c2").await;
-    let mut agent = gateway.agent().await;
-    needs_sign_in(connection).await;
-    agent.gone().await;
-    let finished = gateway.finish().await;
-    assert_eq!(finished.code, Some(1));
-    assert!(
-        finished.stderr.contains("[acp-gateway] Sign in."),
-        "{}",
-        finished.stderr
-    );
-}
-
-/// The system would suspend it as soon as it asked, and the bridge with it.
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn a_bridge_in_the_background_asks_nothing() {
-    let mut server = Server::start_old().await;
-    let workspace = Workspace::of(&server);
-    let mut gateway = Gateway::at(At::Background, &workspace, &[]).await;
-    let connection = server.welcome("c1").await;
     let mut agent = gateway.agent().await;
     needs_sign_in(connection).await;
     agent.gone().await;
@@ -665,6 +646,74 @@ async fn a_connected_agents_browser_is_carried_back() {
     gateway.terminate().await;
     agent.gone().await;
     assert_eq!(gateway.finish().await.code, Some(0));
+}
+
+#[tokio::test]
+async fn a_sign_in_at_the_terminal_ends_the_question_for_a_browser() {
+    let (_, _, line) = redirect().await;
+    let (_server, mut connection, mut gateway, mut agent) = bridged().await;
+    connection.request(json!(1), "session/new", json!({})).await;
+    agent.expect("session/new").await;
+    agent.complain(&line).await;
+    gateway.says(PASTE).await;
+    takes_lines(&gateway, false).await;
+    needs_sign_in(connection).await;
+    agent.gone().await;
+    let methods = json!([{ "id": "a", "name": "A" }, { "id": "b", "name": "B" }]);
+    let mut agent = greet(&mut gateway, methods).await;
+    gateway.says("default 1]: ").await;
+    takes_lines(&gateway, false).await;
+    gateway.type_("2\r");
+    let request = agent.expect("authenticate").await;
+    assert_eq!(request["params"]["methodId"], "b");
+}
+
+#[tokio::test]
+async fn a_sign_in_gives_the_agent_before_it_time_to_go() {
+    for told_to_end in [false, true] {
+        let mut server = Server::start_old().await;
+        let workspace = Workspace::of(&server);
+        let mut gateway = Gateway::at_terminal_with_stubborn_agent(&workspace).await;
+        let connection = server.welcome("c1").await;
+        let _agent = gateway.agent().await;
+        needs_sign_in(connection).await;
+        gateway.says("logging it in at this terminal.").await;
+        let soon = std::time::Duration::from_millis(800);
+        let early = tokio::time::timeout(soon, gateway.agent()).await;
+        assert!(early.is_err(), "the last agent may hold what it needs");
+        if told_to_end {
+            gateway.terminate().await;
+            assert_eq!(gateway.finish().await.code, Some(0));
+        } else {
+            greet(&mut gateway, json!([])).await;
+        }
+    }
+}
+
+/// Such a gateway would be suspended, bridge and all, if it asked anything.
+#[tokio::test]
+async fn nobody_is_asked_while_it_runs_in_the_background() {
+    let mut server = Server::start_old().await;
+    let mut gateway = Gateway::at(At::Background, &Workspace::of(&server), &[]).await;
+    let mut connection = server.welcome("c1").await;
+    let mut agent = gateway.agent().await;
+    connection.request(json!(1), "session/new", json!({})).await;
+    agent.expect("session/new").await;
+    let (_, _, line) = redirect().await;
+    agent.complain(&line).await;
+    gateway
+        .says("no interactive terminal is attached; run `acp-gateway --login` to re-authenticate.")
+        .await;
+    needs_sign_in(connection).await;
+    agent.gone().await;
+    let finished = gateway.finish().await;
+    assert_eq!(finished.code, Some(1));
+    assert!(
+        finished.stderr.contains("[acp-gateway] Sign in."),
+        "{}",
+        finished.stderr
+    );
+    assert!(!finished.stderr.contains(PASTE), "{}", finished.stderr);
 }
 
 #[tokio::test]
