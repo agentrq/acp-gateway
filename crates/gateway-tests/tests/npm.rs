@@ -152,23 +152,31 @@ fn npx_fetches_again_what_it_could_not_fetch() {
     assert!(!npx.exists() && npx.parent().unwrap().exists());
 }
 
-/// npm moves a package away before it puts the next version there.
-#[cfg(windows)]
+/// npm moves a package away before it puts the next version there, which only
+/// Windows would refuse.
 #[test]
 fn a_gateway_that_runs_is_not_in_npms_way() {
     let folder = installed(std::fs::read(gateway_tests::fake_agent()).unwrap());
-    let mut running = start(&folder, "")
+    let test = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let as_if = if cfg!(windows) {
+        ""
+    } else {
+        "as('platform', 'win32')"
+    };
+    let mut running = start(&folder, as_if)
+        .env("FAKE_AGENT_ADDR", test.local_addr().unwrap().to_string())
         .stdin(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    std::thread::sleep(std::time::Duration::from_secs(3));
-    assert!(running.try_wait().unwrap().is_none());
+    let (connection, _) = test.accept().unwrap();
     let scope = folder.path().join("node_modules/@agentrq");
     for platform in PLATFORMS {
         let package = scope.join(format!("acp-gateway-{platform}"));
         std::fs::rename(&package, scope.join(format!(".{platform}"))).unwrap();
     }
+    assert!(running.try_wait().unwrap().is_none());
     drop(running.stdin.take());
+    drop(connection);
     running.wait().unwrap();
 }
 
