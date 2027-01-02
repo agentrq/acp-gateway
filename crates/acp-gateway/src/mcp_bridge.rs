@@ -528,11 +528,16 @@ impl Relay {
             (id.clone(), answer)
         };
         let mut answers: Answers = said.asks.iter().map(register).collect();
+        // What is asked from now on may be answered by the stream that this opens.
+        let expected = said.opened().then(|| self.expect_listener()).flatten();
         let done = if self.remote.transport == Transport::Sse {
             self.relay_to_stream(&said, &mut answers, on).await
         } else {
             self.relay_by_http(&said, &mut answers, on).await
         };
+        if let Some(expected) = expected {
+            self.stops_listening(expected);
+        }
         for id in &said.asks {
             held(&self.waiting).remove(id);
             held(&self.later).remove(id);
@@ -847,7 +852,7 @@ impl Relay {
     fn listen(self: &Arc<Self>) {
         let relay = Arc::clone(self);
         let session = self.session();
-        let mine = self.listeners.fetch_add(1, Ordering::SeqCst) + 1;
+        let mine = self.next_listener();
         self.listening.store(mine, Ordering::SeqCst);
         let listener = tokio::spawn(async move {
             let mut events = crate::sse::Events::default();
@@ -882,18 +887,31 @@ impl Relay {
                 tokio::time::sleep(wait.max(asked).min(LATE)).await;
                 wait = (wait * 2).min(LATE);
             }
-            // Another may have taken its place by now.
-            let order = Ordering::SeqCst;
-            if relay
-                .listening
-                .compare_exchange(mine, 0, order, order)
-                .is_ok()
-            {
-                relay.nothing_comes(Duration::ZERO);
-            }
+            relay.stops_listening(mine);
         });
         if let Some(before) = held(&self.listener).replace(listener) {
             before.abort();
+        }
+    }
+
+    fn next_listener(&self) -> usize {
+        self.listeners.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Counts as listening already, unless there is a listener.
+    fn expect_listener(&self) -> Option<usize> {
+        let (mine, order) = (self.next_listener(), Ordering::SeqCst);
+        let taken = self.listening.compare_exchange(0, mine, order, order);
+        taken.is_ok().then_some(mine)
+    }
+
+    /// Nothing comes from this listener any more. Another may have taken its
+    /// place by now.
+    fn stops_listening(&self, mine: usize) {
+        let order = Ordering::SeqCst;
+        let stopped = self.listening.compare_exchange(mine, 0, order, order);
+        if stopped.is_ok() {
+            self.nothing_comes(Duration::ZERO);
         }
     }
 

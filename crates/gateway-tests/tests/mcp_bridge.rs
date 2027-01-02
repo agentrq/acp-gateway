@@ -956,3 +956,31 @@ async fn an_answer_that_came_elsewhere_is_not_asked_for() {
     bridge.gateway.hang_up();
     assert_eq!(bridge.gateway.finish().await.code, Some(0));
 }
+
+#[tokio::test]
+async fn an_answer_may_wait_for_the_stream_that_is_not_open_yet() {
+    for opens in [true, false] {
+        let mut bridge = Bridge::start(&[]).await;
+        bridge.tell(opened()).await;
+        let ready = bridge.posted("notifications/initialized").await;
+        bridge.tell(call(1, "tools/list")).await;
+        let asked = bridge.posted("tools/list").await;
+        asked.answer(Answer::new(202, "")).await;
+        // The gateway has that before the next comes.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        if opens {
+            ready.answer(Answer::new(202, "")).await;
+            let listener = bridge.web.asked_for("GET", "/mcp?key=secret").await;
+            let mut stream = listener.stream(&[]).await;
+            stream.message(result(1, json!({}))).await;
+            assert_eq!(bridge.line().await, result(1, json!({})));
+        } else {
+            ready.answer(Answer::new(500, "")).await;
+            assert_eq!(bridge.line().await["error"]["code"], -32603);
+        }
+        bridge.gateway.hang_up();
+        let finished = bridge.gateway.finish().await;
+        let lines = finished.stdout.lines().count();
+        assert_eq!((finished.code, lines), (Some(0), 1));
+    }
+}
