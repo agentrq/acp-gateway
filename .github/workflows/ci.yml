@@ -17,18 +17,6 @@ env:
   CARGO_BUILD_WARNINGS: deny
 
 jobs:
-  typescript:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 'lts/*'
-          cache: npm
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm test
-
   lint:
     runs-on: ubuntu-latest
     steps:
@@ -38,8 +26,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked
 
-  # The same tests run on whatever GATEWAY_UNDER_TEST names; here, the
-  # TypeScript gateway, which the Rust one has to match.
+  # The gateway is tested as people get it: built for the platform, packed and
+  # installed by npm.
   behaviour:
     strategy:
       fail-fast: false
@@ -58,14 +46,9 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 'lts/*'
-          cache: npm
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@v2
-      - run: npm ci
-      - run: npm run build
       - run: cargo test --package acp-gateway --locked
-      - run: cargo test --package gateway-tests --locked --no-fail-fast
-      # The same for the Rust gateway, built and installed as people get it.
       - if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
       - run: rustup target add ${{ matrix.target }}

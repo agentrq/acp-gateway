@@ -367,8 +367,6 @@ async fn fails_when_the_agent_dies_at_once() {
     agent.expect("initialize").await;
     agent.exit(7).await;
     let finished = gateway.finish().await;
-    // The TypeScript gateway reports the exit or the closed connection,
-    // whichever it sees first.
     assert_eq!((finished.code, &*finished.stdout), (Some(1), ""));
     assert_ne!(finished.stderr, "");
 }
@@ -412,7 +410,7 @@ async fn refuses_what_it_has_nobody_to_ask() {
     agent
         .say(json!({ "jsonrpc": "2.0", "id": 8, "method": "fs/read_text_file", "params": params }))
         .await;
-    // No file is read for it. The TypeScript gateway answers with nothing.
+    // No file is read for it.
     let answer = agent.message().await;
     assert_eq!(
         (&answer["id"], &answer["result"]["content"]),
