@@ -189,7 +189,7 @@ async fn download(
 
     say(&format!(
         "[registry] Downloading {id} {version} from {}",
-        build.archive
+        shown(&build.archive)
     ));
     sweep(&terms.cache, target);
     // Beside its place, so that one step puts it there, whole or not at all.
@@ -207,7 +207,7 @@ async fn download(
             return Err(format!(
                 "Checksum mismatch for \"{id}\": the registry expects {} but {} produced {sum}. Refusing to run it.",
                 expected.to_ascii_lowercase(),
-                build.archive
+                shown(&build.archive)
             ));
         }
         Some(_) => {}

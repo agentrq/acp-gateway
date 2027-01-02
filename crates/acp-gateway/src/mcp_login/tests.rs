@@ -493,9 +493,12 @@ async fn a_server_in_the_local_network_signs_in_at_its_neighbour() {
     let Some(ip) = private_address() else {
         return;
     };
-    let authorization = serve_at(ip, |path, _| match path {
-        "/.well-known/oauth-authorization-server" => {
+    let name = Arc::new(std::sync::OnceLock::new());
+    let named = Arc::clone(&name);
+    let authorization = serve_at(ip, move |path, _| match path {
+        "/.well-known/oauth-authorization-server/a" => {
             let said = json!({
+                "issuer": named.get().unwrap(),
                 "authorization_endpoint": "http://h/authorize",
                 "token_endpoint": "http://h/token",
                 "response_types_supported": ["code"],
@@ -504,14 +507,17 @@ async fn a_server_in_the_local_network_signs_in_at_its_neighbour() {
         }
         _ => ("404 No", String::new()),
     });
-    let authorization = authorization.await;
+    let authorization = format!("{}/a/", authorization.await);
+    name.set(authorization.clone()).unwrap();
+    // The first says nothing of itself, which is no reason to guess.
+    let silent = serve_at(ip, |_, _| ("404 No", String::new())).await;
     let at = Arc::new(std::sync::OnceLock::new());
     let known = Arc::clone(&at);
     let url = serve_at(ip, move |path, _| match path {
         "/mcp" => ("401 No", String::new()),
         "/.well-known/oauth-protected-resource/mcp" => {
             let at: &String = known.get().unwrap();
-            let said = json!({ "resource": at, "authorization_servers": [authorization] });
+            let said = json!({ "resource": at, "authorization_servers": [silent, authorization] });
             ("200 OK", said.to_string())
         }
         _ => ("404 No", String::new()),
@@ -532,25 +538,64 @@ fn only_a_server_in_the_local_network_has_neighbours() {
         resource_metadata_url: Url::parse("http://h/").unwrap(),
         authorization_servers: servers.iter().map(ToString::to_string).collect(),
     };
-    let found = |server: &str, named: &AuthError, learned: &Learned| {
-        neighbour(&Url::parse(server).unwrap(), named, learned).map(String::from)
-    };
-    let (nothing, local) = (Learned::default(), "http://10.0.0.2:9/");
-    let mut asked = Learned::default();
-    asked.known.insert("http://10.0.0.2:9".into(), false);
-    let near = Some(local.to_owned());
-    let servers = named(&["no url", "ftp://10.0.0.1/", "http://127.0.0.1/", local]);
-    for server in ["http://10.0.0.1/mcp", "http://192.168.0.1/mcp"] {
-        assert_eq!(found(server, &servers, &nothing), near);
-        assert_eq!(found(server, &servers, &asked), None);
+    let found =
+        |server: &str, named: &AuthError| neighbours(&Url::parse(server).unwrap(), named).join(" ");
+    let servers = named(&[
+        "no url",
+        "ftp://10.0.0.1/",
+        "http://127.0.0.1/",
+        "http://localhost/",
+        "http://metadata.google.internal/",
+        "http://169.254.169.254/",
+        "https://w.example/",
+        "http://10.0.0.2:9/a/",
+        "http://[fd00::1]/",
+    ]);
+    for server in ["http://10.0.0.1/mcp", "https://[fd00::2]/mcp"] {
+        assert_eq!(
+            found(server, &servers),
+            "http://10.0.0.2:9/a/ http://[fd00::1]/"
+        );
     }
-    for server in ["https://w.example/mcp", "https://93.184.216.34/mcp"] {
-        assert_eq!(found(server, &servers, &nothing), None);
+    for server in [
+        "https://w.example/mcp",
+        "https://93.184.216.34/mcp",
+        "http://localhost/mcp",
+    ] {
+        assert_eq!(found(server, &servers), "");
     }
-    let link_local = named(&["http://169.254.169.254/"]);
-    assert_eq!(found("http://10.0.0.1/", &link_local, &nothing), None);
-    let other = AuthError::NoAuthorizationSupport;
-    assert_eq!(found("http://10.0.0.1/", &other, &nothing), None);
+    assert_eq!(
+        found("http://10.0.0.1/", &AuthError::NoAuthorizationSupport),
+        ""
+    );
+}
+
+#[tokio::test]
+async fn a_neighbour_goes_by_its_own_name() {
+    let courier = Courier::new(None).unwrap();
+    for (issuer, known) in [
+        (Value::Null, true),
+        (json!("http://other"), false),
+        (json!(5), false),
+    ] {
+        let said = json!({ "issuer": issuer, "authorization_endpoint": "http://h/a", "token_endpoint": "http://h/t" });
+        let server = always("200 OK", &said.to_string()).await;
+        assert_eq!(said_by(&server, &courier).await.is_some(), known, "{said}");
+    }
+    assert!(said_by("no url", &courier).await.is_none());
+}
+
+#[test]
+fn what_signs_in_is_not_in_what_went_wrong() {
+    let without = |why: &str, url: &str| without_secrets(why, &Url::parse(url).unwrap());
+    for (why, url, expected) in [
+        ("no https://h/a?k=s!", "https://h/a?k=s", "no https://h/a!"),
+        ("no https://u:p@h/x", "https://u:p@h/a", "no https://h/x"),
+        ("no https://u@h/x", "https://u@h/a", "no https://h/x"),
+        ("no me@h", "https://h/a", "no me@h"),
+    ] {
+        assert_eq!(without(why, url), expected);
+    }
 }
 
 #[tokio::test]

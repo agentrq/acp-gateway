@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use rmcp::transport::auth::{
     OAuthHttpClient, OAuthHttpClientError, OAuthHttpClientFuture, OAuthHttpRequest,
@@ -61,6 +62,17 @@ impl Courier {
         learn(&mut self.learned.lock().unwrap_or_else(PoisonError::into_inner));
     }
 
+    /// What is at `url`, if it is there and on that same host.
+    pub(crate) async fn read(&self, url: Url, time: Duration) -> Option<Vec<u8>> {
+        let request = self.within.get(url).timeout(time);
+        let request = request.header(http::header::ACCEPT, "application/json");
+        let answer = request.send().await.ok()?;
+        if !answer.status().is_success() {
+            return None;
+        }
+        body_of(answer).await.ok()
+    }
+
     async fn carry(
         &self,
         request: OAuthHttpRequest,
@@ -87,19 +99,10 @@ impl Courier {
         *request.timeout_mut() = timeout;
         // An address may hold what signs in.
         let failed = |error: reqwest::Error| because(&error.without_url());
-        let mut answer = client.execute(request).await.map_err(failed)?;
-        let mut body = Vec::new();
-        while let Some(chunk) = answer.chunk().await.map_err(failed)? {
-            if body.len() + chunk.len() > MAX_ANSWER {
-                return Err("the answer is too long".into());
-            }
-            body.extend_from_slice(&chunk);
-        }
-        if body.starts_with(BOM) {
-            body.drain(..BOM.len());
-        }
+        let answer = client.execute(request).await.map_err(failed)?;
         let mut status = answer.status();
         let mut headers = answer.headers().clone();
+        let mut body = body_of(answer).await?;
         if asks == What::Metadata {
             // It is somewhere else then: the SDK would look no further after some.
             if !status.is_success() {
@@ -165,6 +168,23 @@ impl OAuthHttpClient for Courier {
     fn execute(&self, request: OAuthHttpRequest) -> OAuthHttpClientFuture<'_> {
         Box::pin(self.carry(request))
     }
+}
+
+/// What an answer says, unless it is too long to be one.
+async fn body_of(mut answer: reqwest::Response) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    // An address may hold what signs in.
+    let failed = |error: reqwest::Error| because(&error.without_url());
+    while let Some(chunk) = answer.chunk().await.map_err(failed)? {
+        if body.len() + chunk.len() > MAX_ANSWER {
+            return Err("the answer is too long".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    if body.starts_with(BOM) {
+        body.drain(..BOM.len());
+    }
+    Ok(body)
 }
 
 /// What a request is for, which only its form tells.

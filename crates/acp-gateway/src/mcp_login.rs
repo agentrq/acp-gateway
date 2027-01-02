@@ -13,17 +13,18 @@ use futures_util::future::join_all;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, WWW_AUTHENTICATE};
 use rmcp::transport::auth::{
     AuthError, AuthorizationManager, AuthorizationMetadata, CredentialStore as _,
-    InMemoryCredentialStore, OAuthAddressPolicy, OAuthClientConfig, StoredCredentials,
+    InMemoryCredentialStore, OAuthClientConfig, StoredCredentials,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
-use url::Url;
+use url::{Host, Url};
 
 use crate::config::{McpServer, Transport};
 use crate::courier::{self, Courier, Learned};
+use crate::endpoint::shown;
 use crate::http::{because, client};
 use crate::log::{debug, say};
 use crate::logins::{self, Login, Place};
@@ -78,24 +79,33 @@ async fn sign_in_within(
         ));
         return Ok(());
     };
-    let failed = |error: AuthError| because(&error);
     let courier = Arc::new(Courier::new(None)?);
     let mut url = Url::parse(url).map_err(|error| error.to_string())?;
     url.set_fragment(None);
-    let mut manager = manager(url.clone(), &courier).await.map_err(failed)?;
+    let failed = |error: AuthError| without_secrets(&because(&error), &url);
+    let carrier = Arc::<Courier>::clone(&courier);
+    let manager = AuthorizationManager::new_with_oauth_http_client(url.clone(), carrier);
+    let mut manager = manager.await.map_err(failed)?;
+    // Not every server does all that is asked of it, and they were let in so far.
+    manager.set_allow_missing_issuer(true);
+    manager.set_allow_missing_response_issuer(true);
     let found = manager.resolve_metadata_from_challenge(Some(&challenge));
     let mut found = found.await.map(|found| found.metadata);
-    if let Err(error) = &found
-        && let Some(neighbour) = neighbour(&url, error, &courier.learned())
-        && let Ok(said) = said_by(neighbour, &courier).await
-    {
-        found = Ok(said);
+    if let Err(error) = &found {
+        let mut said = None;
+        for name in neighbours(&url, error) {
+            said = said_by(name, &courier).await;
+            if said.is_some() {
+                break;
+            }
+        }
+        found = said.ok_or(()).or(found);
     }
     let found = found.or_else(|error| usual_endpoints(&error, &courier.learned()).ok_or(error));
     let metadata = found.map_err(|error| {
         format!(
             "Could not find out how to sign in to \"{name}\": {}. A token in the server's headers in .mcp.json works without that.",
-            because(&error)
+            without_secrets(&because(&error), &url)
         )
     })?;
     if metadata.registration_endpoint.is_none() {
@@ -297,37 +307,65 @@ async fn wants_login(
     Ok(Some(challenges.collect::<Vec<_>>().join(", ")))
 }
 
-async fn manager(url: Url, courier: &Arc<Courier>) -> Result<AuthorizationManager, AuthError> {
-    let courier = Arc::<Courier>::clone(courier);
-    let mut manager = AuthorizationManager::new_with_oauth_http_client(url, courier).await?;
-    // Not every server does all that is asked of it, and they were let in so far.
-    manager.set_allow_missing_issuer(true);
-    manager.set_allow_missing_response_issuer(true);
-    Ok(manager)
+/// Whether it is at an address of a local network, by number: who chooses what
+/// a name stands for could lead the gateway elsewhere with it.
+fn is_private(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(ip)) => ip.is_private(),
+        Some(Host::Ipv6(ip)) => ip.is_unique_local(),
+        _ => false,
+    }
 }
 
-/// The authorization server that the SDK did not ask, as its address is a
-/// private one. That is right unless the MCP server is at such an address too.
-fn neighbour(server: &Url, error: &AuthError, learned: &Learned) -> Option<Url> {
-    let AuthError::AuthorizationServersUnavailable {
-        authorization_servers: servers,
-        ..
-    } = error
-    else {
-        return None;
+/// The authorization servers that the SDK does not go to, as their addresses
+/// are private ones. That is right unless the MCP server is at one itself.
+fn neighbours<'a>(server: &Url, error: &'a AuthError) -> Vec<&'a str> {
+    let servers = match error {
+        AuthError::AuthorizationServersUnavailable {
+            authorization_servers: servers,
+            ..
+        } if is_private(server) => servers.as_slice(),
+        _ => &[],
     };
-    let near = OAuthAddressPolicy::new(server);
-    let asked = |url: &Url| {
-        courier::origin(url.as_str()).is_some_and(|origin| learned.known.contains_key(&origin))
-    };
-    let mut servers = servers.iter().filter_map(|url| Url::parse(url).ok());
-    servers.find(|url| url.scheme().starts_with("http") && near.allows_url(url) && !asked(url))
+    let servers = servers.iter().map(String::as_str);
+    let near = servers.filter(|url| {
+        Url::parse(url).is_ok_and(|url| url.scheme().starts_with("http") && is_private(&url))
+    });
+    near.collect()
 }
 
-/// What an authorization server says of itself.
-async fn said_by(server: Url, courier: &Arc<Courier>) -> Result<AuthorizationMetadata, AuthError> {
-    let found = manager(server, courier).await?.resolve_metadata().await?;
-    Ok(found.metadata)
+/// What a neighbour says of itself, if it goes by the name that it was given.
+async fn said_by(name: &str, courier: &Courier) -> Option<AuthorizationMetadata> {
+    let origin = courier::origin(name)?;
+    let url = Url::parse(name).ok()?;
+    let path = url.path().trim_end_matches('/');
+    for place in [
+        format!("{origin}/.well-known/oauth-authorization-server{path}"),
+        format!("{origin}/.well-known/openid-configuration{path}"),
+        format!("{origin}{path}/.well-known/openid-configuration"),
+    ] {
+        let Ok(place) = Url::parse(&place) else {
+            continue;
+        };
+        let said = courier.read(place, ASKING).await.unwrap_or_default();
+        let said: Option<AuthorizationMetadata> = serde_json::from_slice(&said).ok();
+        let same = |issuer: &String| issuer.trim_end_matches('/') == name.trim_end_matches('/');
+        if let Some(said) = said.filter(|said| said.issuer.as_ref().is_none_or(same)) {
+            return Some(said);
+        }
+    }
+    None
+}
+
+/// What went wrong, without what signs in at `url`, which the SDK may quote.
+fn without_secrets(why: &str, url: &Url) -> String {
+    let why = why.replace(url.as_str(), &shown(url.as_str()));
+    let (user, password) = (url.username(), url.password());
+    let signs_in = password.map_or_else(|| format!("{user}@"), |word| format!("{user}:{word}@"));
+    if signs_in == "@" {
+        return why;
+    }
+    why.replace(&signs_in, "")
 }
 
 /// Where an authorization server that says nothing of itself usually is asked:
