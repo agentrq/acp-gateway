@@ -11,6 +11,8 @@
  * See https://github.com/agentclientprotocol/registry
  */
 
+import { hidingAddress, shownAddress } from "./address.js";
+
 /** The registry index, as published by the ACP project. */
 export const DEFAULT_REGISTRY_URL =
   "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
@@ -95,7 +97,7 @@ export function hostPlatformTarget(
 function assertRegistry(value: unknown, url: string): asserts value is Registry {
   const agents = (value as { agents?: unknown } | null)?.agents;
   if (!Array.isArray(agents)) {
-    throw new Error(`${url} did not return an ACP registry index.`);
+    throw new Error(`${shownAddress(url)} did not return an ACP registry index.`);
   }
 }
 
@@ -109,9 +111,11 @@ export async function fetchRegistry(
   url: string = DEFAULT_REGISTRY_URL,
   fetchImpl: typeof fetch = fetch,
 ): Promise<Registry> {
-  const response = await fetchImpl(url);
+  const response = await fetchImpl(url).catch((err: unknown) => {
+    throw hidingAddress(err, url);
+  });
   if (!response.ok) {
-    throw new Error(`Failed to fetch the ACP registry from ${url}: ${response.status} ${response.statusText}`);
+    throw new Error(`Failed to fetch the ACP registry from ${shownAddress(url)}: ${response.status} ${response.statusText}`);
   }
   const body = await response.json();
   assertRegistry(body, url);

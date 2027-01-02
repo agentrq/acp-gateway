@@ -105,6 +105,14 @@ describe("registry", () => {
       expect(fetchImpl).toHaveBeenCalledWith("http://localhost:9000/registry.json");
     });
 
+    it("does not show what signs in at the registry", async () => {
+      await expect(fetchRegistry("https://me:pw@r.example/index.json?key=secret")).rejects.toThrow(/credentials: https:\/\/r\.example\/index\.json$/);
+      const fetchImpl = vi.fn(async () => ({ ok: false, status: 403, statusText: "No" }));
+      await expect(fetchRegistry("https://r.example/index.json?key=secret", fetchImpl as any)).rejects.toThrow(
+        "registry from https://r.example/index.json: 403 No",
+      );
+    });
+
     it("reports a failed request", async () => {
       const fetchImpl = vi
         .fn()

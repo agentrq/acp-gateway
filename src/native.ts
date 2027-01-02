@@ -53,6 +53,7 @@ import {
   type RpcShape,
   type SessionInfo,
 } from "./nativeFrames.js";
+import { shownAddress, withoutAddress } from "./address.js";
 import {
   findLoopbackRedirect,
   relayLoopbackRedirect,
@@ -518,6 +519,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
   // the socket's to go on trying.
   const preflight = async (): Promise<boolean> => {
     const url = preflightUrl(o.endpoint);
+    const shown = shownAddress(url);
     let res: Response;
     try {
       res = await fetchImpl(url, {
@@ -529,13 +531,13 @@ export async function runNative(o: NativeOptions): Promise<void> {
       noAccess = undefined;
       getPassed = false;
       const cause = (err as { cause?: { code?: string } }).cause?.code;
-      const why = cause ?? (err instanceof Error ? err.message : String(err));
-      if (!stopped) sayOutage(`unreachable ${why}`, `AgentRQ cannot be reached at ${url} (${why})`);
+      const why = cause ?? withoutAddress(err instanceof Error ? err.message : String(err), url);
+      if (!stopped) sayOutage(`unreachable ${why}`, `AgentRQ cannot be reached at ${shown} (${why})`);
       return true;
     }
     const body = await res.text().catch(() => "");
     if (stopped) return false;
-    const verdict = preflightVerdict(url, res.status, res.headers?.get("www-authenticate") ?? "", body);
+    const verdict = preflightVerdict(shown, res.status, res.headers?.get("www-authenticate") ?? "", body);
     if (verdict.kind !== "unsure") noAccess = undefined;
     if (verdict.kind === "ok") {
       // A socket failed after the last GET passed too: nothing else would say
@@ -543,7 +545,7 @@ export async function runNative(o: NativeOptions): Promise<void> {
       if (getPassed) {
         sayOutage(
           "not accepted",
-          `AgentRQ answers at ${url} but no WebSocket comes up: a proxy may not pass Upgrade for /api/acp/, or the workspace has too many agents connected`,
+          `AgentRQ answers at ${shown} but no WebSocket comes up: a proxy may not pass Upgrade for /api/acp/, or the workspace has too many agents connected`,
         );
       }
       getPassed = closesWithoutWelcome >= PREFLIGHT_AFTER_CLOSES;
@@ -1079,9 +1081,10 @@ export async function runNative(o: NativeOptions): Promise<void> {
   const onFrame = (data: unknown) => {
     if (typeof data !== "string") return console.error("[acp-gateway] Dropped a binary frame from AgentRQ.");
     if (isControl(data)) return onControl(decodeControl(data));
-    if (data.includes("\n")) return console.error("[acp-gateway] Dropped a frame from AgentRQ that contains a newline.");
+    // Counted even when it is dropped: a resumed connection would send it, and all after it, again.
     received++;
     if (++unacked >= ACK_EVERY) sendAck();
+    if (data.includes("\n")) return console.error("[acp-gateway] Dropped a frame from AgentRQ that contains a newline.");
     let frame = prepareSessionRequest(data, o.cwd, sessionMcpServers(), adaptTheirs);
     const shape = rpcShape(frame);
     if (shape?.isResponse) {
@@ -1343,14 +1346,15 @@ export async function runNative(o: NativeOptions): Promise<void> {
     try {
       s = new Socket(o.endpoint, { protocols: BRIDGE_SUBPROTOCOLS, headers });
     } catch (err) {
-      console.error(`[acp-gateway] Cannot connect to ${o.endpoint}: ${err instanceof Error ? err.message : err}`);
+      const why = withoutAddress(err instanceof Error ? err.message : String(err), o.endpoint);
+      console.error(`[acp-gateway] Cannot connect to ${shownAddress(o.endpoint)}: ${why}`);
       return stop(1);
     }
     socket = s;
     handshake = later(() => lost(s, 1006, `no welcome in ${HANDSHAKE_TIMEOUT_MS / 1000} s`), HANDSHAKE_TIMEOUT_MS);
     s.onopen = () => {
       opened = true;
-      debug(`[native] Socket open to ${o.endpoint}`);
+      debug(`[native] Socket open to ${shownAddress(o.endpoint)}`);
     };
     // Some Node 22 releases report a failed upgrade with an error and no close.
     s.onerror = () => {
