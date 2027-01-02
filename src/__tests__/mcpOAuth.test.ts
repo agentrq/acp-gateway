@@ -22,6 +22,7 @@ import {
   parseWwwAuthenticate,
   probeMcpServer,
   readTokenStore,
+  readTokenStoreStrictly,
   refreshStored,
   registerClient,
   storedLogin,
@@ -605,6 +606,17 @@ describe("mcpLogin", () => {
 });
 
 describe("mcpLogout", () => {
+  it("leaves a file with a mistake in it as it is, and so does a sign-in", async () => {
+    mkdirSync(join(dir, "nested"), { recursive: true });
+    writeFileSync(store, "{,}");
+    const server: McpServerConfig = { name: "docs", type: "http", url: "https://m/" };
+    const fetchImpl = vi.fn();
+    await expect(mcpLogout(server, { storePath: store })).rejects.toThrow();
+    await expect(mcpLogin(server, { storePath: store, fetch: fetchImpl as any })).rejects.toThrow();
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(readFileSync(store, "utf-8")).toBe("{,}");
+  });
+
   it("forgets a saved login, and says when there was none", async () => {
     const print = vi.fn();
     const server: McpServerConfig = { name: "docs", type: "http", url: "https://m/" };
@@ -717,11 +729,220 @@ describe("authorizeMcpServers", () => {
     clock = 1_080_000;
     await vi.advanceTimersByTimeAsync(540_000);
     expect(print).toHaveBeenCalledWith(expect.stringMatching(/Could not refresh the login for MCP server "m"/));
-    expect(vi.getTimerCount()).toBe(0);
+    expect(configs[0].headers).toEqual({});
     stop();
   });
 
-  it("does not schedule a refresh it could not make, and stop cancels the one it did", async () => {
+  describe("as others use the same login", () => {
+    const URL = "https://m/";
+    const at = (login: Partial<StoredMcpAuth>) => ({ [URL]: entry({ refreshToken: "rt", ...login }) });
+    /** A gateway with this login, and a clock that timers and it share. */
+    const start = async (login: Partial<StoredMcpAuth>, fetchImpl: any) => {
+      vi.useFakeTimers({ now: 0 });
+      writeTokenStore(store, at(login));
+      const print = vi.fn();
+      const configs: McpServerConfig[] = [{ name: "m", type: "http", url: URL }];
+      const stop = await authorizeMcpServers(configs, { storePath: store, fetch: fetchImpl, print });
+      const token = () => configs[0].headers?.Authorization;
+      return { print, stop, token };
+    };
+    const fresh = () => new Response(JSON.stringify({ access_token: "fresh", expires_in: 3600 }));
+
+    it("leaves a token that lasts longer than a timer can wait alone", async () => {
+      const fetchImpl = vi.fn();
+      const { stop } = await start({ expiresAt: 60 * 86_400_000 }, fetchImpl);
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(fetchImpl).not.toHaveBeenCalled();
+      stop();
+    });
+
+    it("takes over the token another gateway got", async () => {
+      const fetchImpl = vi.fn();
+      const { stop, token } = await start({ expiresAt: 100_000 }, fetchImpl);
+      writeTokenStore(store, at({ accessToken: "theirs", expiresAt: 9_000_000 }));
+      await vi.advanceTimersByTimeAsync(41_000);
+      expect(token()).toBe("Bearer theirs");
+      expect(fetchImpl).not.toHaveBeenCalled();
+      stop();
+    });
+
+    it("has one of two gateways refresh it, and the other take that over", async () => {
+      vi.useRealTimers();
+      writeTokenStore(store, at({ expiresAt: 1 }));
+      const fetchImpl = vi.fn(async () => {
+        await new Promise((r) => setTimeout(r, 30));
+        return fresh();
+      });
+      const gateways = [0, 1].map(async () => {
+        const configs: McpServerConfig[] = [{ name: "m", type: "http", url: URL }];
+        (await authorizeMcpServers(configs, { storePath: store, fetch: fetchImpl as any }))();
+        return configs[0].headers?.Authorization;
+      });
+      expect(await Promise.all(gateways)).toEqual(["Bearer fresh", "Bearer fresh"]);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+    });
+
+    it("tries again when the token endpoint is away, and says so once", async () => {
+      const fetchImpl = vi.fn();
+      for (const away of [503, 408, 429]) fetchImpl.mockResolvedValueOnce(new Response("", { status: away }));
+      fetchImpl.mockRejectedValueOnce(new TypeError("fetch failed")).mockResolvedValueOnce(fresh());
+      const { print, stop, token } = await start({ expiresAt: 1 }, fetchImpl);
+      expect(token()).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(token()).toBe("Bearer fresh");
+      expect(print).toHaveBeenCalledTimes(1);
+      expect(print).toHaveBeenCalledWith(expect.stringContaining("Trying again until it works."));
+      stop();
+    });
+
+    it("tries again when what answered was not the token endpoint", async () => {
+      const broken = new ReadableStream({ start: (c) => c.error(new Error("reset")) });
+      const fetchImpl = vi
+        .fn()
+        .mockResolvedValueOnce(new Response("<html>Sign in to the Wi-Fi</html>"))
+        .mockResolvedValueOnce(new Response(broken))
+        .mockResolvedValueOnce(new Response("<html>Maintenance</html>", { status: 403 }))
+        .mockResolvedValueOnce(fresh());
+      const { stop, token } = await start({ expiresAt: 1 }, fetchImpl);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(token()).toBe("Bearer fresh");
+      stop();
+      // A refusal may come with a 200 too.
+      const refused = await start({ expiresAt: 1 }, async () => new Response('{"error":"invalid_grant"}'));
+      expect(refused.print).toHaveBeenCalledWith(expect.stringMatching(/\(.*\)\. Sign in again with/));
+      refused.stop();
+    });
+
+    it("waits for the next sign-in once one is over, without asking again", async () => {
+      for (const login of [{ expiresAt: 1 }, { expiresAt: 1, refreshToken: undefined }]) {
+        const fetchImpl = vi.fn(async () => new Response('{"error":"invalid_grant"}', { status: 400 }));
+        const { print, stop, token } = await start(login, fetchImpl);
+        const asked = fetchImpl.mock.calls.length;
+        await vi.advanceTimersByTimeAsync(180_000);
+        expect(token()).toBeUndefined();
+        expect(fetchImpl).toHaveBeenCalledTimes(asked);
+        expect(print).toHaveBeenCalledTimes(1);
+        writeTokenStore(store, at({ accessToken: "next", expiresAt: 9_000_000_000 }));
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(token()).toBe("Bearer next");
+        stop();
+      }
+    });
+
+    it("goes on from the next sign-in, not from the one before, when that cannot be renewed yet", async () => {
+      const fetchImpl = vi.fn().mockResolvedValueOnce(new Response("", { status: 503 })).mockResolvedValueOnce(fresh());
+      const { stop, token } = await start({ expiresAt: 9_000_000 }, fetchImpl);
+      writeTokenStore(store, {});
+      await vi.advanceTimersByTimeAsync(60_000);
+      writeTokenStore(store, at({ accessToken: "b", refreshToken: "rb", expiresAt: 130_000 }));
+      await vi.advanceTimersByTimeAsync(61_000);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      expect(token()).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(token()).toBe("Bearer fresh");
+      expect(fetchImpl.mock.calls[1][1].body.get("refresh_token")).toBe("rb");
+      stop();
+    });
+
+    it("keeps the refresh token when the answer has an empty one", async () => {
+      const answer = JSON.stringify({ access_token: "fresh", refresh_token: "", expires_in: 3600 });
+      const { stop } = await start({ expiresAt: 1 }, async () => new Response(answer));
+      expect(readTokenStore(store)[URL]).toMatchObject({ accessToken: "fresh", refreshToken: "rt" });
+      stop();
+    });
+
+    it("keeps a login that cannot be saved, and saves it as soon as it can", async () => {
+      const used: (string | null)[] = [];
+      const lockFile = `${store}.lock`;
+      const block = () => writeFileSync(lockFile, JSON.stringify({ pid: process.pid, timestamp: Date.now(), owner: "x" }));
+      const fetchImpl = vi.fn(async (_url: string, init: any) => {
+        used.push(init.body.get("refresh_token"));
+        if (used.length < 3) block();
+        return new Response(JSON.stringify({ access_token: `a${used.length}`, refresh_token: `r${used.length}`, expires_in: 100 }));
+      });
+      vi.useFakeTimers({ now: 0 });
+      writeTokenStore(store, at({ expiresAt: 1 }));
+      const print = vi.fn();
+      const configs: McpServerConfig[] = [{ name: "m", type: "http", url: URL }];
+      const lock = { timeoutMs: 20, staleMs: 10_000_000, retryMs: 5 };
+      const starting = authorizeMcpServers(configs, { storePath: store, fetch: fetchImpl as any, print, lock });
+      await vi.advanceTimersByTimeAsync(100);
+      const stop = await starting;
+      expect(configs[0]).toMatchObject({ signedIn: true, headers: { Authorization: "Bearer a1" } });
+      expect(print).toHaveBeenCalledWith(expect.stringContaining("Could not save the login"));
+      expect(readTokenStore(store)[URL].accessToken).toBe("at");
+      // The next one goes on from what is only here.
+      await vi.advanceTimersByTimeAsync(50_000);
+      expect(used).toEqual(["rt", "r1"]);
+      expect(readTokenStore(store)[URL].accessToken).toBe("at");
+      rmSync(lockFile);
+      await vi.advanceTimersByTimeAsync(16_000);
+      expect(readTokenStore(store)[URL]).toMatchObject({ accessToken: "a2", refreshToken: "r2" });
+      stop();
+    });
+
+    it("does not bring back a login that was signed out of meanwhile", async () => {
+      const { stop, token } = await start({ expiresAt: 62_000 }, async () => {
+        writeTokenStore(store, {});
+        return fresh();
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(readTokenStore(store)).toEqual({});
+      expect(token()).toBeUndefined();
+      stop();
+    });
+
+    it("takes the token away when someone signs out, and takes the next sign-in", async () => {
+      const fetchImpl = vi.fn();
+      const { stop, token } = await start({}, fetchImpl);
+      expect(token()).toBe("Bearer at");
+      writeTokenStore(store, {});
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(token()).toBeUndefined();
+      // Not while the file cannot be read.
+      writeFileSync(store, "{");
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(token()).toBeUndefined();
+      writeTokenStore(store, at({}));
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(token()).toBe("Bearer at");
+      expect(fetchImpl).not.toHaveBeenCalled();
+      stop();
+    });
+
+    it("does not take a file that cannot be read for a sign-out", async () => {
+      const fetchImpl = vi.fn(async () => fresh());
+      const { stop, token } = await start({ expiresAt: 100_000 }, fetchImpl);
+      for (const text of ["{", "[]"]) {
+        writeFileSync(store, text);
+        await vi.advanceTimersByTimeAsync(45_000);
+        expect(token()).toBe("Bearer at");
+      }
+      expect(fetchImpl).not.toHaveBeenCalled();
+      writeTokenStore(store, at({ expiresAt: 100_000 }));
+      await vi.advanceTimersByTimeAsync(70_000);
+      expect(token()).toBe("Bearer fresh");
+      stop();
+      rmSync(store);
+      mkdirSync(store);
+      expect(() => readTokenStoreStrictly(store)).toThrow();
+      expect(readTokenStore(store)).toEqual({});
+    });
+
+    it("starts no timer once it was stopped while it refreshed", async () => {
+      let stop = () => {};
+      const started = await start({ expiresAt: 62_000 }, async () => {
+        stop();
+        return fresh();
+      });
+      stop = started.stop;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(readTokenStore(store)[URL].accessToken).toBe("fresh");
+      expect(vi.getTimerCount()).toBe(0);
+    });
+  });
+
+  it("looks after every login, and stop ends that", async () => {
     vi.useFakeTimers();
     writeTokenStore(store, {
       "https://a/": entry({ expiresAt: 10_000_000 }),
@@ -730,7 +951,7 @@ describe("authorizeMcpServers", () => {
     });
     const configs: McpServerConfig[] = ["a", "b", "c"].map((n) => ({ name: n, type: "http", url: `https://${n}/` }));
     const stop = await authorizeMcpServers(configs, { storePath: store, fetch: vi.fn(), now: () => 0 });
-    expect(vi.getTimerCount()).toBe(1);
+    expect(vi.getTimerCount()).toBe(3);
     stop();
     expect(vi.getTimerCount()).toBe(0);
   });
