@@ -15,27 +15,44 @@ It:
 
 ## Prerequisites
 
-- **Node.js** >= 22
-- **npm** or **yarn**
+- **Linux** or **Windows** on x64 or arm64, or **macOS** on Apple silicon. Intel Macs can use
+  [version 0.5](#new-in-060).
+- **Node.js** >= 22 with **npm** or **yarn**, which install and start the gateway. It is a program of its own, written in Rust.
 - An [ACP-compatible agent](https://agentclientprotocol.com) (e.g., Gemini CLI)
 - An [agentrq](https://agentrq.com/?utm_source=github) workspace whose server offers ACP v1 (`/api/acp/v1`)
 
 ## Installation
 
+Run it without installing it:
+
 ```bash
-cd acp-gateway
-npm install
+npx @agentrq/acp-gateway@latest -- gemini --acp
 ```
 
-To use globally:
+Or install it, for the command `acp-gateway` that the examples below use:
 
 ```bash
 npm install -g @agentrq/acp-gateway
 ```
 
+npm fetches the program for your platform as an optional package of its own, so do not leave out optional packages
+(`--omit=optional`).
+
 ## Current Version
 
-`0.5.19`
+`0.6.0`
+
+### New in 0.6.0
+
+The gateway is rewritten in Rust. Commands, options, `.mcp.json`, saved sign-ins and installed agents stay as they
+are, and it needs far less memory: about 6 MB instead of 80 to 90 MB.
+
+- **Intel Macs are no longer supported.** Version 0.5 goes on working there: `npx @agentrq/acp-gateway@0.5`.
+- **`--mcp-login` is stricter.** It refuses an authorization server whose published description names another server,
+  and one at a private address (such as `192.168.1.5`), unless the MCP server's own URL has a private IP address as
+  well. A token in the server's `headers` in `.mcp.json` works in these cases.
+
+### Earlier
 
 **Breaking change in 0.5.0:** the `--max-concurrency` / `--maxConcurrency` flag is removed. AgentRQ runs one
 task at a time per workspace, so there is no limit to set. Drop the flag from launch scripts: it is no longer a
@@ -138,8 +155,7 @@ Downloads are cached per agent, version and platform, so each build is fetched o
 | macOS / Linux | `$XDG_CACHE_HOME/acp-gateway/agents`, else `~/.cache/acp-gateway/agents` |
 | Windows | `%LOCALAPPDATA%\acp-gateway\agents` |
 
-All six platforms the registry publishes for are supported — macOS, Linux and Windows on both x86_64
-and arm64. Archives are unpacked with the system's own `tar` (and `unzip` for zips on Linux, whose
+Archives are unpacked with the system's own `tar` (and `unzip` for zips on Linux, whose
 `tar` cannot read them), so no archive libraries are added as dependencies.
 
 ### Authentication
@@ -372,35 +388,44 @@ directory and to keep the agent across a new connection (below).
 
 ### Key Components
 
+The program is in `crates/acp-gateway/src`:
+
 | File | Description |
 |---|---|
-| `src/index.ts` | Entry point: options, the one-shot commands, and starting the bridge. |
-| `src/native.ts` | Runs the agent and pipes its stdio to AgentRQ's WebSocket, with resume, reconnect and respawn. |
-| `src/nativeFrames.ts` | The bridge's pure parts: line splitting, control frames, the replay ring, the endpoint and headers. |
-| `src/localClient.ts` | The ACP client the one-shot commands use; puts a login URL to the person at the terminal. |
-| `src/config.ts` | Parses `.mcp.json` from the current directory tree up to 3 levels deep, plus any config named with `--mcp-json`. |
-| `src/auth.ts` | ACP authentication — lists the agent's login methods, detects `auth_required`, and runs agent or terminal logins. |
-| `src/mcpServers.ts` | The MCP servers each session gets, as far as the agent's transports allow, bridging the rest through stdio. |
-| `src/mcpBridge.ts` | `--mcp-bridge`: an http or sse MCP server offered to the agent as a stdio one. |
-| `src/mcpOAuth.ts` | OAuth for `.mcp.json` servers — discovery, client registration, the PKCE login, the token store, and refreshed `Authorization` headers. |
-| `src/registry.ts` | Reads the ACP registry index — agent lookup, host platform matching, and package launch commands. |
-| `src/agentInstall.ts` | Downloads, verifies, unpacks and caches a registry agent's binary distribution. |
-| `src/progress.ts` | Draws the single-line download progress bar, on a terminal and nowhere else. |
+| `main.rs`, `lib.rs`, `options.rs` | The command line, and what each option starts. |
+| `bridge.rs`, `bridge/` | Decides what to do about everything the agent, AgentRQ and the clock do: resume, reconnect, hand over a turn, restart. Touches nothing itself. |
+| `run.rs`, `run/`, `process.rs` | Carry those decisions out: the agent's process and the WebSocket to AgentRQ. |
+| `endpoint.rs`, `control.rs`, `replay.rs`, `lines.rs`, `rpc.rs` | The bridge's parts: the address and headers, control messages, what is kept to be sent again, lines, and the little that is read of ACP messages. |
+| `config.rs`, `servers.rs` | `.mcp.json`, and the MCP servers each session gets. |
+| `ask.rs`, `agent.rs`, `auth.rs`, `models.rs`, `agent_info.rs` | The one-shot commands, which talk to the agent themselves: sign-in, models, agent info. |
+| `mcp_login.rs`, `courier.rs`, `logins.rs` | OAuth for `.mcp.json` servers, and the file with the tokens. |
+| `mcp_bridge.rs`, `sse.rs` | `--mcp-bridge`: an http or sse MCP server offered to the agent as a stdio one. |
+| `registry.rs`, `install.rs`, `npx.rs`, `progress.rs` | The ACP registry, and getting its agents onto this machine. |
+| `http.rs`, `names.rs` | HTTPS connections, proxies, trusted certificates and name lookup. |
+
+`crates/gateway-tests` runs a built gateway between a fake AgentRQ and a fake agent. `npm/` has the script that npm
+starts, and `pack.cjs`, which puts the npm packages together.
 
 ## Development
 
-### Scripts
-
 ```bash
-# Run in development mode
-npm run dev
+# Run it
+cargo run --package acp-gateway -- --help
 
-# Type-check
-npm run typecheck
+# Test its parts
+cargo test --package acp-gateway
 
-# Run tests
-npm test
+# Test the built program from the outside
+cargo build --package acp-gateway
+GATEWAY_UNDER_TEST=target/debug/acp-gateway cargo test --package gateway-tests
+
+# What CI checks besides
+cargo fmt --all --check
+cargo clippy --workspace --all-targets
 ```
+
+A tag `vX.Y.Z` builds the program for every platform, tests it there and publishes the npm packages. One such as
+`v0.6.1-next.1` is published as `next`, which nobody gets unasked.
 
 ### Architecture Notes
 
