@@ -23,7 +23,7 @@ use tokio::task::JoinSet;
 use url::Url;
 
 use crate::config::{McpServer, Transport};
-use crate::courier::Courier;
+use crate::courier::{self, Courier, Learned};
 use crate::http::{because, client};
 use crate::log::{debug, say};
 use crate::logins::{self, Login, Place};
@@ -89,13 +89,14 @@ async fn sign_in_within(
     manager.set_allow_missing_issuer(true);
     manager.set_allow_missing_response_issuer(true);
     let found = manager.resolve_metadata_from_challenge(Some(&challenge));
-    let found = found.await.map_err(|error| {
+    let found = found.await.map(|found| found.metadata);
+    let found = found.or_else(|error| usual_endpoints(&error, &courier.learned()).ok_or(error));
+    let metadata = found.map_err(|error| {
         format!(
             "Could not find out how to sign in to \"{name}\": {}. A token in the server's headers in .mcp.json works without that.",
             because(&error)
         )
-    });
-    let metadata = found?.metadata;
+    })?;
     if metadata.registration_endpoint.is_none() {
         return Err(
             "The authorization server does not let clients register themselves (it has no registration_endpoint), \
@@ -295,6 +296,27 @@ async fn wants_login(
     Ok(Some(challenges.collect::<Vec<_>>().join(", ")))
 }
 
+/// Where an authorization server that says nothing of itself usually is asked:
+/// one that the MCP server names, and that was asked what it is.
+fn usual_endpoints(error: &AuthError, learned: &Learned) -> Option<AuthorizationMetadata> {
+    let AuthError::AuthorizationServersUnavailable {
+        authorization_servers: servers,
+        ..
+    } = error
+    else {
+        return None;
+    };
+    let origin = courier::origin(servers.first()?)?;
+    if *learned.known.get(&origin)? {
+        return None;
+    }
+    let mut metadata = AuthorizationMetadata::default();
+    metadata.authorization_endpoint = format!("{origin}/authorize");
+    metadata.token_endpoint = format!("{origin}/token");
+    metadata.registration_endpoint = Some(format!("{origin}/register"));
+    Some(metadata)
+}
+
 /// Headers as `.mcp.json` has them. Of those with the same name the last counts.
 pub(crate) fn headers(pairs: &[(String, String)]) -> Result<HeaderMap, String> {
     let mut headers = HeaderMap::new();
@@ -302,6 +324,8 @@ pub(crate) fn headers(pairs: &[(String, String)]) -> Result<HeaderMap, String> {
         let header = HeaderName::from_bytes(name.as_bytes());
         let header = header.map_err(|_| format!("\"{name}\" cannot be the name of a header"))?;
         // What it is stays out of this: it may be a secret.
+        // One that was read from a file may still have the file's last line break.
+        let value = value.trim_matches([' ', '\t', '\r', '\n']);
         let value = HeaderValue::from_bytes(value.as_bytes());
         let value = value.map_err(|_| format!("the header {name} has a line break or the like"))?;
         headers.insert(header, value);
@@ -504,6 +528,7 @@ async fn authorize_from(
                 again: None,
                 gone: false,
                 refused: None,
+                given: None,
                 new,
             };
             let mut wait = None;
@@ -512,7 +537,8 @@ async fn authorize_from(
             }
             // Without a new one now, the agent does without until there is.
             if keeper.again.is_none() {
-                server.accept(keeper.token());
+                keeper.given = keeper.token().map(str::to_owned);
+                server.accept(keeper.given.as_deref());
             }
             server.login = Some(keeper.place.clone());
             Some(keeper.keep(wait))
@@ -571,6 +597,8 @@ struct Keeper {
     gone: bool,
     /// The login in the file that was refused.
     refused: Option<Login>,
+    /// The token that the server has.
+    given: Option<String>,
     new: mpsc::UnboundedSender<Renewed>,
 }
 
@@ -633,7 +661,6 @@ impl Keeper {
             // A token that never lasts must not be asked for without end.
             let left = Duration::from_millis(left).max(Duration::from_secs(1));
             tokio::time::sleep(wait.take().unwrap_or(left.min(LOOK))).await;
-            let before = self.token().map(str::to_owned);
             if let Some(unsaved) = &self.unsaved
                 && self.place.replace(unsaved, &self.login).await.is_ok()
             {
@@ -658,11 +685,13 @@ impl Keeper {
             } else if self.unsaved.is_some() {
                 wait = Some(SETTLED);
             }
-            let token = self.token();
-            if token != before.as_deref() {
+            let token = self.token().map(str::to_owned);
+            // One that could not be renewed yet is of no use.
+            if token != self.given && (token.is_none() || self.again.is_none()) {
+                self.given.clone_from(&token);
                 let renewed = Renewed {
                     server: self.server,
-                    token: token.map(str::to_owned),
+                    token,
                 };
                 if self.new.send(renewed).is_err() {
                     return;

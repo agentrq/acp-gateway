@@ -403,6 +403,46 @@ async fn a_server_may_say_little_of_itself() {
 }
 
 #[tokio::test]
+async fn an_authorization_server_may_say_nothing_of_itself() {
+    let provider = Provider::start().await;
+    provider
+        .answers
+        .lock()
+        .unwrap()
+        .remove("/.well-known/oauth-authorization-server/as");
+    let workspace = provider.workspace();
+    let finished = sign_in(&workspace, &["--mcp-login", "web"]).await;
+    assert_eq!(finished.code, Some(0), "{}", finished.stderr);
+    let login = &kept(&workspace)[format!("{}/mcp", provider.url)];
+    assert_eq!(login["accessToken"], "first-token");
+    assert_eq!(login["tokenEndpoint"], format!("{}/token", provider.url));
+}
+
+#[tokio::test]
+async fn an_authorization_server_may_have_moved() {
+    let provider = Provider::start().await;
+    for (path, status) in [
+        ("/resource", 307),
+        ("/.well-known/oauth-authorization-server/as", 301),
+        ("/register", 307),
+        ("/token", 308),
+    ] {
+        let to = format!("{path}/");
+        let moved = Answer::new(status, "").header("Location", &to);
+        let mut answers = provider.answers.lock().unwrap();
+        let answer = answers.insert(path.to_owned(), moved).unwrap();
+        answers.insert(to, answer);
+    }
+    let workspace = provider.workspace();
+    let finished = sign_in(&workspace, &["--mcp-login", "web"]).await;
+    assert_eq!(finished.code, Some(0), "{}", finished.stderr);
+    let login = &kept(&workspace)[format!("{}/mcp", provider.url)];
+    assert_eq!(login["accessToken"], "first-token");
+    let sent = provider.asked("/token/").remove(0).1;
+    assert_eq!(query(&sent)["code"], "the code");
+}
+
+#[tokio::test]
 async fn the_gateway_proves_who_it_is_the_way_it_registered() {
     for (method, in_form) in [("client_secret_basic", false), ("client_secret_post", true)] {
         let provider = Provider::start().await;

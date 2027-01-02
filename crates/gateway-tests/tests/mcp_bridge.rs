@@ -847,3 +847,112 @@ async fn an_answer_the_server_puts_off_is_asked_for() {
     assert_eq!(bridge.line().await, result(1, json!("late")));
     bridge.end("one").await;
 }
+
+#[tokio::test]
+async fn where_a_server_leads_does_not_learn_what_signs_in() {
+    let key = r#"{"X-Key":"k\n"}"#;
+    let mut bridge = Bridge::start(&[(HEADERS, key)]).await;
+    bridge.tell(call(1, "ping")).await;
+    let asked = bridge.posted("ping").await;
+    assert_eq!(asked.header("x-key"), Some("k"));
+    asked
+        .answer(Answer::new(307, "").header("Location", "/moved"))
+        .await;
+    let asked = bridge.web.asked_for("POST", "/moved").await;
+    assert_eq!(asked.header("referer"), None);
+    asked.say(result(1, json!({}))).await;
+    assert_eq!(bridge.line().await, result(1, json!({})));
+    bridge.gateway.hang_up();
+    assert_eq!(bridge.gateway.finish().await.code, Some(0));
+}
+
+#[tokio::test]
+async fn an_answer_may_start_with_a_mark() {
+    let mut bridge = Bridge::open().await;
+    bridge.tell(call(1, "ping")).await;
+    let answer = format!("\u{feff}{}", result(1, json!({})));
+    let answer = Answer::new(200, &answer).header("Content-Type", "application/json");
+    bridge.posted("ping").await.answer(answer).await;
+    assert_eq!(bridge.line().await, result(1, json!({})));
+    bridge.tell(call(2, "ping")).await;
+    let mut stream = bridge.posted("ping").await.stream(&[]).await;
+    let answer = result(2, json!({}));
+    stream.send(&format!("\u{feff}data: {answer}\n\n")).await;
+    assert_eq!(bridge.line().await, answer);
+    bridge.end("one").await;
+}
+
+#[tokio::test]
+async fn an_answer_may_come_with_what_only_takes_the_call() {
+    let mut bridge = Bridge::start(&[]).await;
+    bridge.tell(opened()).await;
+    let asked = bridge.posted("notifications/initialized").await;
+    asked.answer(Answer::new(202, "")).await;
+    let listener = bridge.web.asked_for("GET", "/mcp?key=secret").await;
+    let _open = listener.stream(&[]).await;
+    bridge.tell(call(1, "tools/call")).await;
+    let answer = Answer::new(202, &result(1, json!({})).to_string());
+    let answer = answer.header("Content-Type", "application/json");
+    bridge.posted("tools/call").await.answer(answer).await;
+    assert_eq!(bridge.line().await, result(1, json!({})));
+    bridge.gateway.hang_up();
+    assert_eq!(bridge.gateway.finish().await.code, Some(0));
+}
+
+#[tokio::test]
+async fn calls_go_on_though_the_server_does_not_say_that_it_is_ready() {
+    let mut bridge = Bridge::start(&[]).await;
+    bridge.tell(opened()).await;
+    let _unanswered = bridge.posted("notifications/initialized").await;
+    bridge.tell(call(1, "ping")).await;
+    let asked = bridge.posted("ping").await;
+    asked.say(result(1, json!({}))).await;
+    assert_eq!(bridge.line().await, result(1, json!({})));
+}
+
+#[tokio::test]
+async fn the_older_transports_server_may_ask_before_it_answers() {
+    let mut bridge = Bridge::start(&[(TRANSPORT, "sse")]).await;
+    bridge.tell(call(0, "initialize")).await;
+    let stream = bridge.web.asked_for("GET", "/mcp?key=secret").await;
+    let mut stream = stream.stream(&[]).await;
+    stream.send("event: endpoint\ndata: /messages\n\n").await;
+    let asked = bridge.web.asked_for("POST", "/messages").await;
+    asked.answer(Answer::new(202, "")).await;
+    stream.message(call(9, "ping")).await;
+    assert_eq!(bridge.line().await, call(9, "ping"));
+    bridge.tell(result(9, json!({}))).await;
+    let asked = bridge.web.asked_for("POST", "/messages").await;
+    assert_eq!(asked.json(), result(9, json!({})));
+    asked.answer(Answer::new(202, "")).await;
+    stream.message(result(0, json!({}))).await;
+    assert_eq!(bridge.line().await, result(0, json!({})));
+    bridge.gateway.hang_up();
+    assert_eq!(bridge.gateway.finish().await.code, Some(0));
+}
+
+#[tokio::test]
+async fn an_answer_that_came_elsewhere_is_not_asked_for() {
+    let mut bridge = Bridge::start(&[]).await;
+    bridge.tell(opened()).await;
+    let asked = bridge.posted("notifications/initialized").await;
+    asked.answer(Answer::new(202, "")).await;
+    let listener = bridge.web.asked_for("GET", "/mcp?key=secret").await;
+    let mut listener = listener.stream(&[]).await;
+    bridge.tell(call(1, "tools/call")).await;
+    let mut stream = bridge.posted("tools/call").await.stream(&[]).await;
+    stream.send("id: 1\nretry: 500\ndata:\n\n").await;
+    stream.end().await;
+    listener.message(result(1, json!({}))).await;
+    assert_eq!(bridge.line().await, result(1, json!({})));
+    // One may be on its way already.
+    for _ in 0..2 {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        if bridge.web.is_quiet() {
+            break;
+        }
+    }
+    assert!(bridge.web.is_quiet());
+    bridge.gateway.hang_up();
+    assert_eq!(bridge.gateway.finish().await.code, Some(0));
+}

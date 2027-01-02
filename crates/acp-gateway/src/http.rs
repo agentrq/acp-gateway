@@ -147,9 +147,23 @@ pub fn asking_client() -> Result<reqwest::Client, String> {
     built(builder()?.http1_only().redirect(once))
 }
 
-/// A client that goes where a server sends it only if told to do so itself.
-pub fn client_without_redirects() -> Result<reqwest::Client, String> {
-    built(builder()?.redirect(reqwest::redirect::Policy::none()))
+/// A client that takes what it sends to another address only on the same host,
+/// and never from https to http: what it sends is secret.
+pub fn client_within_host() -> Result<reqwest::Client, String> {
+    let within = reqwest::redirect::Policy::custom(|attempt| {
+        let (to, before) = (attempt.url(), attempt.previous());
+        let same = before.last().is_some_and(|from| {
+            from.host() == to.host() && (from.scheme() == to.scheme() || to.scheme() == "https")
+        });
+        // After the others the request would go on without its body.
+        let whole = [307, 308].contains(&attempt.status().as_u16());
+        if same && whole && before.len() < 10 {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    });
+    built(builder()?.redirect(within))
 }
 
 /// A client for answers that may take hours, and for streams that may have
@@ -314,6 +328,8 @@ fn builder_with(
     Ok(proxies
         .set(builder)?
         .user_agent(format!("acp-gateway/{}", crate::version()))
+        // An address may hold what signs in, which is not for where it leads.
+        .referer(false)
         .connect_timeout(connect)
         .tls_backend_preconfigured(tls))
 }

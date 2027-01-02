@@ -50,6 +50,9 @@ const ANSWER: Duration = Duration::from_secs(3600);
 const NOTHING_NEW: Duration = Duration::from_secs(600);
 /// How long the server may take to hear that the session is over.
 const GOODBYE: Duration = Duration::from_secs(5);
+/// How long the server may take to hear that the agent is ready, before it gets
+/// the rest.
+const READY: Duration = Duration::from_secs(5);
 /// The waits before a stream is asked for again.
 const LEAST: Duration = Duration::from_millis(100);
 const SOON: Duration = Duration::from_secs(1);
@@ -243,13 +246,15 @@ async fn run(
                 say("[mcp-bridge] Dropped a line that is not JSON.");
                 continue;
             };
-            let opens = said.opens() || said.opened();
+            let (opens, opened) = (said.opens(), said.opened());
             let (on, go_on) = oneshot::channel();
             relayed.spawn(Arc::clone(&relay).relay(said, on));
             // Nothing overtakes these: a server may refuse what comes before
             // them, and its answer names the session of all the rest.
             if opens {
                 let _over = go_on.await;
+            } else if opened {
+                let _late = tokio::time::timeout(READY, go_on).await;
             }
             while relayed.try_join_next().is_some() {}
         }
@@ -356,7 +361,8 @@ fn plain(id: &str) -> String {
 
 /// The messages in `text`, each on one line, and by which id each is an answer.
 fn messages(text: &str) -> Vec<(String, Option<String>)> {
-    let text = text.trim();
+    // Some write a mark before UTF-8.
+    let text = text.trim_start_matches('\u{feff}').trim();
     let all: Vec<&RawValue> = serde_json::from_str(text)
         .or_else(|_| serde_json::from_str(text).map(|one| vec![one]))
         .unwrap_or_default();
@@ -523,7 +529,7 @@ impl Relay {
         };
         let mut answers: Answers = said.asks.iter().map(register).collect();
         let done = if self.remote.transport == Transport::Sse {
-            self.relay_to_stream(&said, &mut answers).await
+            self.relay_to_stream(&said, &mut answers, on).await
         } else {
             self.relay_by_http(&said, &mut answers, on).await
         };
@@ -621,8 +627,12 @@ impl Relay {
             held(&self.later).extend(took);
             // Only now, as it may stop listening at any time.
             if self.listening.load(Ordering::SeqCst) != 0 {
-                let cancelled = |id: &String| held(&self.cancelled).contains(id);
-                answers.retain(|(id, _)| !cancelled(id));
+                // It may have answered all the same.
+                let Err(Failure { mut asks, .. }) = self.take_answer(said, answer).await else {
+                    return Ok(());
+                };
+                self.drop_cancelled(&mut asks);
+                answers.retain(|(id, _)| asks.contains(id));
                 return self.all_come(answers).await;
             }
         }
@@ -716,11 +726,16 @@ impl Relay {
             && let Some(last) = events.last.clone()
         {
             self.drop_cancelled(asks);
-            if asks.is_empty() {
+            // Another stream may bring it, or tell that it does not come.
+            let waits = |id: &String| held(&self.waiting).contains_key(id);
+            if !asks.iter().any(waits) {
                 break;
             }
             let wait = events.retry.map_or(SOON, Duration::from_millis);
             tokio::time::sleep(wait.clamp(LEAST, LATE)).await;
+            if !asks.iter().any(waits) {
+                break;
+            }
             left -= 1;
             let request = self.client.get(&self.remote.url);
             let request = self.request(request, EVENTS, &self.session(), Some(&last));
@@ -911,7 +926,12 @@ impl Relay {
         }
     }
 
-    async fn relay_to_stream(&self, said: &Said, answers: &mut Answers) -> Result<(), Failure> {
+    async fn relay_to_stream(
+        &self,
+        said: &Said,
+        answers: &mut Answers,
+        on: oneshot::Sender<()>,
+    ) -> Result<(), Failure> {
         let unreachable = |why: &str| Failure {
             asks: said.asks.clone(),
             why: self.unreachable(why),
@@ -935,6 +955,8 @@ impl Relay {
         if !posted.status().is_success() {
             return self.refused(said.asks.clone(), posted).await;
         }
+        // The server may ask something itself before it answers.
+        drop(on);
         self.all_come(answers).await
     }
 

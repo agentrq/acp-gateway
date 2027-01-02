@@ -1,22 +1,24 @@
 //! Carries what the MCP SDK asks authorization servers, over the gateway's own
 //! HTTPS, and reads their answers as generously as the gateway always has.
 
+use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
 use rmcp::transport::auth::{
-    OAuthHttpClient, OAuthHttpClientError, OAuthHttpClientFuture, OAuthHttpRedirectPolicy,
-    OAuthHttpRequest,
+    OAuthHttpClient, OAuthHttpClientError, OAuthHttpClientFuture, OAuthHttpRequest,
 };
 use serde_json::{Map, Value, json};
 use tokio_tungstenite::tungstenite::http;
-use url::form_urlencoded;
+use url::{Url, form_urlencoded};
 
-use crate::http::{because, client, client_without_redirects};
+use crate::http::{because, client, client_within_host};
 use crate::log::{one_line, shorten};
 use crate::logins::{Login, whole};
 
 /// No answer of an authorization server is longer.
 const MAX_ANSWER: usize = 1024 * 1024;
+/// What some write before UTF-8.
+const BOM: &[u8] = "\u{feff}".as_bytes();
 
 /// What was learned on the way, which the SDK does not tell.
 #[derive(Clone, Debug, Default)]
@@ -27,11 +29,14 @@ pub(crate) struct Learned {
     pub refused: Option<String>,
     /// Whether the same may be asked again after it.
     pub passing: bool,
+    /// The authorization servers that were asked what they are, and whether
+    /// they said so.
+    pub known: HashMap<String, bool>,
 }
 
 pub(crate) struct Courier {
     follow: reqwest::Client,
-    stop: reqwest::Client,
+    within: reqwest::Client,
     /// The login that is renewed, which says what tokens are asked for.
     renewed: Option<Login>,
     learned: Mutex<Learned>,
@@ -41,7 +46,7 @@ impl Courier {
     pub(crate) fn new(renewed: Option<Login>) -> Result<Self, String> {
         Ok(Self {
             follow: client()?,
-            stop: client_without_redirects()?,
+            within: client_within_host()?,
             renewed,
             learned: Mutex::default(),
         })
@@ -60,11 +65,13 @@ impl Courier {
         &self,
         request: OAuthHttpRequest,
     ) -> Result<http::Response<Vec<u8>>, OAuthHttpClientError> {
-        let client = match request.redirect_policy {
-            OAuthHttpRedirectPolicy::Stop => &self.stop,
-            _ => &self.follow,
-        };
         let asks = What::of(&request.request);
+        let client = if asks == What::Metadata {
+            &self.follow
+        } else {
+            &self.within
+        };
+        let about = about(request.request.uri());
         let timeout = request.timeout;
         let mut request = request.request;
         if let (What::Token, Some(login)) = (asks, &self.renewed) {
@@ -88,12 +95,20 @@ impl Courier {
             }
             body.extend_from_slice(&chunk);
         }
+        if body.starts_with(BOM) {
+            body.drain(..BOM.len());
+        }
         let mut status = answer.status();
         let mut headers = answer.headers().clone();
         if asks == What::Metadata {
             // It is somewhere else then: the SDK would look no further after some.
             if !status.is_success() {
                 status = http::StatusCode::NOT_FOUND;
+            }
+            if let Some(server) = about {
+                let said: Map<String, Value> = serde_json::from_slice(&body).unwrap_or_default();
+                let told = status.is_success() && said.contains_key("authorization_endpoint");
+                self.learn(|learned| *learned.known.entry(server).or_default() |= told);
             }
         } else {
             let said: Map<String, Value> = serde_json::from_slice(&body).unwrap_or_default();
@@ -172,6 +187,18 @@ impl What {
             Self::Token
         }
     }
+}
+
+/// The authorization server that is asked what it is, if that is the question.
+fn about(asked: &http::Uri) -> Option<String> {
+    let known = ["oauth-authorization-server", "openid-configuration"];
+    known.iter().find(|name| asked.path().contains(*name))?;
+    origin(&asked.to_string())
+}
+
+/// The part of an address that names the server.
+pub(crate) fn origin(url: &str) -> Option<String> {
+    Some(Url::parse(url).ok()?.origin().ascii_serialization())
 }
 
 /// A refusal in a sentence. What else the answer holds is not for a terminal.

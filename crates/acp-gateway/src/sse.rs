@@ -47,6 +47,11 @@ impl Events {
     /// Hands over what was not finished when the stream ended, if it is whole. If
     /// not, it has to come again.
     pub fn end(&mut self, event: impl FnMut(Event)) {
+        if self.rest == b"\r" {
+            // Half of a line end.
+            self.rest.clear();
+            self.searched = 0;
+        }
         // The last line may have no end either. An id may be cut short and still
         // look like one: then the event has to come again.
         if self.rest.starts_with(b"id") {
@@ -76,6 +81,8 @@ impl Events {
     }
 
     fn line(&mut self, line: &str, event: &mut impl FnMut(Event)) {
+        // Some write a mark before UTF-8.
+        let line = line.strip_prefix('\u{feff}').unwrap_or(line);
         if line.is_empty() {
             let complete = std::mem::take(&mut self.event);
             if let Some(id) = self.id.take() {
@@ -184,6 +191,18 @@ mod tests {
                 (usize::from(whole), Some(last))
             );
         }
+    }
+
+    #[test]
+    fn an_event_counts_when_its_last_line_end_is_cut_in_half() {
+        let mut events = Events::default();
+        let mut ended = Vec::new();
+        read(&mut events, &["\u{feff}id: 5\r\ndata: {}\r\n\r"]);
+        events.end(|event| ended.push(event.data));
+        assert_eq!(
+            (&*ended, events.last.as_deref()),
+            (&["{}".to_owned()][..], Some("5"))
+        );
     }
 
     #[test]

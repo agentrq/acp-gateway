@@ -189,8 +189,8 @@ fn a_header_that_cannot_be_sent_is_named_without_its_value() {
         headers(&pair("a b", "x")),
         Err("\"a b\" cannot be the name of a header".into())
     );
-    let why = headers(&pair("a", "secret\n")).unwrap_err();
-    assert!(why.contains("the header a ") && !why.contains("secret"));
+    let why = headers(&pair("a", "sec\nret")).unwrap_err();
+    assert!(why.contains("the header a ") && !why.contains("ret"));
     let twice = [pair("A", "1"), pair("a", "2")].concat();
     assert_eq!(headers(&twice).unwrap()["a"], "2");
 }
@@ -198,6 +198,7 @@ fn a_header_that_cannot_be_sent_is_named_without_its_value() {
 /// A keeper of this login, and what it sends.
 fn keeper(place: &Place, login: Login) -> (Keeper, mpsc::UnboundedReceiver<Renewed>) {
     let (new, renewed) = mpsc::unbounded_channel();
+    let given = login.access_token.clone();
     let keeper = Keeper {
         server: 3,
         name: "web".into(),
@@ -207,6 +208,7 @@ fn keeper(place: &Place, login: Login) -> (Keeper, mpsc::UnboundedReceiver<Renew
         again: None,
         gone: false,
         refused: None,
+        given: Some(given),
         new,
     };
     (keeper, renewed)
@@ -262,6 +264,7 @@ async fn a_login_that_is_over_waits_for_the_next() {
         place.save(&login).await.unwrap();
         let (mut kept_up, mut renewed) = keeper(&place, login.clone());
         assert_eq!((kept_up.renew().await, kept_up.token()), (LOOK, None));
+        kept_up.given = None;
         // It is not asked for again.
         kept_up.login.token_endpoint = "https://none".into();
         let running = tokio::spawn(kept_up.keep(Some(Duration::ZERO)));
@@ -271,6 +274,7 @@ async fn a_login_that_is_over_waits_for_the_next() {
         // Someone signs in again.
         let (mut kept_up, mut renewed) = keeper(&place, login.clone());
         kept_up.over();
+        kept_up.given = None;
         let next = Login {
             access_token: "next".into(),
             expires_at: None,
@@ -389,7 +393,7 @@ async fn who_signs_out_is_out_until_the_next_sign_in() {
     }
     place.save(&lasting).await.unwrap();
     let (mut kept_up, mut renewed) = keeper(&place, lasting);
-    kept_up.gone = true;
+    (kept_up.gone, kept_up.given) = (true, None);
     let running = tokio::spawn(kept_up.keep(Some(Duration::ZERO)));
     assert_eq!(renewed.recv().await.unwrap().token.as_deref(), Some("old"));
     running.abort();
@@ -459,9 +463,63 @@ async fn the_next_sign_in_counts_also_when_it_cannot_be_renewed_yet() {
         ..next
     };
     let (mut kept_up, mut renewed) = keeper(&place, before);
-    kept_up.gone = true;
+    (kept_up.gone, kept_up.given) = (true, None);
     let running = tokio::spawn(kept_up.keep(Some(Duration::ZERO)));
     let token = renewed.recv().await.unwrap().token;
     assert_eq!(token.as_deref(), Some("new"));
     running.abort();
+}
+
+#[tokio::test]
+async fn a_server_without_a_token_gets_it_though_it_is_the_same() {
+    let folder = tempfile::TempDir::new().unwrap();
+    let place = kept(folder.path(), "x");
+    let same = json!({ "access_token": "old", "expires_in": 3600 }).to_string();
+    let old = login(&always("200 OK", &same).await);
+    place.save(&old).await.unwrap();
+    let (mut kept_up, mut renewed) = keeper(&place, old);
+    (kept_up.given, kept_up.again) = (None, Some(AGAIN));
+    let running = tokio::spawn(kept_up.keep(Some(Duration::ZERO)));
+    let token = renewed.recv().await.unwrap().token;
+    assert_eq!(token.as_deref(), Some("old"));
+    running.abort();
+}
+
+#[test]
+fn what_is_around_a_header_is_not_part_of_it() {
+    let header = |value: &str| headers(&[("X-Key".into(), value.into())]);
+    assert_eq!(header(" a b\t\r\n").unwrap()["x-key"], "a b");
+    assert!(header("a\nb").is_err());
+}
+
+#[tokio::test]
+async fn what_proves_a_login_goes_to_no_other_host() {
+    let url = always("308 Moved\r\nLocation: http://localhost:1/token", "").await;
+    let failed = exchange(&login(&url)).await.unwrap_err();
+    assert!(
+        matches!(&failed, NoToken::NotNow(why) if why.contains("308")),
+        "{failed:?}"
+    );
+}
+
+#[test]
+fn only_a_server_that_was_asked_in_vain_is_taken_as_usual() {
+    let server = "https://as.h:5";
+    let error = AuthError::AuthorizationServersUnavailable {
+        resource_metadata_url: Url::parse("https://h/").unwrap(),
+        authorization_servers: vec![format!("{server}/tenant")],
+    };
+    let with = |error: &AuthError, known: &[(&str, bool)]| {
+        let known = known.iter().map(|(url, told)| ((*url).to_owned(), *told));
+        let learned = Learned {
+            known: known.collect(),
+            ..Learned::default()
+        };
+        usual_endpoints(error, &learned).map(|found| found.token_endpoint)
+    };
+    let token = Some(format!("{server}/token"));
+    assert_eq!(with(&error, &[(server, false)]), token);
+    assert_eq!(with(&error, &[(server, true)]), None);
+    assert_eq!(with(&error, &[]), None);
+    assert_eq!(with(&AuthError::PkceUnsupported, &[(server, false)]), None);
 }

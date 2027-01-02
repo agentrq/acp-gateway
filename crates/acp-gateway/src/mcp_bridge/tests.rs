@@ -138,6 +138,8 @@ async fn an_answer_is_not_asked_for_without_end() {
     let mut events = crate::sse::Events::default();
     events.push(b"id: 1\nretry: 1\n\n", |_| ());
     let mut asks = vec!["1".to_owned()];
+    let (answered, _answer) = oneshot::channel();
+    held(&relay.waiting).insert("1".into(), answered);
     let asking = relay.take_rest(&mut asks, events, Ok(()), |_, _| true);
     // It may ask once, as that takes no time at all.
     let why = asking.await;
@@ -296,8 +298,9 @@ async fn messages_go_to_another_host_without_what_signs_in() {
         stream.write_all(answer.as_bytes()).await.unwrap();
         asked.to_lowercase()
     };
+    let (on, _go_on) = oneshot::channel();
     let mut answers = Vec::new();
-    let (done, asked) = tokio::join!(relay.relay_to_stream(&said, &mut answers), asked);
+    let (done, asked) = tokio::join!(relay.relay_to_stream(&said, &mut answers, on), asked);
     assert!(done.is_ok());
     assert!(
         asked.starts_with("post /m ") && asked.contains("hello"),
