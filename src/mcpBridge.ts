@@ -96,6 +96,21 @@ function shownUrl(raw: string): string {
   }
 }
 
+/**
+ * Where the sse transport takes messages. They go with what signs in, so only
+ * to the host that is configured, and the way it is: a server behind a proxy
+ * may not know that.
+ */
+function endpointUrl(configured: string, named: string): string {
+  const url = new URL(configured);
+  const at = new URL(named, url);
+  if (at.hostname !== url.hostname) throw new Error("the server wants messages sent to another host");
+  url.pathname = at.pathname;
+  url.search = at.search;
+  url.hash = "";
+  return url.href;
+}
+
 /** The bridge's settings from its environment; a reason when they are unusable. */
 export function bridgeConfigFromEnv(env: Record<string, string | undefined> = process.env): BridgeConfig | string {
   const url = env[BRIDGE_ENV.url];
@@ -171,11 +186,8 @@ export async function readSse(
     if (enough) return;
   }
   if (buffer) feed(buffer);
-  // This event had no end, so it may not be whole. One that can come again does;
-  // what comes after it is asked for otherwise.
-  if (id !== undefined && progress.last !== undefined) return;
-  id = undefined;
-  dispatch();
+  // This event had no end, so it may not be whole. If not, it has to come again.
+  if (linesOf(data.join("\n")).length) dispatch();
 }
 
 /** One message per line, as stdio carries them: a JSON array is split up. */
@@ -203,7 +215,9 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
     output.write(line + "\n");
   };
   const headers = (extra: Record<string, string>): Record<string, string> => {
-    const out = { ...cfg.headers, ...extra };
+    const own = new Set(Object.keys(extra).map((name) => name.toLowerCase()));
+    const given = Object.entries(cfg.headers).filter(([name]) => !own.has(name.toLowerCase()));
+    const out: Record<string, string> = { ...Object.fromEntries(given), ...extra };
     if (cfg.tokenStore) {
       try {
         const stored = readTokenStoreStrictly(cfg.tokenStore)[cfg.tokenKey ?? cfg.url] as Partial<StoredMcpAuth> | undefined;
@@ -249,6 +263,9 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
   // Requests the server took without an answer: it may come on the listener.
   const later = new Set<unknown>();
   let listening = false;
+  const nothingComes = () => {
+    for (const id of later) settle(id, `${shown} closed its event stream before it answered`);
+  };
   const fromStream = (text: string) => {
     for (const line of linesOf(text)) {
       write(line);
@@ -272,7 +289,7 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
         .then((res) => {
           if (!res.ok || !res.body) throw new Error(`the server answered ${res.status}`);
           return readSse(res.body, fromStream, (path) => {
-            postUrl = new URL(path, cfg.url).toString();
+            postUrl = endpointUrl(cfg.url, path);
             resolve();
           });
         })
@@ -296,25 +313,30 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
     void listen(signal).then(
       () => {
         listening = false;
-        for (const id of later) settle(id, `${shown} closed its event stream before it answered`);
+        nothingComes();
       },
       () => {},
     );
   };
   const listen = async (signal: AbortSignal) => {
     const progress: SseProgress = {};
+    let heard = Date.now();
     for (let wait = SOON_MS; ; wait = Math.min(wait * 2, LATE_MS)) {
       const since = Date.now();
       try {
         const res = await fetchImpl(cfg.url, { headers: headers(sessionHeaders(resuming(progress))), signal });
-        if (res.ok && res.body && isSse(res)) await readSse(res.body, fromStream, undefined, progress);
-        else {
+        if (res.ok && res.body && isSse(res)) {
+          heard = Infinity;
+          await readSse(res.body, fromStream, undefined, progress);
+        } else {
           await res.body?.cancel();
           if (!passing(res.status)) return;
         }
       } catch {
         // Broken off; the next try tells whether the server is there.
       }
+      heard = Math.min(heard, Date.now());
+      if (Date.now() - heard > NOTHING_NEW_MS) nothingComes();
       if (Date.now() - since > LATE_MS / 2) wait = SOON_MS;
       await pause(Math.min(Math.max(wait, progress.retry ?? 0), LATE_MS), undefined, { signal });
     }
@@ -396,6 +418,8 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
       }
       sessionId = made.id;
       if (made.version) protocolVersion = made.version;
+      // The new session knows nothing of them.
+      nothingComes();
       openListener();
       return true;
     } catch (err) {
@@ -435,11 +459,19 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
     }
     // A stream may have answered already, or its end did.
     const refused = (reason: string) => {
+      if (msg.method === "notifications/initialized" && !listener) {
+        listening = false;
+        nothingComes();
+      }
       const rest = [...waiting].filter((id) => settle(id));
       if (rest.length || !ids.length) failed(rest, reason);
     };
     if (cfg.transport === "http" && msg.method === "initialize") initLine = line;
-    if (cfg.transport === "http" && msg.method === "notifications/initialized") initializedLine = line;
+    if (cfg.transport === "http" && msg.method === "notifications/initialized") {
+      initializedLine = line;
+      // From here on an answer may come there, also before this one's own does.
+      listening = true;
+    }
     let res: Response;
     let named: string | undefined;
     try {
@@ -514,7 +546,10 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
       try {
         const more = await fetchImpl(cfg.url, { headers: headers(sessionHeaders(resuming(progress))) });
         if (more.ok && isSse(more)) {
+          const opened = Date.now();
           await read(more);
+          // As long as the stream is open the server is at it.
+          since += Date.now() - opened;
           if (!broke || progress.last !== last) tries = TRIES;
           if (progress.last !== last) since = Date.now();
         } else {

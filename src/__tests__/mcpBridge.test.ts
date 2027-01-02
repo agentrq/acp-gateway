@@ -379,12 +379,13 @@ describe("runBridge when an answer or a stream breaks off", () => {
   it("has a whole message that was cut off come once", async () => {
     const news = { jsonrpc: "2.0", id: 9, method: "sampling/createMessage" };
     const event = `id: 2\ndata: ${JSON.stringify(news)}\n`;
-    const { written } = await run(http, [list], (c) =>
+    const { calls, written } = await run(http, [list], (c) =>
       c.method === "POST"
         ? sseResponse(`id: 1\nretry: 1\ndata:\n\n${event}`)
-        : sseResponse(`${event}\ndata: ${JSON.stringify(reply)}\n\n`),
+        : sseResponse(`data: ${JSON.stringify(reply)}\n\n`),
     );
     expect(written).toEqual([news, reply]);
+    expect(calls[1].headers["Last-Event-ID"]).toBe("2");
   });
 
   /** A server that takes calls with a 202, and answers as `listener` says. */
@@ -401,6 +402,19 @@ describe("runBridge when an answer or a stream breaks off", () => {
         { status: 200, headers: { "content-type": "text/event-stream" } },
       );
     expect((await taking(late, [initialized, list])).written).toEqual([reply]);
+    // Also when it took the call before it said that it is ready.
+    const early = await run(http, [initialized, list], async (c) => {
+      if (c.method === "GET") return late(JSON.stringify(reply));
+      if (JSON.parse(c.body!).id === undefined) await new Promise((r) => setTimeout(r, 20));
+      return new Response(null, { status: 202 });
+    });
+    expect(early.written).toEqual([reply]);
+    const never = await run(http, [initialized, list], async (c) => {
+      if (JSON.parse(c.body!).id !== undefined) return new Response(null, { status: 202 });
+      await new Promise((r) => setTimeout(r, 20));
+      return new Response(null, { status: 500 });
+    });
+    expect(never.written[0].error.message).toBe("http://srv closed its event stream before it answered");
     const refuse = async () => {
       await new Promise((r) => setTimeout(r, 30));
       return new Response(null, { status: 405 });
@@ -411,6 +425,70 @@ describe("runBridge when an answer or a stream breaks off", () => {
     // One that was cancelled is not waited for.
     const cancel = JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 2 } });
     expect((await taking(refuse, [initialized, list, cancel])).written).toEqual([]);
+  });
+
+  it("does not wait for what a lost session was to bring, nor for a server that stays away", async () => {
+    const third = list.replace('"id":2', '"id":3');
+    const ready = (c: Call) => JSON.parse(c.body!).method === "notifications/initialized";
+    let inits = 0;
+    const { written } = await run(http, [init, initialized, list, third], async (c) => {
+      if (c.method === "DELETE") return new Response(null);
+      if (c.method === "GET") return new Response(null, { status: 500 });
+      if (JSON.parse(c.body!).method === "initialize") {
+        return jsonResponse({ jsonrpc: "2.0", id: 1, result: {} }, { "mcp-session-id": `s${++inits}` });
+      }
+      if (ready(c)) return new Response(null, { status: 202 });
+      if (JSON.parse(c.body!).id === 2) return new Response(null, { status: 202 });
+      await new Promise((r) => setTimeout(r, 20));
+      return c.headers["Mcp-Session-Id"] === "s1"
+        ? new Response(null, { status: 404 })
+        : jsonResponse({ jsonrpc: "2.0", id: 3, result: {} });
+    });
+    expect(written.find((w) => w.id === 2).error.message).toContain("closed its event stream");
+    expect(written.find((w) => w.id === 3).result).toEqual({});
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const away = await run(http, [initialized, list], async (c) => {
+        if (c.method === "POST") return new Response(null, { status: 202 });
+        await new Promise((r) => setTimeout(r, 20));
+        vi.setSystemTime(Date.now() + 700_000);
+        return new Response(null, { status: 503 });
+      });
+      expect(away.written[0].error.message).toContain("closed its event stream");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not count the time the server keeps a stream open", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      let gets = 0;
+      const { written } = await run(http, [list], (c) => {
+        if (c.method === "POST") return sseResponse("id: 1\nretry: 1\ndata:\n\n");
+        if (++gets === 2) return sseResponse(`data: ${JSON.stringify(reply)}\n\n`);
+        const open = new ReadableStream({
+          pull(ctl) {
+            vi.setSystemTime(Date.now() + 700_000);
+            ctl.close();
+          },
+        }, { highWaterMark: 0 });
+        return new Response(open, { status: 200, headers: { "content-type": "text/event-stream" } });
+      });
+      expect(written).toEqual([reply]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("sends a header once, however it is written", async () => {
+    const headers = { "content-type": "text/odd", ACCEPT: "x", "X-Own": "1" };
+    const { calls } = await run({ ...http, headers }, [list], () => jsonResponse(reply));
+    expect(calls[0].headers).toEqual({
+      "X-Own": "1",
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+    });
   });
 
   it("gives up on one the server no longer has, or never brings", async () => {
@@ -836,6 +914,31 @@ describe("runBridge over the sse transport", () => {
       id: 3,
       error: { message: "Could not reach http://srv: the server closed its event stream" },
     });
+  });
+
+  it("sends messages to the host that is configured, and to no other", async () => {
+    const reply = { jsonrpc: "2.0", id: 2, result: {} };
+    const at = async (endpoint: string) => {
+      let answer!: () => void;
+      const { calls, written } = await run({ ...sse, url: "https://srv:5/sse?a=b#c" }, [list], (c) => {
+        if (c.method === "POST") {
+          answer();
+          return new Response(null, { status: 202 });
+        }
+        return new Response(
+          new ReadableStream({
+            start(ctl) {
+              ctl.enqueue(enc.encode(`event: endpoint\ndata: ${endpoint}\n\n`));
+              answer = () => ctl.enqueue(enc.encode(`data: ${JSON.stringify(reply)}\n\n`));
+            },
+          }),
+        );
+      });
+      return calls[1]?.url ?? written[0].error.message;
+    };
+    expect(await at("http://srv/m?s=1")).toBe("https://srv:5/m?s=1");
+    expect(await at("m")).toBe("https://srv:5/m");
+    expect(await at("//other/m")).toBe("Could not reach https://srv:5: the server wants messages sent to another host");
   });
 
   it("answers a call once, whatever becomes of its request after that", async () => {

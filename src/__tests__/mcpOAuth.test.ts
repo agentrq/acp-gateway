@@ -606,6 +606,17 @@ describe("mcpLogin", () => {
 });
 
 describe("mcpLogout", () => {
+  it("leaves a file with a mistake in it as it is, and so does a sign-in", async () => {
+    mkdirSync(join(dir, "nested"), { recursive: true });
+    writeFileSync(store, "{,}");
+    const server: McpServerConfig = { name: "docs", type: "http", url: "https://m/" };
+    const fetchImpl = vi.fn();
+    await expect(mcpLogout(server, { storePath: store })).rejects.toThrow();
+    await expect(mcpLogin(server, { storePath: store, fetch: fetchImpl as any })).rejects.toThrow();
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(readFileSync(store, "utf-8")).toBe("{,}");
+  });
+
   it("forgets a saved login, and says when there was none", async () => {
     const print = vi.fn();
     const server: McpServerConfig = { name: "docs", type: "http", url: "https://m/" };
@@ -718,7 +729,7 @@ describe("authorizeMcpServers", () => {
     clock = 1_080_000;
     await vi.advanceTimersByTimeAsync(540_000);
     expect(print).toHaveBeenCalledWith(expect.stringMatching(/Could not refresh the login for MCP server "m"/));
-    expect(vi.getTimerCount()).toBe(0);
+    expect(configs[0].headers).toEqual({});
     stop();
   });
 
@@ -790,15 +801,39 @@ describe("authorizeMcpServers", () => {
         .fn()
         .mockResolvedValueOnce(new Response("<html>Sign in to the Wi-Fi</html>"))
         .mockResolvedValueOnce(new Response(broken))
+        .mockResolvedValueOnce(new Response("<html>Maintenance</html>", { status: 403 }))
         .mockResolvedValueOnce(fresh());
       const { stop, token } = await start({ expiresAt: 1 }, fetchImpl);
-      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.advanceTimersByTimeAsync(20_000);
       expect(token()).toBe("Bearer fresh");
       stop();
       // A refusal may come with a 200 too.
       const refused = await start({ expiresAt: 1 }, async () => new Response('{"error":"invalid_grant"}'));
-      expect(refused.print).toHaveBeenCalledWith(expect.stringContaining("Sign in again with"));
-      expect(vi.getTimerCount()).toBe(0);
+      expect(refused.print).toHaveBeenCalledWith(expect.stringMatching(/\(.*\)\. Sign in again with/));
+      refused.stop();
+    });
+
+    it("waits for the next sign-in once one is over, without asking again", async () => {
+      for (const login of [{ expiresAt: 1 }, { expiresAt: 1, refreshToken: undefined }]) {
+        const fetchImpl = vi.fn(async () => new Response('{"error":"invalid_grant"}', { status: 400 }));
+        const { print, stop, token } = await start(login, fetchImpl);
+        const asked = fetchImpl.mock.calls.length;
+        await vi.advanceTimersByTimeAsync(180_000);
+        expect(token()).toBeUndefined();
+        expect(fetchImpl).toHaveBeenCalledTimes(asked);
+        expect(print).toHaveBeenCalledTimes(1);
+        writeTokenStore(store, at({ accessToken: "next", expiresAt: 9_000_000_000 }));
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(token()).toBe("Bearer next");
+        stop();
+      }
+    });
+
+    it("keeps the refresh token when the answer has an empty one", async () => {
+      const answer = JSON.stringify({ access_token: "fresh", refresh_token: "", expires_in: 3600 });
+      const { stop } = await start({ expiresAt: 1 }, async () => new Response(answer));
+      expect(readTokenStore(store)[URL]).toMatchObject({ accessToken: "fresh", refreshToken: "rt" });
+      stop();
     });
 
     it("keeps a login that cannot be saved, and saves it as soon as it can", async () => {
@@ -847,6 +882,10 @@ describe("authorizeMcpServers", () => {
       const { stop, token } = await start({}, fetchImpl);
       expect(token()).toBe("Bearer at");
       writeTokenStore(store, {});
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(token()).toBeUndefined();
+      // Not while the file cannot be read.
+      writeFileSync(store, "{");
       await vi.advanceTimersByTimeAsync(60_000);
       expect(token()).toBeUndefined();
       writeTokenStore(store, at({}));
