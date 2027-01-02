@@ -201,6 +201,11 @@ mod tests {
             (json!({ "id": "theme" }), false),
             (json!({ "id": "model_effort" }), false),
             (json!({ "id": "a", "name": "Model reasoning" }), false),
+            (json!({ "id": "model-thinking" }), false),
+            (
+                json!({ "id": "a_model", "category": "model_config" }),
+                false,
+            ),
             (
                 json!({ "id": "a_model", "category": "thought_level" }),
                 false,

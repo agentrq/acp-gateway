@@ -49,6 +49,15 @@ pub fn fake_agent() -> String {
         .into_owned()
 }
 
+/// Puts the fake agent at `path`. A copy cannot be run while another test
+/// starts a process, which has the copy open for writing for a moment.
+pub fn place_agent(path: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(fake_agent(), path).expect("a link");
+    #[cfg(not(unix))]
+    std::fs::copy(fake_agent(), path).expect("a copy");
+}
+
 /// A folder to run the gateway in, with a home of its own.
 pub struct Workspace {
     temp: Arc<TempDir>,

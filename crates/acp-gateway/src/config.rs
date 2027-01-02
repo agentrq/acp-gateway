@@ -495,6 +495,7 @@ mod tests {
             "other",
             "my AgentRQ",
             "agentrq-short",
+            "agentrq-0an2BXTfpGjX",
             "ACP-Gateway",
             "agentrq-0an2BXTfpGj",
             "AgentRQ-Workspace",
@@ -507,10 +508,10 @@ mod tests {
             })
             .collect();
         for (known, expected) in [
-            (6, "AgentRQ-Workspace"),
-            (5, "agentrq-0an2BXTfpGj"),
-            (4, "ACP-Gateway"),
-            (3, "my AgentRQ"),
+            (7, "AgentRQ-Workspace"),
+            (6, "agentrq-0an2BXTfpGj"),
+            (5, "ACP-Gateway"),
+            (4, "my AgentRQ"),
             (1, "other"),
         ] {
             assert_eq!(workspace(&servers[..known]).unwrap().name, expected);

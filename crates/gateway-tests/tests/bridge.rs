@@ -4,7 +4,7 @@
 mod common;
 
 use common::{PROMPT, bridged, handshake, open_session, ready};
-use gateway_tests::{Answer, Frame, Gateway, Server, Workspace, entry, fake_agent};
+use gateway_tests::{Answer, Frame, Gateway, Server, Workspace, entry, fake_agent, place_agent};
 use serde_json::json;
 
 #[tokio::test]
@@ -115,6 +115,26 @@ async fn passes_its_options_on_as_headers() {
         None,
         "a gateway the agent starts is not that session"
     );
+}
+
+#[tokio::test]
+async fn an_agents_name_beyond_ascii_is_encoded_and_one_too_long_left_out() {
+    let mut server = Server::start().await;
+    for (name, told) in [
+        ("ajan-日本".to_owned(), Some("ajan-%E6%97%A5%E6%9C%AC")),
+        ("日".repeat(15), None),
+    ] {
+        let workspace = Workspace::of(&server);
+        let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+        let agent = workspace.dir.join(file);
+        place_agent(&agent);
+        let args = ["--", agent.to_str().unwrap()];
+        let _gateway = Gateway::start(&workspace, &args).await;
+        let connection = server.welcome("c1").await;
+        let header = connection.header("x-agentrq-agent");
+        let header = header.map(|header| header.trim_end_matches(".exe"));
+        assert_eq!(header, told, "{name}");
+    }
 }
 
 #[tokio::test]
@@ -248,6 +268,8 @@ async fn gives_each_session_this_folder_and_the_servers_of_mcp_json() {
         "agentrq-workspace": entry(&server),
         "files": { "command": "files-mcp", "args": ["--root", "/"], "env": { "KEY": "v" } },
         "docs": { "type": "http", "url": "https://docs.example/mcp", "headers": { "Authorization": "Bearer d" } },
+        // No agent opens a socket for MCP.
+        "socket": { "url": "wss://socket.example/mcp", "headers": { "Authorization": "Bearer s" } },
     }));
     let mut gateway = Gateway::bridge(&workspace, &[]).await;
     let mut connection = server.welcome("c1").await;
@@ -281,6 +303,7 @@ async fn gives_each_session_this_folder_and_the_servers_of_mcp_json() {
                 { "type": "http", "name": "agentrq-workspace", "url": url, "headers": [] },
                 { "name": "files", "command": "files-mcp", "args": ["--root", "/"], "env": [{ "name": "KEY", "value": "v" }] },
                 { "type": "http", "name": "docs", "url": "https://docs.example/mcp", "headers": [{ "name": "Authorization", "value": "Bearer d" }] },
+                { "type": "http", "name": "socket", "url": "https://socket.example/mcp", "headers": [{ "name": "Authorization", "value": "Bearer s" }] },
                 { "type": "http", "name": "extra", "url": "https://extra.example", "headers": [] },
             ])
         );
