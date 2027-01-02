@@ -134,47 +134,94 @@ fn a_package_that_npm_left_out_is_named() {
     );
 }
 
-#[test]
-fn npx_fetches_again_what_it_could_not_fetch() {
-    let folder = installed("");
+/// What npx has installed, with a program for these platforms only.
+fn by_npx(platforms: &[&str]) -> (TempDir, PathBuf) {
+    let folder = installed("there");
     let npx = folder.path().join("_npx").join("0123");
     std::fs::create_dir_all(&npx).unwrap();
-    std::fs::rename(folder.path().join("node_modules"), npx.join("node_modules")).unwrap();
-    let scope = npx.join("node_modules").join("@agentrq");
-    for platform in PLATFORMS {
-        // npm makes the folders before it fills them, and may be cut off.
-        std::fs::remove_dir_all(scope.join(format!("acp-gateway-{platform}/bin"))).unwrap();
+    let scope = folder.path().join("node_modules/@agentrq");
+    for platform in PLATFORMS.iter().filter(|other| !platforms.contains(other)) {
+        std::fs::remove_dir_all(scope.join(format!("acp-gateway-{platform}"))).unwrap();
     }
-    let start = scope.join("acp-gateway/bin/acp-gateway.js");
-    let output = Command::new("node").arg(start).output().unwrap();
-    let why = told(&output);
-    assert_eq!(output.status.code(), Some(1), "{why}");
-    assert!(why.contains("Start it again"), "{why}");
-    assert!(!npx.exists() && npx.parent().unwrap().exists());
+    std::fs::rename(folder.path().join("node_modules"), npx.join("node_modules")).unwrap();
+    std::fs::write(npx.join("package-lock.json"), "{}").unwrap();
+    (folder, npx)
+}
+
+/// Starts it on a linux-arm64 machine, after `first`. It is not to get as far as
+/// to run a program.
+fn start_by_npx(npx: &Path, first: &str) -> Command {
+    let scope = npx.join("node_modules/@agentrq");
+    let code = format!(
+        "const fs = require('fs'), scope = {}, npx = {}; const own = scope + '/acp-gateway-linux-arm64'; \
+         for (const [name, value] of [['platform', 'linux'], ['arch', 'arm64']]) \
+           Object.defineProperty(process, name, {{ value }}); \
+         process.execve = (file) => {{ console.log(fs.readFileSync(file, 'utf8')); process.exit(0); }}; \
+         {first}; require(scope + '/acp-gateway/bin/acp-gateway.js');",
+        Value::from(scope.to_str().unwrap()),
+        Value::from(npx.to_str().unwrap()),
+    );
+    let mut command = Command::new("node");
+    command.args(["-e", &code]);
+    command
+}
+
+#[test]
+fn npx_fetches_again_what_it_could_not_fetch() {
+    let long_ago = "const old = new Date(Date.now() - 120000)";
+    for first in [
+        String::new(),
+        // npm makes the folders before it fills them, and may be cut off.
+        format!(
+            "{long_ago}; fs.mkdirSync(own + '/bin', {{ recursive: true }}); fs.utimesSync(own, old, old)"
+        ),
+        format!(
+            "{long_ago}; fs.mkdirSync(npx + '/concurrency.lock'); fs.utimesSync(npx + '/concurrency.lock', old, old)"
+        ),
+    ] {
+        let (_folder, npx) = by_npx(&[]);
+        let output = start_by_npx(&npx, &first).output().unwrap();
+        let why = told(&output);
+        assert_eq!(output.status.code(), Some(1), "{why}");
+        assert!(why.contains("npx fetches it anew"), "{first}: {why}");
+        // Another npx that waits for the lock needs the folder itself.
+        assert_eq!(std::fs::read_dir(&npx).unwrap().count(), 0, "{first}");
+    }
 }
 
 /// Two kinds of machine may share a home folder, and so what npx keeps there.
 #[test]
 fn another_machines_program_is_left_alone() {
-    let folder = installed("");
-    let npx = folder.path().join("_npx").join("0123");
-    std::fs::create_dir_all(&npx).unwrap();
-    let scope = folder.path().join("node_modules/@agentrq");
-    for platform in PLATFORMS.iter().filter(|other| **other != "linux-x64") {
-        std::fs::remove_dir_all(scope.join(format!("acp-gateway-{platform}"))).unwrap();
-    }
-    std::fs::rename(folder.path().join("node_modules"), npx.join("node_modules")).unwrap();
-    let start = npx.join("node_modules/@agentrq/acp-gateway/bin/acp-gateway.js");
-    let code = format!(
-        "Object.defineProperty(process, 'platform', {{ value: 'linux' }}); \
-         Object.defineProperty(process, 'arch', {{ value: 'arm64' }}); require({});",
-        Value::from(start.to_str().unwrap())
-    );
-    let output = Command::new("node").args(["-e", &code]).output().unwrap();
+    let (_folder, npx) = by_npx(&["linux-x64"]);
+    let output = start_by_npx(&npx, "").output().unwrap();
     let why = told(&output);
     assert_eq!(output.status.code(), Some(1), "{why}");
     assert!(why.contains("npm_config_cache"), "{why}");
-    assert!(start.exists());
+    assert_eq!(std::fs::read_dir(&npx).unwrap().count(), 2);
+}
+
+#[test]
+fn an_install_that_goes_on_is_waited_for() {
+    let (_folder, npx) = by_npx(&[]);
+    let lock = npx.join("concurrency.lock");
+    std::fs::create_dir(&lock).unwrap();
+    let waiting = start_by_npx(&npx, "")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let bin = npx.join("node_modules/@agentrq/acp-gateway-linux-arm64/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("acp-gateway"), "fetched").unwrap();
+    std::fs::remove_dir(&lock).unwrap();
+    let output = waiting.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "fetched");
+
+    // An npm without the lock: all there is to see is that it has just begun.
+    let (_folder, npx) = by_npx(&[]);
+    let output = start_by_npx(&npx, "fs.mkdirSync(own)").output().unwrap();
+    assert!(told(&output).contains("in a minute"), "{}", told(&output));
+    assert_eq!(std::fs::read_dir(&npx).unwrap().count(), 2);
 }
 
 /// npm moves a package away before it puts the next version there, which only

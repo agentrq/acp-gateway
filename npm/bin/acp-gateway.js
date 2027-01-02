@@ -12,7 +12,9 @@ const { name, version, optionalDependencies } = require("../package.json");
 
 const windows = process.platform === "win32";
 const machine = `${process.platform}-${process.arch}`;
-const DAY = 24 * 60 * 60 * 1000;
+const MINUTE = 60 * 1000;
+const DAY = 24 * 60 * MINUTE;
+const LOCK = "concurrency.lock";
 
 function program() {
   const own = `${name}-${machine}`;
@@ -27,8 +29,13 @@ function program() {
   try {
     return require.resolve(`${own}/${file(machine)}`);
   } catch {
+    const npx = /^(.*[\\/]_npx[\\/][^\\/]+)[\\/]node_modules[\\/]/.exec(__dirname);
+    const again = npx
+      ? mended(npx[1])
+      : { how: "Install it again, and not from a node_modules folder of another machine." };
+    if (again.program) return again.program;
     fail(
-      `npm did not install ${own}, which has the program for this machine. ${remedy()} ` +
+      `npm did not install ${own}, which has the program for this machine. ${again.how} ` +
         "If that does not help, see whether npm is set to leave out optional packages.",
     );
   }
@@ -41,29 +48,61 @@ function file(platform) {
 
 /**
  * npm takes it for a success when it could not fetch the program, and npx would
- * never try again. Without its folder it does, so that is removed. With a program
- * for another machine it stays: one that shares the folder may run it.
+ * never try again. It does with its folder empty. With a program for another
+ * machine the folder stays as it is: one that shares it may run that.
+ *
+ * Another npx may be installing there right now, and then has the program soon.
  */
-function remedy() {
-  const npx = /^(.*[\\/]_npx[\\/][^\\/]+)[\\/]node_modules[\\/]/.exec(__dirname);
-  if (!npx) return "Install it again, and not from a node_modules folder of another machine.";
-  const scope = path.join(__dirname, "..", "..");
-  const another = Object.keys(optionalDependencies).some((own) => {
-    const platform = own.slice(name.length + 1);
-    const program = path.join(scope, own.split("/")[1], file(platform));
-    return platform !== machine && fs.existsSync(program);
-  });
-  if (another) {
-    return (
-      `${npx[1]} has the one for another kind of machine. If that still uses it, set npm_config_cache ` +
-      "to a folder of this machine's own. Otherwise delete it. Then start again."
-    );
+function mended(folder) {
+  const at = (platform) => path.join(__dirname, "..", "..", `acp-gateway-${platform}`);
+  const has = (platform) => fs.existsSync(path.join(at(platform), file(platform)));
+  const platforms = Object.keys(optionalDependencies).map((own) => own.slice(name.length + 1));
+  try {
+    return locked(folder, () => {
+      if (has(machine)) return { program: path.join(at(machine), file(machine)) };
+      if (platforms.some(has)) {
+        return {
+          how:
+            `${folder} has the one for another kind of machine. If that still uses it, set npm_config_cache ` +
+            "to a folder of this machine's own. Otherwise delete it. Then start again.",
+        };
+      }
+      // An older npm has no lock.
+      const own = fs.statSync(at(machine), { throwIfNoEntry: false });
+      if (own && Date.now() - own.mtimeMs < MINUTE) {
+        return { how: "It may be about to. Start it again in a minute." };
+      }
+      for (const entry of fs.readdirSync(folder)) {
+        if (entry !== LOCK) fs.rmSync(path.join(folder, entry), { recursive: true });
+      }
+      return { how: "Start it again: npx fetches it anew then." };
+    });
+  } catch {
+    return { how: `Delete ${folder} and start again.` };
+  }
+}
+
+/**
+ * Does `work` while no npm installs into `folder`. This is npm's own lock, which
+ * it touches every second, and takes for left behind after a minute.
+ */
+function locked(folder, work) {
+  const lock = path.join(folder, LOCK);
+  for (;;) {
+    try {
+      fs.mkdirSync(lock);
+      break;
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+    }
+    const held = fs.statSync(lock, { throwIfNoEntry: false });
+    if (held && Date.now() - held.mtimeMs > MINUTE) fs.rmdirSync(lock);
+    else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
   }
   try {
-    fs.rmSync(npx[1], { recursive: true });
-    return "Start it again: npx fetches it anew then.";
-  } catch {
-    return `Delete ${npx[1]} and start again.`;
+    return work();
+  } finally {
+    fs.rmdirSync(lock);
   }
 }
 

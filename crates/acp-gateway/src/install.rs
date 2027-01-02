@@ -471,18 +471,26 @@ fn installed(folder: &Path, cmd: &str) -> Option<PathBuf> {
 /// Puts what is ready in the first place that is free, and returns its program.
 /// What is there already is never touched: an agent may be running from it.
 /// Another gateway may have been faster, and then its program is the one.
+///
+/// One place after the other, and each as it is once it is taken: so gateways
+/// that install at once all end with the same one, and keep no second.
 async fn put(ready: &Path, folder: &Path, cmd: &str) -> std::io::Result<PathBuf> {
     let until = Instant::now() + IN_USE;
     loop {
-        if let Some(program) = installed(folder, cmd) {
-            return Ok(program);
-        }
         let mut failed = None;
-        if let Some(free) = places(folder).find(|place| !place.exists()) {
-            failed = std::fs::rename(ready, free).err();
-        }
-        if let Some(program) = installed(folder, cmd) {
-            return Ok(program);
+        for place in places(folder) {
+            let moved = if place.exists() {
+                Ok(())
+            } else {
+                std::fs::rename(ready, &place)
+            };
+            if let Some(program) = inside(&place, cmd).filter(|program| program.exists()) {
+                return Ok(program);
+            }
+            if !place.exists() {
+                failed = moved.err();
+                break;
+            }
         }
         if Instant::now() >= until {
             let broken = || std::io::Error::other("only broken installs are there; delete them");
