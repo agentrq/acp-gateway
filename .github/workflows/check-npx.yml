@@ -24,8 +24,8 @@ jobs:
       run:
         shell: bash
     env:
-      WANTED: 0.6.0-next.2
-      OLDER: 0.5.18
+      WANTED: 0.6.0
+      OLDER: 0.5.19
     steps:
       - uses: actions/setup-node@v7
         with:
