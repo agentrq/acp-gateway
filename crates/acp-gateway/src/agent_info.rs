@@ -93,6 +93,7 @@ mod tests {
             (Value::Null, "./run me"),
             (json!({ "name": " ", "version": "1" }), "./run me"),
             (json!({ "name": " a ", "title": "a" }), "a"),
+            (json!({ "name": "a", "version": "1" }), "a 1"),
             (
                 json!({ "name": "a", "title": "A", "version": "1" }),
                 "a — A 1",

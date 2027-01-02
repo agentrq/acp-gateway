@@ -178,7 +178,10 @@ mod tests {
         assert_eq!(half(29), "x 1 50% 1.0 MB/2.0 MB");
         assert_eq!(half(9), "x 1 50% 1");
         assert_eq!(line("x", MB, None, SECOND, 80), "x 1.0 MB 1.0 MB/s");
+        assert_eq!(line("x", MB, None, SECOND, 8), "x 1.0 MB");
         assert_eq!(line("x", 0, Some(0), SECOND, 80), "x 0 B");
+        let nearly = line("x", 999, Some(1000), SECOND, 200);
+        assert!(nearly.contains("] 99% "), "{nearly}");
         let over = line("x", 3 * MB, Some(2 * MB), SECOND, 200);
         assert!(over.contains("] 100% 2.0 MB/2.0 MB"), "{over}");
     }

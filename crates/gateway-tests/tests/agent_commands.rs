@@ -1,6 +1,6 @@
 //! The commands that ask the agent something and exit. None needs a workspace.
 
-use gateway_tests::{Agent, Finished, Gateway, Workspace, fake_agent};
+use gateway_tests::{Agent, Finished, Gateway, Workspace, fake_agent, place_agent};
 use serde_json::{Value, json};
 
 /// Starts `args` and answers the agent's `initialize` with `said`.
@@ -37,6 +37,8 @@ fn models() -> Value {
 fn modes() -> Value {
     json!({ "currentModeId": "ask", "availableModes": [
         { "id": "ask", "name": "Ask", "description": "asks first" }, { "id": "code", "name": "Code" },
+        // Which to offer people is for AgentRQ to say.
+        { "id": "bypassPermissions", "name": "Bypass", "description": null },
     ] })
 }
 
@@ -64,7 +66,7 @@ async fn lists_models_and_modes_from_an_empty_folder() {
         finished.stdout,
         format!(
             "Models supported by \"{name}\":\n\n    m1            Model One        — small\n  * m2 (current)  [Big] Model Two\n\n\
-             Modes:\n\n  * ask (current) — asks first\n    code\n"
+             Modes:\n\n  * ask (current) — asks first\n    code\n    bypassPermissions\n"
         )
     );
     assert!(cfg!(windows) || !std::path::Path::new(&folder).exists());
@@ -91,7 +93,7 @@ async fn lists_models_for_a_program() {
             { "id": "m1", "name": "Model One", "description": "small", "current": false },
             { "id": "m2", "name": "Model Two", "description": "", "current": true },
         ],
-        "modes": [{ "id": "ask", "name": "Ask", "description": "asks first" }, { "id": "code", "name": "Code" }],
+        "modes": [{ "id": "ask", "name": "Ask", "description": "asks first" }, { "id": "code", "name": "Code" }, { "id": "bypassPermissions", "name": "Bypass" }],
         "currentMode": "ask",
     });
     assert_eq!(
@@ -179,6 +181,25 @@ async fn describes_the_agent() {
         "PROMPT CONTENT\n  image             yes\n  audio             no\n",
         "MCP TRANSPORTS\n  http  yes\n  sse   no\n  acp   no\n",
         "AUTHENTICATION\n  logout  no\n\n  Login methods:\nThe agent advertises no authentication methods — no login is needed.\n",
+    ] {
+        assert!(
+            finished.stdout.contains(part),
+            "{part:?} is not in {}",
+            finished.stdout
+        );
+    }
+
+    let said = json!({ "protocolVersion": 2, "authMethods": methods(), "agentCapabilities": {
+        "loadSession": false, "sessionCapabilities": { "list": null, "delete": {}, "fork": {} }, "auth": { "logout": {} },
+    } });
+    let (gateway, agent) = ask(&["--agent-info"], said).await;
+    let finished = end(gateway, agent).await;
+    for part in [
+        "\nACP protocol version 2\n",
+        "  session/load    no\n  session/list    no\n",
+        "  session/delete  yes\n  session/fork    yes\n",
+        "AUTHENTICATION\n  logout  yes\n\n  Login methods:\n",
+        "Browser",
     ] {
         assert!(
             finished.stdout.contains(part),
@@ -515,15 +536,6 @@ async fn checks_an_agent_that_knows_no_way_to_sign_in() {
             assert!(finished.stderr.contains(said), "{}", finished.stderr);
         }
     }
-}
-
-/// Puts the fake agent at `path`. A copy cannot be run while another test
-/// starts a process, which has the copy open for writing for a moment.
-fn place_agent(path: &std::path::Path) {
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(fake_agent(), path).expect("a link");
-    #[cfg(not(unix))]
-    std::fs::copy(fake_agent(), path).expect("a copy");
 }
 
 #[tokio::test]

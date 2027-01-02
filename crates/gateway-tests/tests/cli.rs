@@ -1,6 +1,6 @@
 //! The command line: options, where `.mcp.json` comes from, and the registry.
 
-use gateway_tests::{Answer, FileServer, Gateway, Server, Workspace, entry, fake_agent};
+use gateway_tests::{Answer, FileServer, Gateway, Server, Web, Workspace, entry, fake_agent};
 use serde_json::{Value, json};
 
 async fn run(workspace: &Workspace, args: &[&str]) -> gateway_tests::Finished {
@@ -124,6 +124,43 @@ async fn names_what_is_wrong_with_a_config() {
             .contains("Could not read the MCP config at "),
         "{}",
         finished.stderr
+    );
+}
+
+#[tokio::test]
+async fn says_where_a_config_is_broken_and_not_what_is_there() {
+    let workspace = Workspace::empty();
+    workspace.write("given.json", r#"{"key":"sk-secret",}"#);
+    // The one that is used is of another workspace.
+    workspace.write("../.mcp.json", r#"{"key":sk-secret}"#);
+    workspace.write("../../.mcp.json", r#"{"mcpServers":{"a":{"command":"x"}}}"#);
+
+    let given = run(&workspace, &["--mcp-json", "given.json", "--", "x"]).await;
+    let found = run(&workspace, &["--", "x"]).await;
+    for finished in [&given, &found] {
+        let said = &finished.stderr;
+        assert_eq!(finished.code, Some(1), "{said}");
+        assert!(!said.contains("sk-secret"), "{said}");
+    }
+    let place = "line 1 column 20";
+    assert!(given.stderr.contains(place), "{}", given.stderr);
+    let passed_over: Vec<_> = found
+        .stderr
+        .lines()
+        .filter(|line| line.contains("Passing over"))
+        .collect();
+    // Nothing is said of the folders that have none.
+    assert_eq!(passed_over.len(), 1, "{}", found.stderr);
+    let near = workspace.dir.parent().unwrap().join(".mcp.json");
+    let why = format!(
+        "[config] Passing over {}, which is not valid JSON",
+        near.display()
+    );
+    assert!(passed_over[0].starts_with(&why), "{}", found.stderr);
+    assert!(
+        found.stderr.contains("No HTTP MCP server found"),
+        "{}",
+        found.stderr
     );
 }
 
@@ -281,6 +318,22 @@ async fn lists_the_registry_for_people_and_for_programs() {
         { "id": "elsewhere", "name": "Elsewhere", "runtimes": [] },
     ] });
     assert_eq!(finished.stdout, format!("{expected}\n"));
+}
+
+#[tokio::test]
+async fn asks_the_acp_projects_registry_unless_told_otherwise() {
+    // A proxy is told where a request is to go, and lets none out.
+    let mut proxy = Web::start().await;
+    let url = proxy.url.clone();
+    let env = [("NODE_USE_ENV_PROXY", "1"), ("HTTPS_PROXY", &*url)];
+    for args in [&["--list-agents"][..], &["--agent-info", "--agent", "x"]] {
+        let gateway = Gateway::start_with(&Workspace::empty(), args, &env).await;
+        let registry = "cdn.agentclientprotocol.com:443";
+        let asked = proxy.asked_for("CONNECT", registry).await;
+        asked.answer(Answer::new(403, "")).await;
+        let finished = gateway.finish().await;
+        assert_eq!(finished.code, Some(1), "{args:?}: {}", finished.stderr);
+    }
 }
 
 #[tokio::test]
