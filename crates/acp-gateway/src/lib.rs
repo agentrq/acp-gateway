@@ -154,7 +154,7 @@ async fn carry_out(options: &Options, folder: &Path) -> Result<Exit, String> {
     let endpoint = endpoint::endpoint(url, given).ok_or_else(|| {
         format!(
             "acp-gateway cannot work out the AgentRQ endpoint from \"{}\"; pass --acp-url",
-            given.unwrap_or(url)
+            endpoint::shown(given.unwrap_or(url))
         )
     })?;
     let (launch, mut signals) = match launch(options, folder, workspace.env.clone()).await? {

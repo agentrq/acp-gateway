@@ -39,11 +39,13 @@ impl Bridge {
             }
             return;
         }
+        // Counted even when it is dropped: a resumed connection would send it,
+        // and all after it, again.
+        self.count_received();
         if frame.contains('\n') {
             return self
                 .say("[acp-gateway] Dropped a frame from AgentRQ that contains a newline.".into());
         }
-        self.count_received();
         let Some(message) = Message::read(&frame) else {
             return self.tell(frame);
         };

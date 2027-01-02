@@ -38,6 +38,15 @@ pub fn endpoint(mcp_url: &str, given: Option<&str>) -> Option<String> {
     Some(url.into())
 }
 
+/// An address as a message may show it: without the parts that can sign someone in.
+pub fn shown(url: &str) -> String {
+    let bare = url.split(['?', '#']).next().unwrap_or_default();
+    let host = bare.find("//").map_or(0, |at| at + 2);
+    let path = bare[host..].find('/').map_or(bare.len(), |at| host + at);
+    let name = bare[host..path].rfind('@').map_or(host, |at| host + at + 1);
+    format!("{}{}", &bare[..host], &bare[name..])
+}
+
 /// The same endpoint over plain HTTP, to ask before connecting.
 pub fn preflight_url(endpoint: &str) -> String {
     match endpoint.split_once(':') {
@@ -270,6 +279,24 @@ mod tests {
                 .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
                 .collect(),
             ..McpServer::default()
+        }
+    }
+
+    #[test]
+    fn an_address_is_shown_without_what_signs_in() {
+        for (url, expected) in [
+            (
+                "htps://me:pw@w.example/mcp?token=secret#x",
+                "htps://w.example/mcp",
+            ),
+            ("//me:pw@w.example", "//w.example"),
+            ("https://w.example/a@b", "https://w.example/a@b"),
+            ("w.example?token=secret\nmore", "w.example"),
+            ("me@w.example/a", "w.example/a"),
+            ("no url", "no url"),
+            ("", ""),
+        ] {
+            assert_eq!(shown(url), expected);
         }
     }
 
