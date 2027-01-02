@@ -945,7 +945,8 @@ export async function resolveAgentCommand(
   explicitCommand: string[],
   fetchImpl: typeof fetch = fetch,
   npxCached: (pkg: string) => Promise<boolean> = npxHolds,
-  npxBin: (pkg: string) => Promise<string | undefined> = npxUnlinkedBin,
+  npxBin: (pkg: string, way: string) => Promise<string | undefined> = (pkg, way) =>
+    npxUnlinkedBin(pkg, spawn, undefined, undefined, way),
 ): Promise<{ command: string[]; env?: Record<string, string> }> {
   if (!options.agentId) return { command: explicitCommand };
 
@@ -965,12 +966,12 @@ export async function resolveAgentCommand(
     `[registry] Running "${options.agentId}" via ${spec.kind}: ${spec.command} ${spec.args.join(" ")}`,
   );
 
-  if (spec.kind === "npx" && spec.args[0] === "-y") {
+  if (spec.kind === "npx") {
     // A package npm installs without its command — cline@3.0.76 is one — has
     // npx fail with "not found" however often it is started. Its own program
     // is still in the package, so run that.
-    const [, pkgSpec, ...agentArgs] = spec.args;
-    const bin = await npxBin(pkgSpec);
+    const [way, pkgSpec, ...agentArgs] = spec.args;
+    const bin = await npxBin(pkgSpec, way);
     if (bin) {
       console.error(
         `[registry] npm installed "${pkgSpec}" without its command; running its program directly: ${bin}`,
@@ -999,21 +1000,22 @@ export function packageName(pkgSpec: string): string {
 
 /**
  * The program of an npx package whose command npm did not link, or undefined
- * when the command is there (or the package cannot be read). Installs the
- * package as npx would on the agent's first start, and asks npx where.
+ * when the command is there (or the package cannot be read). With `-y` for
+ * `way` it installs the package, as npx would on the agent's first start.
  */
 export async function npxUnlinkedBin(
   pkgSpec: string,
   run: typeof spawn = spawn,
   exists: (p: string) => boolean = existsSync,
   read: (p: string) => string = (p) => readFileSync(p, "utf8"),
+  way = "-y",
 ): Promise<string | undefined> {
   const target = spawnTarget("npx");
   const pathVar = await new Promise<string>((resolve) => {
     let out = "";
     const child = run(
-      ...spawnArgsFor(target, ["-y", "-p", pkgSpec, "--", "node", "-e", "process.stdout.write(process.env.PATH || '')"]),
-      { stdio: ["ignore", "pipe", "ignore"], shell: needsShell(target) },
+      ...spawnArgsFor(target, [way, "-p", pkgSpec, "--", "node", "-e", "process.stdout.write(process.env.PATH || '')"]),
+      { stdio: ["ignore", "pipe", "ignore"], shell: needsShell(target), cwd: way === "--no" ? tmpdir() : undefined },
     );
     child.stdout?.on("data", (chunk: Buffer) => (out += chunk.toString()));
     child.on("error", () => resolve(""));
@@ -1042,7 +1044,8 @@ export async function npxUnlinkedBin(
 
 /**
  * Whether npx already holds a package, asked of npm itself: `npx --no`
- * refuses, rather than installs, a package it does not have.
+ * refuses, rather than installs, a package it does not have. Asked elsewhere,
+ * where a copy that belongs to the project here is out of reach.
  */
 export function npxHolds(pkg: string, run: typeof spawn = spawn): Promise<boolean> {
   const target = spawnTarget("npx");
@@ -1050,6 +1053,7 @@ export function npxHolds(pkg: string, run: typeof spawn = spawn): Promise<boolea
     const child = run(...spawnArgsFor(target, ["--no", "-p", pkg, "--", "node", "-e", ""]), {
       stdio: "ignore",
       shell: needsShell(target),
+      cwd: tmpdir(),
     });
     child.on("error", () => resolve(false));
     child.on("exit", (code) => resolve(code === 0));

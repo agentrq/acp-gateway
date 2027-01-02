@@ -428,44 +428,21 @@ describe("agentInstall", () => {
       return dir;
     }
 
-    it("replaces what has no program, and keeps what another gateway installed", async () => {
+    it("goes beside what has no program, and keeps what another gateway installed", async () => {
       const to = await folder("x", "half");
-      for (const text of ["first", "second"]) {
-        await moveInto(await folder(text, "demo", text), to, "./demo", 1_000);
-        expect(await readFile(path.join(to, "demo"), "utf8")).toBe("first");
+      for (const name of ["first", "second"]) {
+        const program = await moveInto(await folder(name, "demo"), to, "./demo", 0);
+        expect(program).toBe(path.join(cacheDir, "x-2", "demo"));
       }
-      expect(existsSync(path.join(to, "half"))).toBe(false);
       // The one that was not needed is its caller's to remove.
-      expect((await readdir(cacheDir)).sort()).toEqual(["second", "x"]);
-    });
-
-    it("lets many gateways install at once", async () => {
-      for (let round = 0; round < 30; round++) {
-        const to = await folder(`to${round}`, "half");
-        const ready = await Promise.all([1, 2, 3, 4].map((n) => folder(`from${round}-${n}`, "demo")));
-        await Promise.all(ready.map((from) => moveInto(from, to, "demo", 1_000)));
-        expect(existsSync(path.join(to, "demo"))).toBe(true);
-      }
-    });
-
-    it("has installed the agent also when what was there cannot be removed", async () => {
-      const to = await folder("to", "half");
-      const locked = await folder("to/locked", "file");
-      await chmod(locked, 0o555);
-      await moveInto(await folder("from", "demo"), to, "demo", 1_000);
-      expect(await readdir(to)).toEqual(["demo"]);
-      await chmod(path.join(cacheDir, "to.from.old", "locked"), 0o755);
-    });
-
-    it("takes away a lock that nobody holds", async () => {
-      const [from, to] = [await folder("from", "demo"), await folder("to", "half")];
-      await mkdir(`${to}.lock`);
-      await expect(moveInto(from, to, "demo", 0)).rejects.toThrow();
+      expect((await readdir(cacheDir)).sort()).toEqual(["second", "x", "x-2"]);
       expect(existsSync(path.join(to, "half"))).toBe(true);
-      const before = new Date(Date.now() - 60_000);
-      await utimes(`${to}.lock`, before, before);
-      await moveInto(from, to, "demo", 1_000);
-      expect(await readdir(cacheDir)).toEqual(["to"]);
+    });
+
+    it("says so when no place is left", async () => {
+      const from = await folder("from", "demo");
+      for (const name of ["x", ...[2, 3, 4, 5, 6, 7, 8, 9].map((n) => `x-${n}`)]) await folder(name, "half");
+      await expect(moveInto(from, path.join(cacheDir, "x"), "demo", 0)).rejects.toThrow(/Only broken installs/);
     });
 
     it("tries again for a while, and then says why it cannot", async () => {
@@ -475,9 +452,20 @@ describe("agentInstall", () => {
       const moving = moveInto(from, to, "demo", 5_000);
       await new Promise((resolve) => setTimeout(resolve, 50));
       await mkdir(path.dirname(to));
-      await moving;
-      expect(existsSync(path.join(to, "demo"))).toBe(true);
+      expect(existsSync(await moving)).toBe(true);
     });
+  });
+
+  it("takes a warning of unzip for no failure, and of no other tool", async () => {
+    const bin = path.join(cacheDir, "bin");
+    await mkdir(bin);
+    for (const tool of ["unzip", "other"]) {
+      await writeFile(path.join(bin, tool), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    }
+    vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+    await runExtractionTool("unzip", [], cacheDir);
+    await expect(runExtractionTool("other", [], cacheDir)).rejects.toThrow(/code=1/);
+    vi.unstubAllEnvs();
   });
 
   it("removes what was left long ago, and nothing else", async () => {
@@ -488,6 +476,13 @@ describe("agentInstall", () => {
       if (!name.endsWith(".new")) await utimes(at(name), before, before);
     }
     await writeFile(path.join(cacheDir, "a file"), "");
+    // One that cannot be removed is no failure.
+    const stuck = at("darwin-aarch64.old");
+    await writeFile(path.join(stuck, "file"), "");
+    await utimes(stuck, before, before);
+    await chmod(stuck, 0o555);
+    await sweepStaging(cacheDir, "darwin-aarch64");
+    await chmod(stuck, 0o755);
     await sweepStaging(cacheDir, "linux-x86_64");
     expect((await readdir(path.join(cacheDir, "x@1"))).sort()).toEqual([
       "darwin-aarch64.old",

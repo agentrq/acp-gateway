@@ -1231,7 +1231,7 @@ describe("index", () => {
       );
       errorSpy.mockRestore();
 
-      expect(npxBin).toHaveBeenCalledWith("@google/gemini-cli@0.58.0");
+      expect(npxBin).toHaveBeenCalledWith("@google/gemini-cli@0.58.0", "-y");
       expect(resolved.command[0]).toMatch(/^npx/);
       expect(resolved.command.slice(1)).toEqual(["-y", "@google/gemini-cli@0.58.0", "--acp"]);
       expect(resolved.env).toEqual({ K: "v" });
@@ -1254,13 +1254,16 @@ describe("index", () => {
         }),
       });
       const npxCached = vi.fn().mockResolvedValue(true);
+      const npxBin = vi.fn().mockResolvedValue(undefined);
 
       const check = await resolveAgentCommand(
         options({ agentId: "gemini", command: "list-models", json: true }),
         [],
         fetchImpl as any,
         npxCached,
+        npxBin,
       );
+      expect(npxBin).toHaveBeenCalledWith("@google/gemini-cli@0.58.0", "--no");
       const listing = await resolveAgentCommand(
         options({ agentId: "gemini", command: "list-models" }),
         [],
@@ -2201,7 +2204,7 @@ describe("index", () => {
 
       await expect(npxHolds("@google/gemini-cli@0.58.0", run)).resolves.toBe(true);
       expect(run.mock.calls[0][1]).toEqual(["--no", "-p", "@google/gemini-cli@0.58.0", "--", "node", "-e", ""]);
-      expect(run.mock.calls[0][2]).toMatchObject({ stdio: "ignore" });
+      expect(run.mock.calls[0][2]).toMatchObject({ stdio: "ignore", cwd: tmpdir() });
     });
 
     it("takes a refusal, or no npx at all, as not held", async () => {
@@ -2250,6 +2253,8 @@ describe("index", () => {
       const exists = (p: string) => p === program;
       const read = () => JSON.stringify({ bin: { cline: "bin/cline" } });
       await expect(npxUnlinkedBin("cline@3.0.76", run, exists, read)).resolves.toBe(program);
+      await expect(npxUnlinkedBin("cline@3.0.76", run, exists, read, "--no")).resolves.toBe(program);
+      expect(run.mock.calls.map(([, args, how]: any) => [args[0], how.cwd])).toEqual([["-y", undefined], ["--no", tmpdir()]]);
       expect(run.mock.calls[0][1]).toEqual(expect.arrayContaining(["-y", "-p", "cline@3.0.76", "--", "node"]));
     });
 

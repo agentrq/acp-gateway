@@ -12,8 +12,8 @@
 
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { chmod, mkdir, mkdtemp, open, readdir, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
-import { existsSync, rmSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { existsSync, renameSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import * as path from "node:path";
 import { createDownloadProgress, type DownloadProgress } from "./progress.js";
@@ -237,7 +237,8 @@ export async function runExtractionTool(
       ),
     );
     child.on("exit", (code: number | null) => {
-      if (code === 0) return resolve();
+      // `unzip` has unpacked everything then, and only warns.
+      if (code === 0 || (code === 1 && command === "unzip")) return resolve();
       reject(new Error(`"${command}" failed to unpack the agent archive (code=${code}): ${stderr.trim()}`));
     });
   });
@@ -325,17 +326,17 @@ export async function installBinaryAgent({
   // The tools that unpack it, and the agent, run in other folders than this.
   cacheDir = path.resolve(cacheDir ?? defaultCacheDir(platform));
   const dir = installDir(cacheDir, agent.id, platformTarget, agent.version);
-  const executable = resolveExecutable(dir, target.cmd);
-  const spec: LaunchSpec = {
-    command: executable,
+  const launch = (command: string): LaunchSpec => ({
+    command,
     args: target.args ?? [],
     env: target.env,
     kind: "binary",
-  };
+  });
 
-  if (existsSync(executable)) {
+  const cached = installedProgram(dir, target.cmd);
+  if (cached) {
     debug(`[registry] Using cached ${agent.id} ${agent.version} from ${dir}`);
-    return spec;
+    return launch(cached);
   }
   if (!install) throw new AgentNotInstalled(agent.id);
 
@@ -365,9 +366,11 @@ export async function installBinaryAgent({
       // Something in it is still open, and the gateway has to go.
     }
   });
+  let program: string;
   try {
-    await extractArchive(data, archiveKind(target.archive), staging, target.cmd, platform);
-    const staged = resolveExecutable(staging, target.cmd);
+    const unpacked = path.join(staging, "agent");
+    await extractArchive(data, archiveKind(target.archive), unpacked, target.cmd, platform);
+    const staged = resolveExecutable(unpacked, target.cmd);
     if (!existsSync(staged)) {
       throw new Error(
         `The archive for "${agent.id}" does not contain "${target.cmd}" where the registry says it should.`,
@@ -376,62 +379,57 @@ export async function installBinaryAgent({
     // Archive formats do not always carry the executable bit. Windows has no
     // such bit — chmod there only toggles the read-only flag — so skip it.
     if (platform !== "win32") await chmod(staged, 0o755);
-    // It counts as installed from when it is in its place, whatever happens to
-    // the machine then.
-    const program = await open(staged, "r+");
-    await program.sync().finally(() => program.close());
-    await moveInto(staging, dir, target.cmd, platform === "win32" ? 20_000 : 1_000);
+    program = await moveInto(unpacked, dir, target.cmd, platform === "win32" ? 20_000 : 0);
   } finally {
     await removeFolder(staging);
     done();
   }
   console.error(`[registry] Installed ${agent.id} ${agent.version} to ${dir}`);
-  return spec;
+  return launch(program);
 }
 
-/** How old a lock is that nobody holds any more: it is needed for two renames. */
-const LOCKED_MS = 10_000;
 /** How old a folder is that no gateway gets an agent ready in any more. */
 const ABANDONED_MS = 24 * 60 * 60 * 1000;
 
 /**
- * Moves a staged install into the cache. Another gateway may have been faster,
- * and its agent may run already: that one stays. What is there without its
- * program, `cmd`, is no agent, and goes to `aside`.
- *
- * Tries again for `patienceMs`: another gateway may be at it, and Windows moves
- * no folder while a virus scanner reads a file in it.
+ * The places an agent may be at. One after the first is only needed where what
+ * is there has no program, which an install that was stopped halfway left.
  */
-export async function moveInto(from: string, to: string, cmd: string, patienceMs: number): Promise<void> {
-  const aside = `${to}.${path.basename(from)}.old`;
-  const lock = `${to}.lock`;
-  const hasProgram = () => existsSync(resolveExecutable(to, cmd));
-  const works = (change: Promise<unknown>) =>
-    change.then(
-      () => true,
-      () => false,
-    );
+const placesFor = (dir: string) => [dir, ...[2, 3, 4, 5, 6, 7, 8, 9].map((n) => `${dir}-${n}`)];
+
+/** The agent's program, if it is installed. */
+function installedProgram(dir: string, cmd: string): string | undefined {
+  return placesFor(dir)
+    .map((place) => resolveExecutable(place, cmd))
+    .find((program) => existsSync(program));
+}
+
+/**
+ * Moves a staged install to the first place in the cache that is free, and
+ * returns its program. What is there already is never touched: an agent may be
+ * running from it. Another gateway may have been faster, and then its program
+ * is the one.
+ *
+ * Tries again for `patienceMs`: Windows moves no folder while a virus scanner
+ * reads a file in it.
+ */
+export async function moveInto(from: string, to: string, cmd: string, patienceMs: number): Promise<string> {
   const until = Date.now() + patienceMs;
   for (;;) {
-    let failure: unknown;
+    const earlier = installedProgram(to, cmd);
+    if (earlier) return earlier;
+    let failure: unknown = new Error(`Only broken installs are in ${path.dirname(to)}; delete them.`);
+    const free = placesFor(to).find((place) => !existsSync(place));
     try {
-      return await rename(from, to);
+      // At once, so that nothing takes the folder away halfway through.
+      if (free) renameSync(from, free);
     } catch (err) {
       failure = err;
     }
-    if (hasProgram()) return;
-    // One at a time: what is moved away must not be what another gateway has
-    // put there just now.
-    if (await works(mkdir(lock))) {
-      if (existsSync(to) && !hasProgram()) await works(rename(to, aside));
-      const moved = await works(rename(from, to));
-      await works(rmdir(lock));
-      if (moved || hasProgram()) return removeFolder(aside);
-    } else if (await isOlder(lock, LOCKED_MS)) {
-      await works(rmdir(lock));
-    }
+    const program = installedProgram(to, cmd);
+    if (program) return program;
     if (Date.now() >= until) throw failure;
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await new Promise((resolve) => setTimeout(resolve, 100));
   }
 }
 
