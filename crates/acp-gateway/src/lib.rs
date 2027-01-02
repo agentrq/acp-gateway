@@ -11,6 +11,7 @@ pub mod bridge;
 pub mod commands;
 pub mod config;
 pub mod control;
+mod courier;
 pub mod endpoint;
 pub mod http;
 pub mod install;
@@ -18,6 +19,9 @@ pub mod json;
 pub mod launch;
 pub mod lines;
 pub mod log;
+pub mod logins;
+pub mod mcp_bridge;
+pub mod mcp_login;
 pub mod models;
 mod npx;
 pub mod options;
@@ -30,6 +34,7 @@ pub mod rpc;
 pub mod run;
 pub mod servers;
 mod signals;
+pub mod sse;
 
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -68,8 +73,7 @@ pub fn help() -> String {
 /// Does what the command line asks, and returns how to exit.
 pub async fn main(args: Vec<String>) -> Exit {
     if args.first().is_some_and(|arg| arg == servers::BRIDGE_FLAG) {
-        log::say(&not_yet("the stdio bridge to an MCP server"));
-        return Exit::Code(1);
+        return mcp_bridge::main().await;
     }
     let folder = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     match Options::parse(args, log::say) {
@@ -112,7 +116,12 @@ async fn carry_out(options: &Options, folder: &Path) -> Result<Exit, String> {
             return Ok(Exit::Code(0));
         }
         Command::McpLogin | Command::McpLogout => {
-            return Err(not_yet("signing in to an MCP server"));
+            let mut signals = Signals::new();
+            return tokio::select! {
+                done = sign_in_or_out(options, folder) => done.map(|()| Exit::Code(0)),
+                // The terminal is given back as it was.
+                signal = signals.next() => Ok(Exit::Signal(signal)),
+            };
         }
         _ => {}
     }
@@ -130,8 +139,9 @@ async fn carry_out(options: &Options, folder: &Path) -> Result<Exit, String> {
             Err(exit) => Ok(exit),
         };
     }
-    let servers = config::load(folder, options.mcp_json.as_deref())?;
+    let mut servers = config::load(folder, options.mcp_json.as_deref())?;
     let workspace = config::workspace(&servers)?;
+    let workspace_name = workspace.name.clone();
     let token =
         endpoint::token(workspace).ok_or("acp-gateway needs the workspace token from .mcp.json")?;
     let url = workspace.url.as_deref().unwrap_or_default();
@@ -142,12 +152,43 @@ async fn carry_out(options: &Options, folder: &Path) -> Result<Exit, String> {
             given.unwrap_or(url)
         )
     })?;
-    let (launch, signals) = match launch(options, folder, workspace.env.clone()).await? {
+    let (launch, mut signals) = match launch(options, folder, workspace.env.clone()).await? {
         Ok(ready) => ready,
         Err(exit) => return Ok(exit),
     };
+    let renewals = tokio::select! {
+        renewals = mcp_login::authorize(&mut servers, &workspace_name) => renewals,
+        signal = signals.next() => return Ok(Exit::Signal(signal)),
+    };
     let settings = settings(options, folder, endpoint, token, &servers);
-    Ok(Exit::Code(run::run(settings, launch, signals).await))
+    Ok(Exit::Code(
+        run::run(settings, launch, renewals, signals).await,
+    ))
+}
+
+/// `--mcp-login` and `--mcp-logout`. No agent has a part in it.
+async fn sign_in_or_out(options: &Options, folder: &Path) -> Result<(), String> {
+    let out = options.command == Command::McpLogout;
+    let flag = if out { "--mcp-logout" } else { "--mcp-login" };
+    let name = options
+        .mcp_server
+        .as_deref()
+        .filter(|name| !name.is_empty());
+    let name = name.ok_or_else(|| {
+        format!("{flag} needs the name of a server in .mcp.json, e.g. {flag} <name>")
+    })?;
+    let servers = config::load(folder, options.mcp_json.as_deref())?;
+    let server = servers.iter().find(|server| server.name == name);
+    let server = server.ok_or_else(|| {
+        let names: Vec<_> = servers.iter().map(|server| &*server.name).collect();
+        let names = names.join(", ");
+        format!("There is no MCP server named \"{name}\" in .mcp.json. It has: {names}.")
+    })?;
+    if out {
+        mcp_login::sign_out(server).await
+    } else {
+        mcp_login::sign_in(server, prompt::is_interactive()).await
+    }
 }
 
 /// How the agent is started, once it is known that it can run, or how to exit
@@ -234,11 +275,6 @@ fn settings(
         interactive: prompt::can_ask,
         bridging: std::env::var(servers::BRIDGING_ENV).as_deref() != Ok("0"),
     }
-}
-
-/// What stands in for the parts that are still to be written in Rust.
-fn not_yet(what: &str) -> String {
-    format!("The Rust gateway is not finished: {what} is still missing. Use the npm package.")
 }
 
 #[cfg(test)]

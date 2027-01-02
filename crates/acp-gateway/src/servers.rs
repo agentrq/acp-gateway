@@ -17,6 +17,10 @@ pub const BRIDGE_URL_ENV: &str = "ACP_GATEWAY_BRIDGE_URL";
 pub const BRIDGE_TRANSPORT_ENV: &str = "ACP_GATEWAY_BRIDGE_TRANSPORT";
 /// The headers to send it, as a JSON object.
 pub const BRIDGE_HEADERS_ENV: &str = "ACP_GATEWAY_BRIDGE_HEADERS";
+/// The file of logins, for a server that the gateway signed in to.
+pub const BRIDGE_TOKENS_ENV: &str = "ACP_GATEWAY_BRIDGE_TOKENS";
+/// The login's name in that file, where it is not the URL.
+pub const BRIDGE_TOKEN_KEY_ENV: &str = "ACP_GATEWAY_BRIDGE_TOKEN_KEY";
 /// `0` hands every server over as it is.
 pub const BRIDGING_ENV: &str = "ACP_GATEWAY_MCP_BRIDGE";
 
@@ -94,14 +98,24 @@ impl Handover {
                 .iter()
                 .map(|(name, value)| (name.clone(), json!(value)))
                 .collect();
-            let env = [
-                (BRIDGE_URL_ENV.to_owned(), url.clone().unwrap_or_default()),
+            let url = url.clone().unwrap_or_default();
+            let mut env = vec![
+                (BRIDGE_URL_ENV.to_owned(), url.clone()),
                 (BRIDGE_TRANSPORT_ENV.to_owned(), transport.name().to_owned()),
                 (
                     BRIDGE_HEADERS_ENV.to_owned(),
                     Value::Object(headers).to_string(),
                 ),
             ];
+            // The bridge looks there itself, as the token is replaced by another
+            // while it runs.
+            if let Some(login) = &server.login {
+                let file = login.file.to_string_lossy().into_owned();
+                env.push((BRIDGE_TOKENS_ENV.to_owned(), file));
+                if login.key != url {
+                    env.push((BRIDGE_TOKEN_KEY_ENV.to_owned(), login.key.clone()));
+                }
+            }
             return Some(
                 json!({ "name": name, "command": self.program, "args": [BRIDGE_FLAG], "env": pairs(&env) }),
             );
@@ -193,6 +207,35 @@ mod tests {
                 to(true, silent).ours(&servers),
                 [bridged("http"), bridged("sse")]
             );
+        }
+    }
+
+    #[test]
+    fn a_bridge_is_told_where_the_login_is() {
+        let login = |key: &str| crate::logins::Place {
+            file: "/logins".into(),
+            key: key.into(),
+        };
+        for (key, told) in [
+            ("https://x", vec![("ACP_GATEWAY_BRIDGE_TOKENS", "/logins")]),
+            (
+                "[\"https://x\"]",
+                vec![
+                    ("ACP_GATEWAY_BRIDGE_TOKENS", "/logins"),
+                    ("ACP_GATEWAY_BRIDGE_TOKEN_KEY", "[\"https://x\"]"),
+                ],
+            ),
+        ] {
+            let server = McpServer {
+                login: Some(login(key)),
+                ..web(Transport::Http)
+            };
+            let bridged = to(true, Value::Null).ours(&[server]);
+            let env = bridged[0]["env"].as_array().unwrap()[3..].to_vec();
+            let told = told
+                .iter()
+                .map(|(name, value)| json!({ "name": name, "value": value }));
+            assert_eq!(env, told.collect::<Vec<_>>());
         }
     }
 

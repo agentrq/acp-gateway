@@ -147,12 +147,39 @@ pub fn asking_client() -> Result<reqwest::Client, String> {
     built(builder()?.http1_only().redirect(once))
 }
 
+/// A client that takes what it sends to another address only on the same host,
+/// and never from https to http: what it sends is secret.
+pub fn client_within_host() -> Result<reqwest::Client, String> {
+    let within = reqwest::redirect::Policy::custom(|attempt| {
+        let (to, before) = (attempt.url(), attempt.previous());
+        let same = before.last().is_some_and(|from| {
+            from.host() == to.host() && (from.scheme() == to.scheme() || to.scheme() == "https")
+        });
+        // After the others the request would go on without its body.
+        let whole = [307, 308].contains(&attempt.status().as_u16());
+        if same && whole && before.len() < 10 {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    });
+    built(builder()?.redirect(within))
+}
+
+/// A client for answers that may take hours, and for streams that may have
+/// nothing to say for as long. That the server is gone shows all the same.
+pub fn patient_client() -> Result<reqwest::Client, String> {
+    let proxies = Proxies::of_environment();
+    let builder = builder_with(proxies, Duration::from_secs(10), None)?;
+    built(builder.tcp_keepalive(Duration::from_secs(60)))
+}
+
 /// Asks a server on this machine for `url`, whatever it answers: a page of its
 /// own, or the way to another, is not for the gateway to follow.
 pub async fn knock(url: url::Url) -> Result<(), String> {
     let once = reqwest::redirect::Policy::none();
     // No proxy, not even to find out whether it is one that can be used.
-    let (connect, read) = (Duration::from_secs(10), Duration::from_secs(60));
+    let (connect, read) = (Duration::from_secs(10), Some(Duration::from_secs(60)));
     let client = builder_with(Proxies::default(), connect, read)?;
     let client = built(client.redirect(once))?;
     let answer = client.get(url).send().await;
@@ -280,22 +307,30 @@ fn read_proxy(proxy: &str) -> Result<Intercept, String> {
 
 fn builder() -> Result<reqwest::ClientBuilder, String> {
     let proxies = Proxies::of_environment();
-    builder_with(proxies, Duration::from_secs(10), Duration::from_secs(60))
+    builder_with(
+        proxies,
+        Duration::from_secs(10),
+        Some(Duration::from_secs(60)),
+    )
 }
 
 /// A client that waits this long to connect, and this long for more to arrive.
 fn builder_with(
     proxies: Proxies,
     connect: Duration,
-    read: Duration,
+    read: Option<Duration>,
 ) -> Result<reqwest::ClientBuilder, String> {
     let tls = ClientConfig::clone(&*tls()?);
-    let builder = reqwest::Client::builder();
+    let mut builder = reqwest::Client::builder();
+    if let Some(read) = read {
+        builder = builder.read_timeout(read);
+    }
     Ok(proxies
         .set(builder)?
         .user_agent(format!("acp-gateway/{}", crate::version()))
+        // An address may hold what signs in, which is not for where it leads.
+        .referer(false)
         .connect_timeout(connect)
-        .read_timeout(read)
         .tls_backend_preconfigured(tls))
 }
 
@@ -459,7 +494,7 @@ mod tests {
     #[test]
     fn a_client_heeds_the_same_proxies() {
         let client = |variables: &[(&str, &str)]| {
-            builder_with(proxies(variables), Duration::ZERO, Duration::ZERO).map(|_| ())
+            builder_with(proxies(variables), Duration::ZERO, None).map(|_| ())
         };
         assert_eq!(
             client(&[("HTTP_PROXY", "http://a:1"), ("NO_PROXY", "b")]),
@@ -474,7 +509,11 @@ mod tests {
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://me:secret@{}", proxy.local_addr().unwrap());
         let proxies = proxies(&[("HTTP_PROXY", &url)]);
-        let builder = builder_with(proxies, Duration::from_secs(5), Duration::from_secs(5));
+        let builder = builder_with(
+            proxies,
+            Duration::from_secs(5),
+            Some(Duration::from_secs(5)),
+        );
         let client = builder.unwrap().build().unwrap();
         let asked = async {
             let (mut stream, _) = proxy.accept().await.unwrap();
@@ -513,7 +552,7 @@ mod tests {
         let builder = builder_with(
             Proxies::default(),
             Duration::from_secs(5),
-            Duration::from_millis(50),
+            Some(Duration::from_millis(50)),
         );
         let client = built(builder.unwrap()).unwrap();
         let answer = tokio::time::timeout(Duration::from_secs(5), client.get(url).send());

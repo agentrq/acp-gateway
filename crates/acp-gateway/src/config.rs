@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 
 use crate::json;
 use crate::log::{debug, say};
+use crate::logins::Place;
 
 /// How a server is reached.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -52,6 +53,18 @@ pub struct McpServer {
     pub headers: Vec<(String, String)>,
     /// The file it is from, by its real path: a login saved for it is found by this.
     pub source: PathBuf,
+    /// Where the login is kept whose token is among the headers.
+    pub login: Option<Place>,
+}
+
+impl McpServer {
+    /// Has the server sent this token from now on, or none.
+    pub fn accept(&mut self, token: Option<&str>) {
+        let is_it = |name: &str| name.eq_ignore_ascii_case("authorization");
+        self.headers.retain(|(name, _)| !is_it(name));
+        let header = token.map(|token| ("Authorization".to_owned(), format!("Bearer {token}")));
+        self.headers.extend(header);
+    }
 }
 
 /// The servers the agent is offered.
@@ -196,6 +209,7 @@ fn server_of(name: &str, entry: &Value, file: &Path, source: &Path) -> Result<Mc
         env: pairs("env"),
         headers: pairs("headers"),
         source: source.to_owned(),
+        login: None,
     })
 }
 

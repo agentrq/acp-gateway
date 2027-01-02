@@ -528,36 +528,50 @@ fn to_deliver(answer: &str, redirect: &Url) -> Option<Url> {
     })
 }
 
-/// Takes the browser's last address from the person to the agent, as a browser
-/// on this machine would have.
-pub(crate) async fn relay(redirect: &Url) {
-    let host = redirect.host_str().unwrap_or_default();
-    let port = redirect
-        .port()
-        .map_or_else(String::new, |port| format!(":{port}"));
-    let server = format!("{host}{port}");
+/// Asks the person for the browser's last address, where the browser is on
+/// another computer and could not come back to `redirect`.
+pub(crate) async fn pasted(tag: &str, redirect: &Url) -> Option<Url> {
+    let server = server(redirect);
     log::say(&format!(
-        "[auth] Signing in from a browser on another computer? Its last page, on {server}, will not load there. Copy that page's address from the address bar and paste it here."
+        "[{tag}] Signing in from a browser on another computer? Its last page, on {server}, will not load there. Copy that page's address from the address bar and paste it here."
     ));
     for _ in 0..ATTEMPTS {
-        let Some(answer) = prompt::ask("[auth] Address the browser ended up on: ").await else {
-            return;
-        };
+        let question = format!("[{tag}] Address the browser ended up on: ");
+        let answer = prompt::ask(&question).await?;
         let Some(url) = to_deliver(&answer, redirect) else {
             log::say(&format!(
-                "[auth] That is not an address on {server}{} with a code in it.",
+                "[{tag}] That is not an address on {server}{} with a code in it.",
                 redirect.path()
             ));
             continue;
         };
-        log::say(&match http::knock(url).await {
-            Ok(()) => "[auth] Handed the sign-in to the agent; waiting for it to finish.".into(),
-            Err(why) => format!(
-                "[auth] Could not reach the agent at {server} ({why}); its login may have timed out already."
-            ),
-        });
-        return;
+        return Some(url);
     }
+    None
+}
+
+/// Takes the browser's last address from the person to the agent, as a browser
+/// on this machine would have.
+pub(crate) async fn relay(redirect: &Url) {
+    let Some(url) = pasted("auth", redirect).await else {
+        return;
+    };
+    let server = server(redirect);
+    log::say(&match http::knock(url).await {
+        Ok(()) => "[auth] Handed the sign-in to the agent; waiting for it to finish.".into(),
+        Err(why) => format!(
+            "[auth] Could not reach the agent at {server} ({why}); its login may have timed out already."
+        ),
+    });
+}
+
+/// The host and port of `url`.
+fn server(url: &Url) -> String {
+    let host = url.host_str().unwrap_or_default();
+    let port = url
+        .port()
+        .map_or_else(String::new, |port| format!(":{port}"));
+    format!("{host}{port}")
 }
 
 /// The command an agent tells people to sign in with, as in "Please run `x

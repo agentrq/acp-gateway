@@ -443,7 +443,13 @@ async fn a_token_that_cannot_be_sent_ends_it() {
     let mut settings = settings(url);
     settings.introduction.token = "a\nb".into();
     assert_eq!(
-        soon(run(settings, Launch::default(), Signals::new())).await,
+        soon(run(
+            settings,
+            Launch::default(),
+            Renewals::default(),
+            Signals::new()
+        ))
+        .await,
         1
     );
 }
@@ -460,7 +466,7 @@ async fn an_agent_that_cannot_start_is_tried_again() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
     tokio::select! {
-        code = run(settings(url), launch, Signals::new()) => panic!("it gave up with {code}"),
+        code = run(settings(url), launch, Renewals::default(), Signals::new()) => panic!("it gave up with {code}"),
         () = agentrq => {}
     }
 }
@@ -485,7 +491,12 @@ mod whole {
     #[tokio::test]
     async fn a_bridge_runs_until_agentrq_refuses_it() {
         let (listener, url) = listen().await;
-        let running = run(settings(url), launch("echo noise >&2; cat"), Signals::new());
+        let running = run(
+            settings(url),
+            launch("echo noise >&2; cat"),
+            Renewals::default(),
+            Signals::new(),
+        );
         let agentrq = async {
             answer(&listener, "426 Upgrade Required").await;
             let (mut to, _from) = welcome(&listener).await;
@@ -512,7 +523,12 @@ mod whole {
         let script = format!(
             "line=$(head -c 100000 /dev/zero | tr '\\0' x); i=0; while [ $i -lt {LINES} ]; do echo \"$i $line\"; i=$((i+1)); done; cat"
         );
-        let running = run(settings(url), launch(&script), Signals::new());
+        let running = run(
+            settings(url),
+            launch(&script),
+            Renewals::default(),
+            Signals::new(),
+        );
         let agentrq = async {
             answer(&listener, "426 Upgrade Required").await;
             let (mut to, mut from) = welcome(&listener).await;
@@ -540,6 +556,7 @@ mod whole {
         let running = run(
             settings(url),
             launch("read x; echo 'open this' >&2; exit 3"),
+            Renewals::default(),
             Signals::new(),
         );
         let agentrq = async {

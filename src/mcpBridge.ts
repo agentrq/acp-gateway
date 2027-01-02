@@ -27,9 +27,11 @@
  * the agent keeps its tools without ever seeing the 404.
  */
 
+import { existsSync } from "node:fs";
 import { createInterface } from "node:readline";
+import { setTimeout as pause } from "node:timers/promises";
 import type { Readable, Writable } from "node:stream";
-import { readTokenStore } from "./mcpOAuth.js";
+import { readTokenStoreStrictly, type StoredMcpAuth } from "./mcpOAuth.js";
 
 export const BRIDGE_FLAG = "--mcp-bridge";
 export const BRIDGE_ENV = {
@@ -58,6 +60,72 @@ export interface BridgeDeps {
 
 type Json = Record<string, unknown>;
 
+/** Waits before a stream is asked for again: at first, and at most. */
+const SOON_MS = 1000;
+const LATE_MS = 60_000;
+/** The least wait before an answer is asked for again, whatever the server says. */
+const LEAST_MS = 100;
+/** How often in a row asking for an answer that broke off may fail. */
+const TRIES = 5;
+/** How long answers may take once the agent says no more: it may be gone. */
+const LAST_ANSWERS_MS = 300_000;
+
+/** How long an answer that broke off is asked for while nothing new comes: a tool may take long. */
+const ANSWER_MS = 3_600_000;
+/** How long the server's own stream may be away before nobody waits for an answer on it. */
+const NOTHING_NEW_MS = 600_000;
+
+/**
+ * Whether a server that answers this may say something else a little later.
+ * 409 means that it has not noticed yet that the stream before was cut.
+ */
+const passing = (status: number) => status >= 500 || [401, 408, 409, 429].includes(status);
+
+/** What a stream said about going on with it. */
+export interface SseProgress {
+  /** The id of the last event, by which a server goes on from there. */
+  last?: string;
+  /** How long the server wants to be left alone first, in ms. */
+  retry?: number;
+}
+
+/** The URL as it may be shown: what signs in may be in any other part of it. */
+function shownUrl(raw: string): string {
+  try {
+    return new URL(raw).origin;
+  } catch {
+    return "the server";
+  }
+}
+
+/** Whether a host name is this machine, as a server that runs here may call it. */
+const isHere = (host: string) => /^(localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1?\])$/.test(host);
+
+/**
+ * Where the sse transport takes messages, and whether what signs in may go
+ * there too, which it may not in the clear where the server is configured with
+ * https. One behind a proxy may not know that it is reached that way. `served`
+ * is where the stream came from: a redirect may have led to https, or to www.
+ */
+export function endpointOf(configured: string, served: string, named: string): { url: string; trusted: boolean } {
+  const own = new URL(configured);
+  const led = new URL(served);
+  const bare = (url: URL) => url.hostname.replace(/^www\./, "");
+  const base = new URL(own);
+  if (bare(led) === bare(own) && (led.protocol === "https:" || own.protocol !== "https:")) {
+    base.protocol = led.protocol;
+    base.hostname = led.hostname;
+    base.port = led.port;
+  }
+  const at = new URL(named, base);
+  if (isHere(own.hostname) && isHere(at.hostname)) return { url: at.href, trusted: true };
+  if (base.protocol === "https:" && at.protocol !== "https:" && bare(at) === bare(base)) {
+    at.protocol = base.protocol;
+    at.port = base.port;
+  }
+  return { url: at.href, trusted: own.protocol !== "https:" || at.protocol === "https:" };
+}
+
 /** The bridge's settings from its environment; a reason when they are unusable. */
 export function bridgeConfigFromEnv(env: Record<string, string | undefined> = process.env): BridgeConfig | string {
   const url = env[BRIDGE_ENV.url];
@@ -70,8 +138,8 @@ export function bridgeConfigFromEnv(env: Record<string, string | undefined> = pr
       const parsed = JSON.parse(raw);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
       headers = Object.fromEntries(Object.entries(parsed).map(([k, v]) => [k, String(v)]));
-    } catch (err) {
-      return `${BRIDGE_ENV.headers} is not a JSON object of headers (${(err as Error).message}).`;
+    } catch {
+      return `${BRIDGE_ENV.headers} is not a JSON object of headers.`;
     }
   }
   return {
@@ -83,21 +151,30 @@ export function bridgeConfigFromEnv(env: Record<string, string | undefined> = pr
   };
 }
 
-/** Every JSON-RPC message in an SSE body, in order; `endpoint` events are handed to onEndpoint. */
+/**
+ * Every JSON-RPC message in an SSE body, in order, until the body ends or
+ * onMessage returns true; `endpoint` events are handed to onEndpoint.
+ */
 export async function readSse(
   body: ReadableStream<Uint8Array>,
-  onMessage: (msg: string) => void,
+  onMessage: (msg: string) => unknown,
   onEndpoint: (path: string) => void = () => {},
+  progress: SseProgress = {},
 ): Promise<void> {
   const decoder = new TextDecoder();
   let buffer = "";
   let event = "message";
   let data: string[] = [];
+  let id: string | undefined;
+  let enough = false;
   const dispatch = () => {
+    // Only now: an event that breaks off has to come again.
+    if (id !== undefined) progress.last = id || undefined;
+    id = undefined;
     if (data.length) {
       const text = data.join("\n");
       if (event === "endpoint") onEndpoint(text);
-      else onMessage(text);
+      else if (onMessage(text) === true) enough = true;
     }
     event = "message";
     data = [];
@@ -110,6 +187,8 @@ export async function readSse(
     const value = colon === -1 ? "" : line.slice(colon + 1).replace(/^ /, "");
     if (field === "event") event = value;
     else if (field === "data") data.push(value);
+    else if (field === "id") id = value;
+    else if (field === "retry" && /^\d+$/.test(value)) progress.retry = Number(value);
   };
   for await (const chunk of body as unknown as AsyncIterable<Uint8Array>) {
     buffer += decoder.decode(chunk, { stream: true });
@@ -119,9 +198,13 @@ export async function readSse(
       buffer = buffer.slice(buffer[nl] === "\r" ? nl + 2 : nl + 1);
       feed(line);
     }
+    if (enough) return;
   }
-  if (buffer) feed(buffer);
-  dispatch();
+  // An id may be cut short and still look like one: then the event has to come again.
+  if (!buffer.startsWith("id")) feed(buffer || ":");
+  else if (progress.last !== undefined) return;
+  // This event had no end, so it may not be whole. If not, it has to come again.
+  if (linesOf(data.join("\n")).length) dispatch();
 }
 
 /** One message per line, as stdio carries them: a JSON array is split up. */
@@ -145,38 +228,80 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
     output = process.stdout,
     log = (line: string) => console.error(line),
   } = deps;
+  // Whether what signs in may go where messages go.
+  let trusted = true;
   const write = (line: string) => {
     output.write(line + "\n");
   };
   const headers = (extra: Record<string, string>): Record<string, string> => {
-    const out = { ...cfg.headers, ...extra };
+    if (!trusted) return extra;
+    const own = new Set(Object.keys(extra).map((name) => name.toLowerCase()));
+    const given = Object.entries(cfg.headers).filter(([name]) => !own.has(name.toLowerCase()));
+    const out: Record<string, string> = { ...Object.fromEntries(given), ...extra };
     if (cfg.tokenStore) {
-      const stored = readTokenStore(cfg.tokenStore)[cfg.tokenKey ?? cfg.url] as { accessToken?: string } | undefined;
-      if (stored?.accessToken) out.Authorization = `Bearer ${stored.accessToken}`;
+      try {
+        const stored = readTokenStoreStrictly(cfg.tokenStore)[cfg.tokenKey ?? cfg.url] as Partial<StoredMcpAuth> | undefined;
+        if (!stored?.accessToken) {
+          // Someone signed out, unless the agent keeps the bridge from the file.
+          if (existsSync(cfg.tokenStore)) delete out.Authorization;
+        }
+        // One that ran out may only be there because the gateway could not save
+        // the next one, which it then gave the bridge itself.
+        else if (!out.Authorization || !(stored.expiresAt! <= Date.now())) out.Authorization = `Bearer ${stored.accessToken}`;
+      } catch {
+        // It is there again in a moment.
+      }
     }
     return out;
   };
-  const failed = (msg: Json, reason: string) => {
+  const shown = shownUrl(cfg.url);
+  /** Why something failed. fetch puts the URL in some of its errors. */
+  const why = (err: unknown) =>
+    (err as Error).message.replaceAll(cfg.url, shown).replace(/\b[a-z]+:\/\/\S+/gi, shown);
+  /** The ids a message, or a batch of them, is to be answered by. */
+  const asked = (msg: Json | Json[]): unknown[] =>
+    [msg].flat().filter((m) => m?.id != null && m.method !== undefined).map((m) => m.id);
+  const failed = (ids: unknown[], reason: string) => {
     log(`[mcp-bridge] ${reason}`);
-    if (msg.id !== undefined && msg.method !== undefined) {
-      write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: reason } }));
-    }
+    for (const id of ids) write(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32603, message: reason } }));
   };
 
   let sessionId: string | undefined;
   let protocolVersion: string | undefined;
   const pending: Promise<void>[] = [];
   const streams = new AbortController();
-  // sse requests whose answer has not come down the event stream yet.
+  // Requests whose answer has not come yet, on whichever stream it comes.
   const awaiting = new Map<unknown, Promise<void>>();
-  const answered = new Map<unknown, () => void>();
+  const answered = new Map<unknown, (failure?: string) => void>();
+  /** Ends the wait for an answer; false when nobody waits for it any more. */
+  const settle = (id: unknown, failure?: string) => {
+    const done = answered.get(id);
+    answered.delete(id);
+    done?.(failure);
+    return done !== undefined;
+  };
+  // Requests the server took without an answer: it may come on the listener.
+  // With when that was.
+  const later = new Map<unknown, number>();
+  let listening = false;
+  /** Gives up on those that have waited since `before`, or on all. */
+  const nothingComes = (before = Infinity) => {
+    for (const [id, since] of later) {
+      if (since < before) settle(id, `${shown} closed its event stream before it answered`);
+    }
+  };
   const fromStream = (text: string) => {
     for (const line of linesOf(text)) {
       write(line);
-      answered.get((JSON.parse(line) as Json).id)?.();
+      const said = JSON.parse(line) as Json;
+      if (said.method === undefined) settle(said.id);
     }
   };
-  const streamEnded = () => answered.forEach((done) => done());
+  let streamOver = false;
+  const streamEnded = () => {
+    streamOver = true;
+    for (const id of [...answered.keys()]) settle(id, `${shown} closed its event stream before it answered`);
+  };
 
   // The legacy sse transport: a GET stream that names where to POST, and
   // carries every answer.
@@ -188,7 +313,8 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
         .then((res) => {
           if (!res.ok || !res.body) throw new Error(`the server answered ${res.status}`);
           return readSse(res.body, fromStream, (path) => {
-            postUrl = new URL(path, cfg.url).toString();
+            ({ url: postUrl, trusted } = endpointOf(cfg.url, res.url || cfg.url, path));
+            if (!trusted) log("[mcp-bridge] The server takes messages at another host, without https: they go there without what signs in.");
             resolve();
           });
         })
@@ -202,16 +328,52 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
   // Server-initiated messages on streamable HTTP: one GET stream, opened once
   // the session exists. A server that offers none answers 405, which is fine.
   let listener: AbortController | undefined;
+  // What is between the bridge and the server may end a quiet stream, so it is
+  // opened again, from where it was.
   const openListener = () => {
     listener?.abort();
-    listener = new AbortController();
-    fetchImpl(cfg.url, {
-      headers: headers(sessionHeaders({ Accept: "text/event-stream" })),
-      signal: AbortSignal.any([streams.signal, listener.signal]),
-    })
-      .then((res) => (res.ok && res.body ? readSse(res.body, fromStream) : undefined))
-      .catch(() => {});
+    const mine = (listener = new AbortController());
+    const signal = AbortSignal.any([streams.signal, mine.signal]);
+    listening = true;
+    void listen(signal).then(
+      () => {
+        // Another may have taken its place by now.
+        if (listener !== mine) return;
+        listening = false;
+        listener = undefined;
+        nothingComes();
+      },
+      () => {},
+    );
   };
+  const listen = async (signal: AbortSignal) => {
+    const progress: SseProgress = {};
+    let heard = Date.now();
+    for (let wait = SOON_MS; ; wait = Math.min(wait * 2, LATE_MS)) {
+      const since = Date.now();
+      try {
+        const res = await fetchImpl(cfg.url, { headers: headers(sessionHeaders(resuming(progress))), signal });
+        if (res.ok && res.body && isSse(res)) {
+          heard = Infinity;
+          await readSse(res.body, fromStream, undefined, progress);
+        } else {
+          await res.body?.cancel();
+          if (!passing(res.status)) return;
+        }
+      } catch {
+        // Broken off; the next try tells whether the server is there.
+      }
+      heard = Math.min(heard, Date.now());
+      if (Date.now() - heard > NOTHING_NEW_MS) nothingComes(Date.now() - NOTHING_NEW_MS);
+      if (Date.now() - since > LATE_MS / 2) wait = SOON_MS;
+      await pause(Math.min(Math.max(wait, progress.retry ?? 0), LATE_MS), undefined, { signal });
+    }
+  };
+  const isSse = (res: Response) => (res.headers.get("content-type") || "").includes("text/event-stream");
+  const resuming = (progress: SseProgress): Record<string, string> => ({
+    Accept: "text/event-stream",
+    ...(progress.last !== undefined ? { "Last-Event-ID": progress.last } : {}),
+  });
   const sessionHeaders = (base: Record<string, string>) => {
     const out = { ...base };
     if (sessionId) out["Mcp-Session-Id"] = sessionId;
@@ -263,48 +425,81 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
     try {
       const res = await post(initLine!, { id: "" });
       const sid = res.headers.get("mcp-session-id");
-      const text = await res.text();
-      if (!res.ok || !sid) return giveUp(`${cfg.url} answered HTTP ${res.status}.`);
-      made = { id: sid };
-      const lines: string[] = [];
-      if ((res.headers.get("content-type") || "").includes("text/event-stream")) {
-        await readSse(new Response(text).body!, (m) => lines.push(...linesOf(m)));
-      } else lines.push(...linesOf(text));
-      for (const l of lines) {
-        const v = (JSON.parse(l) as Json).result as Json | undefined;
-        if (typeof v?.protocolVersion === "string") made.version = v.protocolVersion;
+      if (!res.ok || !sid) {
+        await res.body?.cancel();
+        return giveUp(`${shown} answered HTTP ${res.status}.`);
       }
+      const session: { id: string; version?: string } = (made = { id: sid });
+      const read = (text: string) => {
+        for (const l of linesOf(text)) {
+          const v = (JSON.parse(l) as Json).result as Json | undefined;
+          if (typeof v?.protocolVersion === "string") session.version = v.protocolVersion;
+        }
+        return session.version !== undefined;
+      };
+      if (isSse(res) && res.body) await readSse(res.body, read);
+      else read(await res.text());
       if (initializedLine) {
         const done = await post(initializedLine, made);
         await done.text();
-        if (!done.ok) return giveUp(`${cfg.url} answered HTTP ${done.status} to initialized.`);
+        if (!done.ok) return giveUp(`${shown} answered HTTP ${done.status} to initialized.`);
       }
       sessionId = made.id;
       if (made.version) protocolVersion = made.version;
+      // The new session knows nothing of them.
+      nothingComes();
       openListener();
       return true;
     } catch (err) {
-      return giveUp((err as Error).message);
+      return giveUp(why(err));
     }
   };
 
   const relay = async (line: string) => {
     let msg: Json;
     try {
-      msg = JSON.parse(line);
+      msg = JSON.parse(line) ?? {};
     } catch {
       return log("[mcp-bridge] Dropped a line that is not JSON.");
     }
+    const ids = asked(msg);
+    // The agent no longer wants that answer, nor to hear that there is none.
+    if (msg.method === "notifications/cancelled") settle((msg.params as Json | undefined)?.requestId);
     try {
       if (cfg.transport === "sse") await endpointReady;
     } catch (err) {
-      return failed(msg, `Could not reach ${cfg.url}: ${(err as Error).message}`);
+      return failed(ids, `Could not reach ${shown}: ${why(err)}`);
     }
-    if (cfg.transport === "sse" && msg.id !== undefined && msg.method !== undefined) {
-      awaiting.set(msg.id, new Promise<void>((done) => answered.set(msg.id, done)));
+    if (streamOver) return failed(ids, `Could not reach ${shown}: the server closed its event stream`);
+    const waiting = new Set(ids);
+    for (const id of ids) {
+      awaiting.set(
+        id,
+        new Promise<void>((done) =>
+          answered.set(id, (failure) => {
+            waiting.delete(id);
+            later.delete(id);
+            if (failure) failed([id], failure);
+            done();
+          }),
+        ),
+      );
     }
+    // A stream may have answered already, or its end did.
+    const refused = (reason: string) => {
+      if (msg.method === "notifications/initialized" && !listener) {
+        listening = false;
+        nothingComes();
+      }
+      const rest = [...waiting].filter((id) => settle(id));
+      if (rest.length || !ids.length) failed(rest, reason);
+    };
     if (cfg.transport === "http" && msg.method === "initialize") initLine = line;
-    if (cfg.transport === "http" && msg.method === "notifications/initialized") initializedLine = line;
+    if (cfg.transport === "http" && msg.method === "notifications/initialized") {
+      initializedLine = line;
+      // From here on an answer may come there, also before this one's own does.
+      listening = true;
+    }
     let res: Response;
     let named: string | undefined;
     try {
@@ -318,8 +513,7 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
         res = await post(line);
       }
     } catch (err) {
-      answered.get(msg.id)?.();
-      return failed(msg, `Could not reach ${cfg.url}: ${(err as Error).message}`);
+      return refused(`Could not reach ${shown}: ${why(err)}`);
     }
     // A session is taken from an answer to initialize, or to a message that
     // named none: a late answer from a session already replaced must not bring
@@ -327,15 +521,18 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
     const sid = res.headers.get("mcp-session-id");
     if (sid && (!named || msg.method === "initialize")) sessionId = sid;
     if (!res.ok) {
-      answered.get(msg.id)?.();
       const text = await res.text().catch(() => "");
-      const errors = linesOf(text).filter((l) => JSON.parse(l).id !== undefined);
-      if (errors.length) return errors.forEach(write);
-      return failed(msg, `${cfg.url} answered HTTP ${res.status}${text ? `: ${text.slice(0, 200)}` : ""}`);
+      // An error that does not say which call it answers (many servers write
+      // `"id":null`) would leave the agent waiting for ever.
+      for (const l of linesOf(text)) {
+        const { id } = JSON.parse(l) as Json;
+        if (waiting.has(id) && settle(id)) write(l);
+      }
+      return refused(`${shown} answered HTTP ${res.status}${text ? `: ${text.slice(0, 200)}` : ""}`);
     }
     // On the sse transport every answer comes on the event stream.
     if (cfg.transport === "sse") return;
-    const type = res.headers.get("content-type") || "";
+    if (msg.method === "notifications/initialized") openListener();
     const onAnswer = (text: string) => {
       for (const l of linesOf(text)) {
         const parsed = JSON.parse(l) as Json;
@@ -343,12 +540,52 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
         if (msg.method === "initialize" && parsed.id === msg.id && typeof result?.protocolVersion === "string") {
           protocolVersion = result.protocolVersion;
         }
+        if (parsed.method === undefined) settle(parsed.id);
         write(l);
       }
+      // A server may leave the stream open when it has answered.
+      return ids.length > 0 && waiting.size === 0;
     };
-    if (type.includes("text/event-stream") && res.body) await readSse(res.body, onAnswer);
-    else onAnswer(await res.text());
-    if (msg.method === "notifications/initialized" && cfg.transport === "http") openListener();
+    // Whatever becomes of the answer, the agent gets one and the bridge goes on.
+    const progress: SseProgress = {};
+    let broke = "";
+    const read = async (from: Response) => {
+      broke = "";
+      try {
+        if (isSse(from) && from.body) await readSse(from.body, onAnswer, undefined, progress);
+        else onAnswer(await from.text());
+      } catch (err) {
+        broke = `: ${why(err)}`;
+      }
+    };
+    await read(res);
+    if (res.status === 202 && listening) {
+      for (const id of waiting) later.set(id, Date.now());
+      return;
+    }
+    // A server may end a stream on purpose, and have the answer asked for.
+    // A slow answer is no failure, but one that is lost must not be waited for for ever.
+    let since = Date.now();
+    for (let tries = TRIES; waiting.size && progress.last !== undefined && tries > 0; ) {
+      if (Date.now() - since > ANSWER_MS) break;
+      const { last } = progress;
+      await pause(Math.min(Math.max(progress.retry ?? SOON_MS, LEAST_MS), LATE_MS));
+      tries--;
+      try {
+        const more = await fetchImpl(cfg.url, { headers: headers(sessionHeaders(resuming(progress))) });
+        if (more.ok && isSse(more)) {
+          await read(more);
+          if (!broke || progress.last !== last) tries = TRIES;
+          if (progress.last !== last) since = Date.now();
+        } else {
+          await more.body?.cancel();
+          if (!passing(more.status)) break;
+        }
+      } catch (err) {
+        broke = `: ${why(err)}`;
+      }
+    }
+    if (waiting.size) refused(`${shown} broke off its answer${broke}`);
   };
 
   // Messages go out as they come, except that nothing overtakes initialize:
@@ -361,8 +598,10 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
     if (/"method"\s*:\s*"initialize"/.test(line)) initialized = sent;
     pending.push(sent);
   }
-  await Promise.all(pending);
-  await Promise.all(awaiting.values());
+  const answers = Promise.all(pending).then(() => Promise.all(awaiting.values()));
+  const late = new AbortController();
+  await Promise.race([answers, pause(LAST_ANSWERS_MS, undefined, { signal: late.signal }).catch(() => {})]);
+  late.abort();
   streams.abort();
   if (sessionId && cfg.transport === "http") {
     await fetchImpl(cfg.url, { method: "DELETE", headers: headers(sessionHeaders({})) }).catch(() => {});

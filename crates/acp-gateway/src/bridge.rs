@@ -27,6 +27,7 @@ use url::Url;
 use crate::config::McpServer;
 use crate::control;
 use crate::endpoint::Introduction;
+use crate::mcp_login::Renewed;
 use crate::replay::ReplayRing;
 use crate::rpc::Id;
 use crate::servers::Handover;
@@ -117,6 +118,8 @@ pub enum Event {
     Exited(Option<i32>, Option<String>),
     /// The sign-in at the terminal is over, or why it did not work.
     SignedIn(Result<(), String>),
+    /// A server of `.mcp.json` is to be sent this token from now on.
+    Renewed(Renewed),
     /// The person answered [`Action::Relay`]'s question, or gave up.
     Relayed,
     /// The gateway is told to end, by this signal.
@@ -387,6 +390,11 @@ impl Bridge {
             Event::Exited(code, signal) => self.agent_exited(code, signal.as_deref()),
             Event::SignedIn(outcome) => self.signed_in(outcome),
             Event::Relayed => self.relayed(),
+            Event::Renewed(Renewed { server, token }) => {
+                if let Some(server) = self.settings.servers.get_mut(server) {
+                    server.accept(token.as_deref());
+                }
+            }
             Event::Signal(signal) => {
                 self.say(format!(
                     "\n[acp-gateway] Received {signal}, shutting down..."
