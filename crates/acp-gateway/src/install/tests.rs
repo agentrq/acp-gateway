@@ -68,7 +68,12 @@ fn terms(cache: &Path) -> Terms {
 #[tokio::test]
 async fn a_name_that_leads_elsewhere_is_refused() {
     let cache = tempfile::TempDir::new().unwrap();
-    for (id, version) in [("../x", "1"), ("x", "1/../../y"), ("x", "1/2")] {
+    for (id, version) in [
+        ("../x", "1"),
+        ("x", "1/../../y"),
+        ("x", "1/2"),
+        ("x", "1/../y@3"),
+    ] {
         let found = find(&registry(id, version), id, &terms(cache.path())).await;
         assert!(
             found.unwrap_err().ends_with("is no name for a folder."),

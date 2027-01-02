@@ -5,6 +5,7 @@ use std::process::Stdio;
 
 use serde_json::Value;
 
+use crate::install;
 use crate::json;
 use crate::launch::{Launch, Owned};
 use crate::process;
@@ -36,13 +37,11 @@ pub async fn unlinked(way: &str, package: &str) -> Option<Vec<String>> {
 
 /// What npx prints, when it ends well.
 async fn run(args: &[&str]) -> Option<String> {
-    // What is only asked about runs elsewhere, where a copy that belongs to the
-    // project here is out of reach.
-    let folder = if args.first() == Some(&"--no") {
-        std::env::temp_dir()
-    } else {
-        std::env::current_dir().ok()?
-    };
+    // What is only asked about runs in a folder of the gateway's own, where a
+    // copy that belongs to the project here is out of reach.
+    let own = Some(install::cache())
+        .filter(|folder| args.first() == Some(&"--no") && std::fs::create_dir_all(folder).is_ok());
+    let folder = own.or_else(|| std::env::current_dir().ok())?;
     let npx = ["npx"].iter().chain(args);
     let launch = Launch {
         command: npx.map(|&word| word.to_owned()).collect(),

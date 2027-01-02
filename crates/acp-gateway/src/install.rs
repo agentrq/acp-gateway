@@ -150,8 +150,9 @@ async fn download(
 ) -> Result<Option<Found>, String> {
     let Agent { id, version, .. } = agent;
     // The version is part of the name, so that a new one goes beside the old.
-    let folder = inside(&terms.cache, &format!("{id}@{version}"))
-        .filter(|folder| folder.parent() == Some(&terms.cache))
+    let name = format!("{id}@{version}");
+    let folder = inside(&terms.cache, &name)
+        .filter(|_| Path::new(&name).components().count() == 1)
         .ok_or_else(|| format!("The registry's name for \"{id}\" is no name for a folder."))?
         .join(target);
     let outside = || {
