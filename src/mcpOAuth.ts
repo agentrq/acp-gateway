@@ -1043,7 +1043,7 @@ export async function authorizeMcpServers(
         keep(cfg, next.login, { wait: REFRESH_SETTLED_MS, unsaved: next.unsaved });
       } else if (next.retry) {
         const pause = Math.min((retry ?? REFRESH_RETRY_MS / 2) * 2, REFRESH_RETRY_MAX_MS);
-        keep(cfg, stored, { wait: pause, retry: pause, unsaved });
+        keep(cfg, stored, { wait: pause, retry: pause, unsaved, gone, refused });
       } else over(cfg, stored, next.refused);
     }, wait ?? Math.min(left, REFRESH_LOOK_MS));
     timer.unref();

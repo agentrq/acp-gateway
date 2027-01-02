@@ -113,7 +113,7 @@ describe("config", () => {
       expect(loadMcpConfig("/dummy")[0].name).toBe("agentrq");
       // The missing file is nothing to mention; the broken one is.
       expect(errorSpy.mock.calls.flat()).toEqual([
-        expect.stringMatching(/^\[config\] Passing over \/dummy\/\.\.\/\.mcp\.json, which is not valid JSON: /),
+        expect.stringMatching(/^\[config\] Passing over \/dummy\/\.\.\/\.mcp\.json, which is not valid JSON/),
       ]);
       errorSpy.mockRestore();
     });
@@ -239,6 +239,19 @@ describe("config", () => {
         expect(() => loadMcpConfig("/dummy", "/elsewhere/servers.json")).toThrow(
           /is not valid JSON/,
         );
+      });
+
+      it("says where the mistake is, without what is around it", () => {
+        const said = (text: string) => {
+          vi.mocked(readFileSync).mockReturnValueOnce(text as any);
+          try {
+            loadMcpConfig("/dummy", "/elsewhere/servers.json");
+          } catch (err) {
+            return (err as Error).message;
+          }
+        };
+        expect(said('{"key":sk-secret}')).toBe("/elsewhere/servers.json is not valid JSON");
+        expect(said('{"key":1,}')).toMatch(/is not valid JSON \((line 1 column 10|at position 9)\)$/);
       });
 
       it("says when the named file defines no servers", () => {

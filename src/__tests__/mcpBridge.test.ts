@@ -386,6 +386,14 @@ describe("runBridge when an answer or a stream breaks off", () => {
     );
     expect(written).toEqual([news, reply]);
     expect(calls[1].headers["Last-Event-ID"]).toBe("2");
+    // An id that was cut short is none.
+    const short = await run(http, [list], (c) =>
+      c.method === "POST"
+        ? sseResponse(`id: 1\nretry: 1\ndata:\n\ndata: ${JSON.stringify(news)}\nid: 12`)
+        : sseResponse(`data: ${JSON.stringify(reply)}\n\n`),
+    );
+    expect(short.written).toEqual([news, reply]);
+    expect(short.calls[1].headers["Last-Event-ID"]).toBe("1");
   });
 
   /** A server that takes calls with a 202, and answers as `listener` says. */
@@ -431,6 +439,7 @@ describe("runBridge when an answer or a stream breaks off", () => {
     const third = list.replace('"id":2', '"id":3');
     const ready = (c: Call) => JSON.parse(c.body!).method === "notifications/initialized";
     let inits = 0;
+    let seen = 0;
     const { written } = await run(http, [init, initialized, list, third], async (c) => {
       if (c.method === "DELETE") return new Response(null);
       if (c.method === "GET") return new Response(null, { status: 500 });
@@ -446,6 +455,17 @@ describe("runBridge when an answer or a stream breaks off", () => {
     });
     expect(written.find((w) => w.id === 2).error.message).toContain("closed its event stream");
     expect(written.find((w) => w.id === 3).result).toEqual({});
+    // Nor after the agent started over, and could not.
+    const again = await run(http, [initialized, initialized, list], async (c) => {
+      if (c.method === "GET") return new Response(null, { status: 405 });
+      if (JSON.parse(c.body!).id === 2) await new Promise((r) => setTimeout(r, 40));
+      else if (seen++) {
+        await new Promise((r) => setTimeout(r, 20));
+        return new Response(null, { status: 500 });
+      }
+      return new Response(null, { status: 202 });
+    });
+    expect(again.written).toHaveLength(1);
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
       const away = await run(http, [initialized, list], async (c) => {
@@ -460,7 +480,7 @@ describe("runBridge when an answer or a stream breaks off", () => {
     }
   });
 
-  it("does not count the time the server keeps a stream open", async () => {
+  it("goes on for as long as the server gives signs of life", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
       let gets = 0;
@@ -470,6 +490,7 @@ describe("runBridge when an answer or a stream breaks off", () => {
         const open = new ReadableStream({
           pull(ctl) {
             vi.setSystemTime(Date.now() + 700_000);
+            ctl.enqueue(enc.encode(": still at it\n"));
             ctl.close();
           },
         }, { highWaterMark: 0 });
@@ -918,14 +939,14 @@ describe("runBridge over the sse transport", () => {
 
   it("sends messages to the host that is configured, and to no other", async () => {
     const reply = { jsonrpc: "2.0", id: 2, result: {} };
-    const at = async (endpoint: string) => {
+    const at = async (endpoint: string, url = "https://srv:5/sse?a=b#c", served = "") => {
       let answer!: () => void;
-      const { calls, written } = await run({ ...sse, url: "https://srv:5/sse?a=b#c" }, [list], (c) => {
+      const { calls, written } = await run({ ...sse, url }, [list], (c) => {
         if (c.method === "POST") {
           answer();
           return new Response(null, { status: 202 });
         }
-        return new Response(
+        const stream = new Response(
           new ReadableStream({
             start(ctl) {
               ctl.enqueue(enc.encode(`event: endpoint\ndata: ${endpoint}\n\n`));
@@ -933,11 +954,17 @@ describe("runBridge over the sse transport", () => {
             },
           }),
         );
+        return Object.defineProperty(stream, "url", { value: served });
       });
       return calls[1]?.url ?? written[0].error.message;
     };
     expect(await at("http://srv/m?s=1")).toBe("https://srv:5/m?s=1");
     expect(await at("m")).toBe("https://srv:5/m");
+    // It may have led elsewhere itself, or know itself by another name.
+    expect(await at("https://srv/m", "http://srv/sse", "https://srv/sse")).toBe("https://srv/m");
+    expect(await at("/m", "http://srv/sse", "https://srv/sse")).toBe("https://srv/m");
+    expect(await at("/m", "https://srv/sse", "https://www.srv/sse")).toBe("https://www.srv/m");
+    expect(await at("http://127.0.0.1:9/m", "http://localhost:8/sse")).toBe("http://127.0.0.1:9/m");
     expect(await at("//other/m")).toBe("Could not reach https://srv:5: the server wants messages sent to another host");
   });
 

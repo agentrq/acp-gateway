@@ -829,6 +829,21 @@ describe("authorizeMcpServers", () => {
       }
     });
 
+    it("goes on from the next sign-in, not from the one before, when that cannot be renewed yet", async () => {
+      const fetchImpl = vi.fn().mockResolvedValueOnce(new Response("", { status: 503 })).mockResolvedValueOnce(fresh());
+      const { stop, token } = await start({ expiresAt: 9_000_000 }, fetchImpl);
+      writeTokenStore(store, {});
+      await vi.advanceTimersByTimeAsync(60_000);
+      writeTokenStore(store, at({ accessToken: "b", refreshToken: "rb", expiresAt: 130_000 }));
+      await vi.advanceTimersByTimeAsync(61_000);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      expect(token()).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(token()).toBe("Bearer fresh");
+      expect(fetchImpl.mock.calls[1][1].body.get("refresh_token")).toBe("rb");
+      stop();
+    });
+
     it("keeps the refresh token when the answer has an empty one", async () => {
       const answer = JSON.stringify({ access_token: "fresh", refresh_token: "", expires_in: 3600 });
       const { stop } = await start({ expiresAt: 1 }, async () => new Response(answer));
