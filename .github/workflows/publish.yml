@@ -11,10 +11,6 @@ on:
 permissions:
   contents: read
 
-# One after the other, so that the last one tagged is the last one published.
-concurrency:
-  group: publish
-
 env:
   CARGO_TERM_COLOR: always
 
@@ -69,6 +65,7 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       contents: read
       # Trusted publishing: npm takes this workflow's word for who it is.
@@ -93,7 +90,7 @@ jobs:
           node npm/pack.cjs "$version" programs packages
           # npm installs from a shorter list than `npm view` reads, which is cached by itself.
           on_npm() {
-            curl -fsSL -H "Accept: application/vnd.npm.install-v1+json" "https://registry.npmjs.org/${1/\//%2f}" |
+            curl -fsSL --max-time 30 -H "Accept: application/vnd.npm.install-v1+json" "https://registry.npmjs.org/${1/\//%2f}" |
               V="$version" node -e 'process.exitCode = process.env.V in JSON.parse(require("fs").readFileSync(0)).versions ? 0 : 1'
           }
           name_of() { node -p "require('./packages/$1/package.json').name"; }
