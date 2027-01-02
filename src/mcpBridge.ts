@@ -103,29 +103,27 @@ const isHere = (host: string) => /^(localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::
 
 /**
  * Where the sse transport takes messages, and whether what signs in may go
- * there too. `served` is where the stream came from, which a redirect may have
- * led to. The configured server decides where its messages go; one of another
- * name that it only redirected to does not. Nothing goes in the clear to a
- * server that is reached by https, which one behind a proxy may not know.
+ * there too, which it may not in the clear where the server is configured with
+ * https. One behind a proxy may not know that it is reached that way. `served`
+ * is where the stream came from: a redirect may have led to https, or to www.
  */
 export function endpointOf(configured: string, served: string, named: string): { url: string; trusted: boolean } {
   const own = new URL(configured);
-  const bare = (url: URL) => url.hostname.replace(/^www\./, "");
-  const isOwn = (url: URL) =>
-    bare(url) === bare(own) ||
-    url.hostname.endsWith(`.${bare(own)}`) ||
-    (isHere(url.hostname) && isHere(own.hostname));
   const led = new URL(served);
-  const from = isOwn(led) ? led : own;
-  const at = new URL(named, from);
-  if (isHere(own.hostname) && isHere(at.hostname)) return { url: at.href, trusted: true };
-  const safe = [from, own].find((url) => url.protocol === "https:" && bare(url) === bare(at));
-  if (safe && at.protocol !== "https:") {
-    at.protocol = "https:";
-    at.port = safe.port;
+  const bare = (url: URL) => url.hostname.replace(/^www\./, "");
+  const base = new URL(own);
+  if (bare(led) === bare(own) && (led.protocol === "https:" || own.protocol !== "https:")) {
+    base.protocol = led.protocol;
+    base.hostname = led.hostname;
+    base.port = led.port;
   }
-  const clear = own.protocol === "https:" && at.protocol !== "https:";
-  return { url: at.href, trusted: !clear && (isOwn(at) || isOwn(led)) };
+  const at = new URL(named, base);
+  if (isHere(own.hostname) && isHere(at.hostname)) return { url: at.href, trusted: true };
+  if (base.protocol === "https:" && at.protocol !== "https:" && bare(at) === bare(base)) {
+    at.protocol = base.protocol;
+    at.port = base.port;
+  }
+  return { url: at.href, trusted: own.protocol !== "https:" || at.protocol === "https:" };
 }
 
 /** The bridge's settings from its environment; a reason when they are unusable. */
@@ -316,7 +314,7 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
           if (!res.ok || !res.body) throw new Error(`the server answered ${res.status}`);
           return readSse(res.body, fromStream, (path) => {
             ({ url: postUrl, trusted } = endpointOf(cfg.url, res.url || cfg.url, path));
-            if (!trusted) log("[mcp-bridge] The server takes messages at another host: they go there without what signs in.");
+            if (!trusted) log("[mcp-bridge] The server takes messages at another host, without https: they go there without what signs in.");
             resolve();
           });
         })

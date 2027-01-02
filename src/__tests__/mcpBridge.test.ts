@@ -918,31 +918,29 @@ describe("runBridge over the sse transport", () => {
     });
   });
 
-  it("sends what signs in only where the configured server has it sent", () => {
-    const own = "https://srv:5/sse?a=b#c";
+  it("sends messages where the server has them sent, and what signs in not in the clear", () => {
+    const own = "https://h:5/sse?a=b#c";
     for (const [configured, served, named, url, trusted] of [
-      [own, own, "/m?s=1", "https://srv:5/m?s=1", true],
-      [own, own, "m", "https://srv:5/m", true],
-      [own, own, "http://srv/m", "https://srv:5/m", true],
-      [own, own, "http://www.srv/m", "https://www.srv:5/m", true],
-      [own, own, "https://srv:8/m", "https://srv:8/m", true],
-      // The configured server may have its messages sent anywhere, but not in the clear.
+      [own, own, "/m?s=1", "https://h:5/m?s=1", true],
+      [own, own, "m", "https://h:5/m", true],
+      [own, own, "http://h/m", "https://h:5/m", true],
+      [own, own, "http://www.h/m", "https://www.h:5/m", true],
+      [own, own, "https://h:8/m", "https://h:8/m", true],
       [own, own, "//other/m", "https://other/m", true],
       [own, own, "http://other/m", "http://other/m", false],
-      ["http://10.0.0.1/sse", "http://10.0.0.1/sse", "http://localhost:8/m", "http://localhost:8/m", true],
+      ["http://h/sse", "http://h/sse", "http://other/m", "http://other/m", true],
       // It may have led to where it is now.
-      ["http://srv/sse", "https://srv/sse", "/m", "https://srv/m", true],
-      ["http://srv/sse", "https://srv/sse", "http://srv/m", "https://srv/m", true],
-      ["https://srv/sse", "https://www.srv/sse", "/m", "https://www.srv/m", true],
-      ["https://srv/sse", "https://eu.srv/sse", "https://eu.srv/m", "https://eu.srv/m", true],
-      // Who is there may be someone else.
-      ["https://srv/sse", "https://other/sse", "/m", "https://srv/m", true],
-      ["https://srv/sse", "https://other/sse", "https://other/m", "https://other/m", false],
-      ["https://srv/sse", "https://notsrv/sse", "https://notsrv/m", "https://notsrv/m", false],
+      ["http://h/sse", "https://h/sse", "/m", "https://h/m", true],
+      ["http://h:8/sse", "https://h/sse", "http://h:8/m", "https://h/m", true],
+      ["https://h/sse", "https://www.h/sse", "/m", "https://www.h/m", true],
+      ["https://h/sse", "http://h/sse", "/m", "https://h/m", true],
+      ["https://h/sse", "https://h/sse/", "m", "https://h/m", true],
+      ["https://h/sse", "https://eu.h/sse", "/m", "https://h/m", true],
+      ["https://h/sse", "https://other/sse", "https://other/m", "https://other/m", true],
       // A server on this machine has many names.
-      ["http://localhost:8/sse", "http://localhost:8/sse", "http://0.0.0.0:8/m", "http://0.0.0.0:8/m", true],
-      ["https://localhost:8/sse", "https://localhost:8/sse", "http://127.0.0.1:9/m", "http://127.0.0.1:9/m", true],
-      ["http://[::1]:8/sse", "http://[::1]:8/sse", "http://127.0.1.1:9/m", "http://127.0.1.1:9/m", true],
+      ["http://localhost:8/", "http://localhost:8/", "http://0.0.0.0:8/m", "http://0.0.0.0:8/m", true],
+      ["https://localhost:8/", "https://localhost:8/", "http://127.0.0.1:9/", "http://127.0.0.1:9/", true],
+      ["http://[::1]:8/", "http://[::1]:8/", "http://127.0.1.1:9/", "http://127.0.1.1:9/", true],
     ] as const) {
       expect(endpointOf(configured, served, named), `${configured} ${served} ${named}`).toEqual({ url, trusted });
     }
@@ -951,12 +949,12 @@ describe("runBridge over the sse transport", () => {
   it("sends messages to another host without what signs in, and says so", async () => {
     const reply = { jsonrpc: "2.0", id: 2, result: {} };
     let answer!: () => void;
-    const { calls, written, logs } = await run({ ...sse, headers: { "X-Key": "k" } }, [list], (c) => {
+    const { calls, written, logs } = await run({ ...sse, url: "https://srv/sse", headers: { "X-Key": "k" } }, [list], (c) => {
       if (c.method === "POST") {
         answer();
         return new Response(null, { status: 202 });
       }
-      const stream = new Response(
+      return new Response(
         new ReadableStream({
           start(ctl) {
             ctl.enqueue(enc.encode("event: endpoint\ndata: http://other/m\n\n"));
@@ -964,7 +962,6 @@ describe("runBridge over the sse transport", () => {
           },
         }),
       );
-      return Object.defineProperty(stream, "url", { value: "http://other/sse" });
     });
     expect(calls[0].headers["X-Key"]).toBe("k");
     expect(calls[1].url).toBe("http://other/m");
