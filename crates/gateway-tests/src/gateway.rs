@@ -26,9 +26,7 @@ fn changes_the_gateway(name: &str) -> bool {
 /// The program under test, which a relative path names from the repository's root.
 fn program() -> PathBuf {
     let Some(given) = std::env::var_os("GATEWAY_UNDER_TEST") else {
-        let built = root().join("dist").join("index.js");
-        assert!(built.exists(), "run `npm run build` first");
-        return built;
+        return built("acp-gateway").expect("run `cargo build --package acp-gateway` first");
     };
     let program = root().join(given);
     assert!(program.exists(), "{} is not there", program.display());
@@ -50,16 +48,18 @@ pub fn stubborn_agent() -> [String; 4] {
 
 /// A program of this package.
 fn helper(name: &str) -> String {
+    let program = built(name).expect("cargo builds it with the tests");
+    program.to_string_lossy().into_owned()
+}
+
+/// A program that cargo built in the same profile as the tests.
+fn built(name: &str) -> Option<PathBuf> {
     let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     // Cargo leaves it in the profile's folder. How deep below that it puts the
     // tests themselves differs between its versions.
     let test = std::env::current_exe().unwrap();
     let mut beside = test.ancestors().skip(1).map(|folder| folder.join(&name));
-    let program = beside.find(|program| program.is_file());
-    program
-        .expect("cargo builds it with the tests")
-        .to_string_lossy()
-        .into_owned()
+    beside.find(|program| program.is_file())
 }
 
 /// Puts the fake agent at `path`. A copy cannot be run while another test

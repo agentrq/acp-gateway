@@ -2,28 +2,11 @@
   "name": "@agentrq/acp-gateway",
   "version": "0.6.0",
   "description": "ACP v1 bridge CLI for agentrq workspaces",
-  "type": "module",
+  "private": true,
   "publishConfig": {
     "access": "public",
     "provenance": true
   },
-  "bin": {
-    "acp-gateway": "./dist/index.js"
-  },
-  "scripts": {
-    "build": "tsc",
-    "dev": "tsx src/index.ts",
-    "typecheck": "tsc --noEmit",
-    "test": "vitest run",
-    "test:coverage": "vitest run --coverage",
-    "prepare": "npm run build",
-    "prepublishOnly": "npm run build"
-  },
-  "files": [
-    "dist",
-    "README.md",
-    "LICENSE"
-  ],
   "engines": {
     "node": ">=22"
   },
@@ -36,15 +19,5 @@
     "gateway",
     "bridge",
     "agentrq"
-  ],
-  "dependencies": {
-    "@agentclientprotocol/sdk": "^1.4.0"
-  },
-  "devDependencies": {
-    "@types/node": "^22.20.1",
-    "@vitest/coverage-v8": "^5.0.5",
-    "tsx": "^4.23.12",
-    "typescript": "^7.0.2",
-    "vitest": "^5.0.5"
-  }
+  ]
 }

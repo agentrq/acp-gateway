@@ -417,7 +417,7 @@ cargo test --package acp-gateway
 
 # Test the built program from the outside
 cargo build --package acp-gateway
-GATEWAY_UNDER_TEST=target/debug/acp-gateway cargo test --package gateway-tests
+cargo test --package gateway-tests
 
 # What CI checks besides
 cargo fmt --all --check

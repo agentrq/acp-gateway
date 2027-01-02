@@ -36,7 +36,7 @@ pub struct Server {
 }
 
 impl Server {
-    /// An AgentRQ that can take a running turn over, as today's does.
+    /// An AgentRQ that can take a running turn over, as the released one does.
     pub async fn start() -> Self {
         Self::speaking("agentrq.bridge.2").await
     }
