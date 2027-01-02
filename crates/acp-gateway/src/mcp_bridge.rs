@@ -599,13 +599,12 @@ impl Relay {
             asks: said.asks.clone(),
             why: self.unreachable(&why),
         };
-        let tried = self.renewals.load(Ordering::Relaxed);
         let mut session = self.session();
         let mut answer = self.post(url, line, &session).await.map_err(unreachable)?;
         if answer.status() == StatusCode::NOT_FOUND
             && !said.opens()
             && let Some(lost) = session.id.clone()
-            && self.renew(&lost, tried).await
+            && self.renew(&lost).await
         {
             // The new session has heard that already.
             if said.opened() {
@@ -765,14 +764,16 @@ impl Relay {
     }
 
     /// Makes sure there is another session than `lost`, which the server no
-    /// longer has; false when none can be had. `tried` is how often one was
-    /// started before the message went that found out.
-    async fn renew(self: &Arc<Self>, lost: &str, tried: usize) -> bool {
+    /// longer has; false when none can be had. Those that find out while one is
+    /// being started share what becomes of it, and one that does later tries
+    /// again: the server may only have been down.
+    async fn renew(self: &Arc<Self>, lost: &str) -> bool {
+        let tried = self.renewals.load(Ordering::Relaxed);
         let _one = self.renewing.lock().await;
         if self.session().id.as_deref() != Some(lost) {
             return true;
         }
-        // It did not work for another message that found out the same.
+        // It did not work for another message, which this one waited for.
         if self.renewals.load(Ordering::Relaxed) != tried {
             return false;
         }

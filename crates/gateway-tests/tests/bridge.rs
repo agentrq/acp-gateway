@@ -340,6 +340,43 @@ async fn an_agent_that_speaks_no_http_gets_the_gateway_itself_as_a_stdio_server(
 }
 
 #[tokio::test]
+async fn says_under_verbose_what_becomes_of_a_server_the_agent_may_not_reach() {
+    for (bridging, old, new) in [
+        ("1", "\"old\" is sse, which", "\"new\" is http, which"),
+        (
+            "0",
+            "Not passing MCP server \"old\"",
+            "\"new\" is http, which the agent does not advertise",
+        ),
+    ] {
+        let mut server = Server::start().await;
+        let workspace = Workspace::with(json!({
+            "agentrq-workspace": entry(&server),
+            "old": { "type": "sse", "url": "https://old.example/sse" },
+            "new": { "type": "http", "url": "https://new.example/mcp" },
+        }));
+        let agent = fake_agent();
+        let args = ["--verbose", "--", &agent];
+        let env = [("ACP_GATEWAY_MCP_BRIDGE", bridging)];
+        let mut gateway = Gateway::start_with(&workspace, &args, &env).await;
+        let mut connection = server.welcome("c1").await;
+        let mut agent = gateway.agent().await;
+        let can = json!({ "mcpCapabilities": { "sse": false } });
+        handshake(&mut connection, &mut agent, can).await;
+        connection
+            .request(json!(2), "session/new", json!({ "mcpServers": [] }))
+            .await;
+        let request = agent.expect("session/new").await;
+        let servers = request["params"]["mcpServers"].as_array().unwrap();
+        let has = |name: &str| servers.iter().any(|server| server["name"] == name);
+        assert!(has("new"));
+        assert_eq!(has("old"), bridging == "1");
+        gateway.says(old).await;
+        gateway.says(new).await;
+    }
+}
+
+#[tokio::test]
 async fn tells_the_terminal_of_the_task_its_approval_and_its_end() {
     let (_server, mut connection, mut gateway, mut agent) = ready().await;
     gateway.says("Agent ready: Fake Agent v1.2.3").await;
