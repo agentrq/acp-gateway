@@ -27,6 +27,21 @@ impl Exit {
     }
 }
 
+/// The npm package's script, if it started this and runs beside it. An agent may
+/// start another gateway, which finds the same variable but has another parent.
+#[cfg(unix)]
+static SCRIPT: std::sync::LazyLock<Option<rustix::process::Pid>> = std::sync::LazyLock::new(|| {
+    let script = std::env::var("ACP_GATEWAY_SCRIPT").ok()?;
+    rustix::process::getppid().filter(|parent| script == parent.as_raw_nonzero().to_string())
+});
+
+/// Has to be called first of all: the script may be gone when the signals are
+/// listened to.
+pub(crate) fn know_the_script() {
+    #[cfg(unix)]
+    let _known = *SCRIPT;
+}
+
 #[cfg(unix)]
 pub(crate) struct Signals {
     signals: Vec<(&'static str, tokio::signal::unix::Signal)>,
@@ -45,12 +60,9 @@ impl Signals {
         ];
         // One that cannot be listened to ends the gateway the usual way.
         let listen = |(name, kind)| Some((name, signal(kind).ok()?));
-        let script = std::env::var("ACP_GATEWAY_SCRIPT").ok();
         Self {
             signals: kinds.into_iter().filter_map(listen).collect(),
-            // An agent may start another gateway, which finds the same there.
-            script: rustix::process::getppid()
-                .filter(|parent| script == Some(parent.as_raw_nonzero().to_string())),
+            script: *SCRIPT,
         }
     }
 

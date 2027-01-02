@@ -134,22 +134,123 @@ fn a_package_that_npm_left_out_is_named() {
     );
 }
 
-#[test]
-fn npx_fetches_again_what_it_could_not_fetch() {
-    let folder = installed("");
+/// What npx has installed, with a program for these platforms only.
+fn by_npx(platforms: &[&str]) -> (TempDir, PathBuf) {
+    let folder = installed("there");
     let npx = folder.path().join("_npx").join("0123");
     std::fs::create_dir_all(&npx).unwrap();
-    std::fs::rename(folder.path().join("node_modules"), npx.join("node_modules")).unwrap();
-    let scope = npx.join("node_modules").join("@agentrq");
-    for platform in PLATFORMS {
+    let scope = folder.path().join("node_modules/@agentrq");
+    for platform in PLATFORMS.iter().filter(|other| !platforms.contains(other)) {
         std::fs::remove_dir_all(scope.join(format!("acp-gateway-{platform}"))).unwrap();
     }
-    let start = scope.join("acp-gateway/bin/acp-gateway.js");
-    let output = Command::new("node").arg(start).output().unwrap();
+    std::fs::rename(folder.path().join("node_modules"), npx.join("node_modules")).unwrap();
+    std::fs::write(npx.join("package-lock.json"), "{}").unwrap();
+    (folder, npx)
+}
+
+/// Starts it on a linux-arm64 machine, after `first`. It is not to get as far as
+/// to run a program.
+fn start_by_npx(npx: &Path, first: &str) -> Command {
+    let scope = npx.join("node_modules/@agentrq");
+    let code = format!(
+        "const fs = require('fs'), scope = {}, npx = {}; const own = scope + '/acp-gateway-linux-arm64'; \
+         for (const [name, value] of [['platform', 'linux'], ['arch', 'arm64']]) \
+           Object.defineProperty(process, name, {{ value }}); \
+         process.execve = (file) => {{ console.log(fs.readFileSync(file, 'utf8')); process.exit(0); }}; \
+         {first}; require(scope + '/acp-gateway/bin/acp-gateway.js');",
+        Value::from(scope.to_str().unwrap()),
+        Value::from(npx.to_str().unwrap()),
+    );
+    let mut command = Command::new("node");
+    command.args(["-e", &code]);
+    command
+}
+
+#[test]
+fn npx_fetches_again_what_it_could_not_fetch() {
+    let long_ago = "const old = new Date(Date.now() - 120000)";
+    for first in [
+        String::new(),
+        // npm makes the folders before it fills them, and may be cut off.
+        format!(
+            "{long_ago}; fs.mkdirSync(own + '/bin', {{ recursive: true }}); fs.utimesSync(own, old, old)"
+        ),
+        format!(
+            "{long_ago}; fs.mkdirSync(npx + '/concurrency.lock'); fs.utimesSync(npx + '/concurrency.lock', old, old)"
+        ),
+    ] {
+        let (_folder, npx) = by_npx(&[]);
+        let output = start_by_npx(&npx, &first).output().unwrap();
+        let why = told(&output);
+        assert_eq!(output.status.code(), Some(1), "{why}");
+        assert!(why.contains("npx fetches it anew"), "{first}: {why}");
+        // Another npx that waits for the lock needs the folder itself.
+        assert_eq!(std::fs::read_dir(&npx).unwrap().count(), 0, "{first}");
+    }
+}
+
+/// Two kinds of machine may share a home folder, and so what npx keeps there.
+#[test]
+fn another_machines_program_is_left_alone() {
+    let (_folder, npx) = by_npx(&["linux-x64"]);
+    let output = start_by_npx(&npx, "").output().unwrap();
     let why = told(&output);
     assert_eq!(output.status.code(), Some(1), "{why}");
-    assert!(why.contains("Start it again"), "{why}");
-    assert!(!npx.exists() && npx.parent().unwrap().exists());
+    assert!(why.contains("npm_config_cache"), "{why}");
+    assert_eq!(std::fs::read_dir(&npx).unwrap().count(), 2);
+}
+
+#[test]
+fn an_install_that_goes_on_is_waited_for() {
+    let (_folder, npx) = by_npx(&[]);
+    let lock = npx.join("concurrency.lock");
+    std::fs::create_dir(&lock).unwrap();
+    let waiting = start_by_npx(&npx, "")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let bin = npx.join("node_modules/@agentrq/acp-gateway-linux-arm64/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("acp-gateway"), "fetched").unwrap();
+    std::fs::remove_dir(&lock).unwrap();
+    let output = waiting.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "fetched");
+
+    // An npm without the lock: all there is to see is that it has just begun.
+    let (_folder, npx) = by_npx(&[]);
+    let output = start_by_npx(&npx, "fs.mkdirSync(own)").output().unwrap();
+    assert!(told(&output).contains("in a minute"), "{}", told(&output));
+    assert_eq!(std::fs::read_dir(&npx).unwrap().count(), 2);
+}
+
+/// Windows refuses the lock for a moment while another one gives it back, and of
+/// several that find one left behind only the first can remove it.
+#[test]
+fn a_lock_that_others_take_too_is_no_failure() {
+    let refuse = |times: &str| {
+        format!(
+            "const refuse = (code) => {{ throw Object.assign(new Error(code), {{ code }}); }}; \
+             const make = fs.mkdirSync; let asked = 0; \
+             fs.mkdirSync = (at, ...rest) => asked++ < {times} ? refuse('EPERM') : make(at, ...rest); \
+             fs.rmdirSync = () => refuse('ENOENT')"
+        )
+    };
+    let fetched = "; make(own + '/bin', { recursive: true }); \
+         const show = fs.existsSync; fs.existsSync = (at) => { \
+           if (asked > 3) fs.writeFileSync(own + '/bin/acp-gateway', 'fetched'); return show(at); }";
+    let (_folder, npx) = by_npx(&[]);
+    let output = start_by_npx(&npx, &(refuse("3") + fetched))
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(said.trim(), "fetched", "{}", told(&output));
+
+    // One that is refused for good is not tried for ever.
+    let (_folder, npx) = by_npx(&[]);
+    let output = start_by_npx(&npx, &refuse("Infinity")).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(told(&output).contains("Delete "), "{}", told(&output));
 }
 
 /// npm moves a package away before it puts the next version there, which only
@@ -199,6 +300,27 @@ fn on_windows_a_copy_runs() {
         assert_eq!(said.trim(), copy.to_str().unwrap(), "{}", told(&output));
     }
     assert!(!old.exists());
+    // Its use shows, so that no other version takes it for an old one.
+    let file = std::fs::File::options().write(true).open(&copy).unwrap();
+    file.set_modified(long_ago).unwrap();
+    drop(file);
+    let output = start(&folder, "as('platform', 'win32')").output().unwrap();
+    assert!(output.status.success(), "{}", told(&output));
+    let used = std::fs::metadata(&copy).unwrap().modified().unwrap();
+    assert!(used.elapsed().unwrap().as_secs() < 3600);
+    // Where it may not run, npm's own does. Node throws some errors, others not.
+    let thrown = "const own = require('child_process'), { spawn } = own; \
+         own.spawn = (file, ...rest) => { \
+           if (file.includes('acp-gateway/programs')) throw new Error('forbidden'); \
+           return spawn(file, ...rest); \
+         }; as('platform', 'win32')";
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o644);
+    std::fs::set_permissions(&copy, mode).unwrap();
+    for as_if in ["as('platform', 'win32')", thrown] {
+        let output = start(&folder, as_if).output().unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(said.contains("node_modules"), "{}", told(&output));
+    }
     // Without a place for it, npm's own runs.
     std::fs::remove_dir_all(folder.path().join("local")).unwrap();
     std::fs::write(folder.path().join("local"), "").unwrap();

@@ -173,6 +173,12 @@ async fn many_gateways_install_at_once() {
         let programs = gateways.map(|gateway| gateway.join().unwrap().unwrap());
         assert!(programs.iter().all(|program| *program == programs[0]));
         assert!(programs[0].exists());
+        // Only one of them is kept, as an agent may be large.
+        let folder = temp.path().join("t");
+        let kept = places(&folder)
+            .filter(|place| place.join("a").exists())
+            .count();
+        assert_eq!(kept, 1, "round {round}");
     }
 }
 
