@@ -224,6 +224,35 @@ fn an_install_that_goes_on_is_waited_for() {
     assert_eq!(std::fs::read_dir(&npx).unwrap().count(), 2);
 }
 
+/// Windows refuses the lock for a moment while another one gives it back, and of
+/// several that find one left behind only the first can remove it.
+#[test]
+fn a_lock_that_others_take_too_is_no_failure() {
+    let refuse = |times: &str| {
+        format!(
+            "const refuse = (code) => {{ throw Object.assign(new Error(code), {{ code }}); }}; \
+             const make = fs.mkdirSync; let asked = 0; \
+             fs.mkdirSync = (at, ...rest) => asked++ < {times} ? refuse('EPERM') : make(at, ...rest); \
+             fs.rmdirSync = () => refuse('ENOENT')"
+        )
+    };
+    let fetched = "; make(own + '/bin', { recursive: true }); \
+         const show = fs.existsSync; fs.existsSync = (at) => { \
+           if (asked > 3) fs.writeFileSync(own + '/bin/acp-gateway', 'fetched'); return show(at); }";
+    let (_folder, npx) = by_npx(&[]);
+    let output = start_by_npx(&npx, &(refuse("3") + fetched))
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(said.trim(), "fetched", "{}", told(&output));
+
+    // One that is refused for good is not tried for ever.
+    let (_folder, npx) = by_npx(&[]);
+    let output = start_by_npx(&npx, &refuse("Infinity")).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(told(&output).contains("Delete "), "{}", told(&output));
+}
+
 /// npm moves a package away before it puts the next version there, which only
 /// Windows would refuse.
 #[test]

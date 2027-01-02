@@ -88,21 +88,36 @@ function mended(folder) {
  */
 function locked(folder, work) {
   const lock = path.join(folder, LOCK);
-  for (;;) {
+  const release = () => {
+    try {
+      fs.rmdirSync(lock);
+    } catch {
+      // Another one was faster, or the next start finds it left behind.
+    }
+  };
+  for (let tries = 0; ; ) {
     try {
       fs.mkdirSync(lock);
       break;
     } catch (error) {
-      if (error.code !== "EEXIST") throw error;
+      // Windows gives the other two for a moment while the lock goes away.
+      if (!["EEXIST", "EBUSY", "EPERM"].includes(error.code) || tries > 20) throw error;
     }
-    const held = fs.statSync(lock, { throwIfNoEntry: false });
-    if (held && Date.now() - held.mtimeMs > MINUTE) fs.rmdirSync(lock);
-    else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    let touched;
+    try {
+      touched = fs.statSync(lock).mtimeMs;
+    } catch {
+      // It is gone by now, or about to be.
+    }
+    const held = touched && Date.now() - touched < MINUTE;
+    if (touched && !held) release();
+    if (!held) tries += 1;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
   }
   try {
     return work();
   } finally {
-    fs.rmdirSync(lock);
+    release();
   }
 }
 
