@@ -1,15 +1,73 @@
 name: Publish to npm
 
+# On a v* tag: builds the gateway for every platform, tests each build, and
+# publishes a package for each and then the one that people install. A tag such
+# as v0.6.0-next.1 is published as `next`, which nobody gets unasked.
 on:
   push:
     tags:
       - 'v*'
 
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
+  build:
+    name: Build for ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          # Linux builds are static (musl), so they run on any distribution.
+          - { os: ubuntu-latest, platform: linux-x64, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, platform: linux-arm64, target: aarch64-unknown-linux-musl }
+          - { os: macos-latest, platform: darwin-arm64, target: aarch64-apple-darwin }
+          - { os: windows-latest, platform: win32-x64, target: x86_64-pc-windows-msvc }
+          - { os: windows-11-arm, platform: win32-arm64, target: aarch64-pc-windows-msvc }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 'lts/*'
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+      - name: Build
+        run: |
+          set -eu
+          export ACP_GATEWAY_VERSION="${GITHUB_REF_NAME#v}"
+          cargo build --release --package acp-gateway --locked --target ${{ matrix.target }}
+          end=""; [ "$RUNNER_OS" = Windows ] && end=".exe"
+          program="programs/acp-gateway-${{ matrix.platform }}$end"
+          mkdir programs
+          cp "target/${{ matrix.target }}/release/acp-gateway$end" "$program"
+          echo "GATEWAY_UNDER_TEST=$program" >> "$GITHUB_ENV"
+          "$program" --help > help.txt
+          grep -F "acp-gateway $ACP_GATEWAY_VERSION " help.txt
+          if [ "$RUNNER_OS" = Windows ] && grep -aqi 'vcruntime140.*\.dll' "$program"; then
+            echo "::error::The program needs Visual C++'s runtime"; exit 1
+          fi
+      - run: cargo test --package gateway-tests --locked --no-fail-fast
+      - uses: actions/upload-artifact@v7
+        with:
+          name: acp-gateway-${{ matrix.platform }}
+          path: programs/*
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      # Trusted publishing: npm takes this workflow's word for who it is.
       id-token: write
     steps:
       - uses: actions/checkout@v7
@@ -17,30 +75,24 @@ jobs:
         with:
           node-version: 'lts/*'
           registry-url: 'https://registry.npmjs.org'
-
-      # Trusted publishing (OIDC) requires npm CLI >= 11.5.1; Node 20 ships an
-      # older bundled npm, so upgrade it before the publish step runs.
-      - name: Update npm
-        run: npm install -g npm@latest
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Run typecheck
-        run: npm run typecheck
-
-      - name: Run tests
-        run: npm test
-
-      - name: Build
-        run: npm run build
-
-      - name: Publish to npm
+      # Trusted publishing needs npm 11.5.1 or later.
+      - run: npm install -g npm@latest
+      - uses: actions/download-artifact@v8
+        with:
+          path: programs
+          merge-multiple: true
+      - name: Publish
         run: |
-          PACKAGE_NAME=$(node -p "require('./package.json').name")
-          VERSION=$(node -p "require('./package.json').version")
-          if npm view "$PACKAGE_NAME@$VERSION" version > /dev/null 2>&1; then
-            echo "Version $VERSION of $PACKAGE_NAME already exists on npm. Skipping publish."
-          else
-            npm publish --provenance --access public
-          fi
+          set -eu
+          version="${GITHUB_REF_NAME#v}"
+          case "$version" in *-*) tag=next ;; *) tag=latest ;; esac
+          node npm/pack.cjs "$version" programs packages
+          # The one that people install comes last, when all it needs is there.
+          for folder in linux-x64 linux-arm64 darwin-arm64 win32-x64 win32-arm64 main; do
+            name=$(node -p "require('./packages/$folder/package.json').name")
+            if npm view "$name@$version" version > /dev/null 2>&1; then
+              echo "$name@$version is on npm already."
+            else
+              npm publish "./packages/$folder" --provenance --access public --tag "$tag"
+            fi
+          done

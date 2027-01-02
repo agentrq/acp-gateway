@@ -49,7 +49,9 @@ async fn asks_first_then_connects_and_says_what_it_is() {
         36
     );
     let version = connection.header("x-agentrq-bridge-version").unwrap();
-    assert_eq!(version.split('.').count(), 3, "{version}");
+    // One that is tried out has more behind it, as in 0.6.0-next.1.
+    let release = version.split('-').next().unwrap();
+    assert_eq!(release.split('.').count(), 3, "{version}");
     let platform = connection.header("x-agentrq-platform").unwrap();
     let (os, arch) = platform.split_once('/').unwrap();
     assert!(

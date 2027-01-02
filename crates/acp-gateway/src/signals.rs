@@ -28,7 +28,11 @@ impl Exit {
 }
 
 #[cfg(unix)]
-pub(crate) struct Signals(Vec<(&'static str, tokio::signal::unix::Signal)>);
+pub(crate) struct Signals {
+    signals: Vec<(&'static str, tokio::signal::unix::Signal)>,
+    /// The npm package's script, if it runs beside the gateway.
+    script: Option<rustix::process::Pid>,
+}
 
 #[cfg(unix)]
 impl Signals {
@@ -41,19 +45,39 @@ impl Signals {
         ];
         // One that cannot be listened to ends the gateway the usual way.
         let listen = |(name, kind)| Some((name, signal(kind).ok()?));
-        Self(kinds.into_iter().filter_map(listen).collect())
+        let script = std::env::var("ACP_GATEWAY_SCRIPT").ok();
+        Self {
+            signals: kinds.into_iter().filter_map(listen).collect(),
+            // An agent may start another gateway, which finds the same there.
+            script: rustix::process::getppid()
+                .filter(|parent| script == Some(parent.as_raw_nonzero().to_string())),
+        }
+    }
+
+    /// Waits until the script is gone, which was ended without a chance to say so.
+    async fn script_is_gone(script: Option<rustix::process::Pid>) {
+        if script.is_none() {
+            std::future::pending::<()>().await;
+        }
+        while rustix::process::getppid() == script {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
     }
 
     pub(crate) async fn next(&mut self) -> &'static str {
-        std::future::poll_fn(|context| {
-            for (name, signal) in &mut self.0 {
+        let script = self.script;
+        let signal = std::future::poll_fn(|context| {
+            for (name, signal) in &mut self.signals {
                 if let std::task::Poll::Ready(Some(())) = signal.poll_recv(context) {
                     return std::task::Poll::Ready(*name);
                 }
             }
             std::task::Poll::Pending
-        })
-        .await
+        });
+        tokio::select! {
+            name = signal => name,
+            () = Self::script_is_gone(script) => "SIGTERM",
+        }
     }
 }
 
@@ -89,5 +113,22 @@ impl Signals {
             Poll::Pending
         })
         .await
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_gateway_ends_with_the_script_that_started_it() {
+        let mut signals = Signals::new();
+        // Whoever started the tests is no such script.
+        assert_eq!(signals.script, None);
+        signals.script = Some(rustix::process::getpid());
+        assert_eq!(signals.next().await, "SIGTERM");
+        signals.script = rustix::process::getppid();
+        let soon = std::time::Duration::from_millis(50);
+        assert!(tokio::time::timeout(soon, signals.next()).await.is_err());
     }
 }

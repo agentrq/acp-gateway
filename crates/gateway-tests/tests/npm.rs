@@ -1,0 +1,262 @@
+//! The npm packages: how they are put together, and the script that starts the
+//! gateway's program from them.
+#![allow(clippy::unwrap_used, reason = "a test's panic is its failure report")]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::Value;
+use tempfile::TempDir;
+
+const PLATFORMS: [&str; 5] = [
+    "linux-x64",
+    "linux-arm64",
+    "darwin-arm64",
+    "win32-x64",
+    "win32-arm64",
+];
+
+fn script(name: &str) -> PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    root.join("npm").join(name)
+}
+
+/// The packages as npm would install them, with this text as each program.
+fn installed(program: impl AsRef<[u8]>) -> TempDir {
+    let folder = TempDir::new().unwrap();
+    let (programs, scope) = (
+        folder.path().join("programs"),
+        folder.path().join("node_modules/@agentrq"),
+    );
+    std::fs::create_dir_all(&programs).unwrap();
+    for platform in PLATFORMS {
+        let end = if platform.starts_with("win") {
+            ".exe"
+        } else {
+            ""
+        };
+        let name = format!("acp-gateway-{platform}{end}");
+        std::fs::write(programs.join(name), &program).unwrap();
+    }
+    let packed = Command::new("node")
+        .arg(script("pack.cjs"))
+        .arg("1.2.3-next.4")
+        .args([&programs, &scope])
+        .output()
+        .unwrap();
+    assert!(packed.status.success(), "{packed:?}");
+    for platform in PLATFORMS {
+        let to = scope.join(format!("acp-gateway-{platform}"));
+        std::fs::rename(scope.join(platform), to).unwrap();
+    }
+    std::fs::rename(scope.join("main"), scope.join("acp-gateway")).unwrap();
+    folder
+}
+
+fn read(folder: &TempDir, package: &str) -> Value {
+    let file = format!("node_modules/@agentrq/{package}/package.json");
+    let text = std::fs::read_to_string(folder.path().join(file)).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// Starts the gateway on a machine that `as_if` makes of this one.
+fn start(folder: &TempDir, as_if: &str) -> Command {
+    let start = folder
+        .path()
+        .join("node_modules/@agentrq/acp-gateway/bin/acp-gateway.js");
+    let code = format!(
+        "const as = (name, value) => Object.defineProperty(process, name, {{ value }}); {as_if}; \
+         process.argv.splice(1, 0, 'start'); require({});",
+        Value::from(start.to_str().unwrap())
+    );
+    let mut command = Command::new("node");
+    command.args(["-e", &code, "--", "a b", "--c"]);
+    command.env("LOCALAPPDATA", folder.path().join("local"));
+    command
+}
+
+fn told(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn each_platform_has_its_package() {
+    let folder = installed("");
+    let main = read(&folder, "acp-gateway");
+    assert_eq!(main["version"], "1.2.3-next.4");
+    assert_eq!(main["bin"]["acp-gateway"], "bin/acp-gateway.js");
+    let others = main["optionalDependencies"].as_object().unwrap();
+    assert_eq!(others.len(), PLATFORMS.len());
+    for platform in PLATFORMS {
+        let name = format!("acp-gateway-{platform}");
+        assert_eq!(others[&format!("@agentrq/{name}")], "1.2.3-next.4");
+        let own = read(&folder, &name);
+        let (os, cpu) = platform.split_once('-').unwrap();
+        assert_eq!((&own["os"][0], &own["cpu"][0]), (&os.into(), &cpu.into()));
+        assert_eq!(own["version"], "1.2.3-next.4");
+    }
+}
+
+#[test]
+fn a_machine_without_a_program_learns_what_runs_there() {
+    let folder = installed("");
+    for (as_if, says) in [
+        (
+            "as('platform', 'darwin'); as('arch', 'x64')",
+            "for Intel Macs",
+        ),
+        (
+            "as('platform', 'freebsd'); as('arch', 'x64')",
+            "for freebsd-x64",
+        ),
+    ] {
+        let output = start(&folder, as_if).output().unwrap();
+        let why = told(&output);
+        assert_eq!(output.status.code(), Some(1), "{why}");
+        assert!(why.contains(says), "{why}");
+        assert!(why.contains("npx @agentrq/acp-gateway@0.5"), "{why}");
+    }
+}
+
+#[test]
+fn a_package_that_npm_left_out_is_named() {
+    let folder = installed("");
+    let scope = folder.path().join("node_modules/@agentrq");
+    for platform in PLATFORMS {
+        std::fs::remove_dir_all(scope.join(format!("acp-gateway-{platform}"))).unwrap();
+    }
+    let output = start(&folder, "").output().unwrap();
+    let why = told(&output);
+    assert_eq!(output.status.code(), Some(1), "{why}");
+    assert!(
+        why.contains("npm did not install @agentrq/acp-gateway-"),
+        "{why}"
+    );
+}
+
+#[test]
+fn npx_fetches_again_what_it_could_not_fetch() {
+    let folder = installed("");
+    let npx = folder.path().join("_npx").join("0123");
+    std::fs::create_dir_all(&npx).unwrap();
+    std::fs::rename(folder.path().join("node_modules"), npx.join("node_modules")).unwrap();
+    let scope = npx.join("node_modules").join("@agentrq");
+    for platform in PLATFORMS {
+        std::fs::remove_dir_all(scope.join(format!("acp-gateway-{platform}"))).unwrap();
+    }
+    let start = scope.join("acp-gateway/bin/acp-gateway.js");
+    let output = Command::new("node").arg(start).output().unwrap();
+    let why = told(&output);
+    assert_eq!(output.status.code(), Some(1), "{why}");
+    assert!(why.contains("Start it again"), "{why}");
+    assert!(!npx.exists() && npx.parent().unwrap().exists());
+}
+
+/// npm moves a package away before it puts the next version there, which only
+/// Windows would refuse.
+#[test]
+fn a_gateway_that_runs_is_not_in_npms_way() {
+    let folder = installed(std::fs::read(gateway_tests::fake_agent()).unwrap());
+    let test = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let as_if = if cfg!(windows) {
+        ""
+    } else {
+        "as('platform', 'win32')"
+    };
+    let mut running = start(&folder, as_if)
+        .env("FAKE_AGENT_ADDR", test.local_addr().unwrap().to_string())
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (connection, _) = test.accept().unwrap();
+    let scope = folder.path().join("node_modules/@agentrq");
+    for platform in PLATFORMS {
+        let package = scope.join(format!("acp-gateway-{platform}"));
+        std::fs::rename(&package, scope.join(format!(".{platform}"))).unwrap();
+    }
+    assert!(running.try_wait().unwrap().is_none());
+    drop(running.stdin.take());
+    drop(connection);
+    running.wait().unwrap();
+}
+
+/// What Windows does, as far as another system can show it.
+#[cfg(unix)]
+#[test]
+fn on_windows_a_copy_runs() {
+    let folder = installed("#!/bin/sh\necho \"$0\"\n");
+    let copies = folder.path().join("local/acp-gateway/programs");
+    let copy = copies.join("acp-gateway-1.2.3-next.4.exe");
+    std::fs::create_dir_all(&copies).unwrap();
+    std::fs::write(&copy, "broken").unwrap();
+    let old = copies.join("acp-gateway-1.0.0.exe");
+    let long_ago = std::time::SystemTime::UNIX_EPOCH;
+    let file = std::fs::File::create(&old).unwrap();
+    file.set_modified(long_ago).unwrap();
+    for _ in 0..2 {
+        let output = start(&folder, "as('platform', 'win32')").output().unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(said.trim(), copy.to_str().unwrap(), "{}", told(&output));
+    }
+    assert!(!old.exists());
+    // Without a place for it, npm's own runs.
+    std::fs::remove_dir_all(folder.path().join("local")).unwrap();
+    std::fs::write(folder.path().join("local"), "").unwrap();
+    let output = start(&folder, "as('platform', 'win32')").output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("node_modules"),
+        "{output:?}"
+    );
+}
+
+/// With and without the means to take the script's place.
+#[cfg(unix)]
+const WAYS: [&str; 2] = ["", "process.execve = undefined"];
+
+#[cfg(unix)]
+#[test]
+fn the_program_gets_everything_and_its_end_shows() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let folder = installed("#!/bin/sh\nprintf '%s|' \"$@\" \"$KEY\"\nexit 7\n");
+    for way in WAYS {
+        let output = start(&folder, way).env("KEY", "v").output().unwrap();
+        assert_eq!(output.stdout, b"a b|--c|v|", "{}", told(&output));
+        assert_eq!(output.status.code(), Some(7));
+    }
+    let folder = installed("#!/bin/sh\nkill -TERM $$\n");
+    for way in WAYS {
+        let status = start(&folder, way).status().unwrap();
+        assert_eq!(status.signal(), Some(15));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn what_ends_the_script_reaches_the_program() {
+    for signal in ["TERM", "INT", "HUP"] {
+        ends_by(signal);
+    }
+}
+
+#[cfg(unix)]
+fn ends_by(signal: &str) {
+    use std::io::{BufRead as _, BufReader};
+    let folder = installed(format!(
+        "#!/bin/sh\ntrap 'echo ended; exit 3' {signal}\necho ready\nwhile :; do sleep 0.05; done\n"
+    ));
+    for way in WAYS {
+        let mut script = start(&folder, way)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(script.stdout.take().unwrap()).lines();
+        assert_eq!(lines.next().unwrap().unwrap(), "ready");
+        let id = script.id().to_string();
+        let sent = Command::new("kill").args(["-s", signal, &id]).status();
+        let sent = sent.unwrap();
+        assert!(sent.success());
+        assert_eq!(lines.next().unwrap().unwrap(), "ended");
+        assert_eq!(script.wait().unwrap().code(), Some(3));
+    }
+}

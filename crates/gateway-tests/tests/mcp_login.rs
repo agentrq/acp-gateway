@@ -308,8 +308,10 @@ async fn someone_signs_in_with_the_browser() {
         assert_eq!(mode & 0o777, 0o600);
     }
     let folder = file(&workspace);
-    let beside = std::fs::read_dir(folder.parent().unwrap()).unwrap().count();
-    assert_eq!(beside, 1, "nothing is left beside it");
+    let beside = std::fs::read_dir(folder.parent().unwrap()).unwrap();
+    // On Windows the npm package runs the gateway from there.
+    let beside = beside.filter(|entry| entry.as_ref().unwrap().file_name() != "programs");
+    assert_eq!(beside.count(), 1, "nothing is left beside it");
 }
 
 #[cfg(unix)]

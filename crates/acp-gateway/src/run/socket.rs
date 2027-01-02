@@ -27,6 +27,7 @@ use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 use crate::bridge::Event;
 use crate::control::SUBPROTOCOLS;
 use crate::http::{self, Proxies};
+use crate::names;
 
 /// How long an address may take to answer before the next one is tried beside it.
 const NEXT_ADDRESS: Duration = Duration::from_millis(250);
@@ -229,7 +230,7 @@ async fn through(proxy: &Intercept, host: &str, port: u16) -> std::io::Result<Bo
 /// often does, does not hold the others up.
 async fn reach(host: &str, port: u16) -> std::io::Result<TcpStream> {
     let host = http::bare(host);
-    let found: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    let found: Vec<SocketAddr> = names::look_up(host, port).await?;
     // By turns, as all of one kind may lead nowhere.
     let first_is_v6 = found.first().is_some_and(SocketAddr::is_ipv6);
     let (first, second): (Vec<SocketAddr>, Vec<SocketAddr>) = found

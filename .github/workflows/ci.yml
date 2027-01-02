@@ -45,6 +45,12 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest, windows-11-arm]
+        include:
+          - { os: ubuntu-latest, platform: linux-x64, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, platform: linux-arm64, target: aarch64-unknown-linux-musl }
+          - { os: macos-latest, platform: darwin-arm64, target: aarch64-apple-darwin }
+          - { os: windows-latest, platform: win32-x64, target: x86_64-pc-windows-msvc }
+          - { os: windows-11-arm, platform: win32-arm64, target: aarch64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -59,7 +65,34 @@ jobs:
       - run: npm run build
       - run: cargo test --package acp-gateway --locked
       - run: cargo test --package gateway-tests --locked --no-fail-fast
-      # The same for the Rust gateway.
+      # The same for the Rust gateway, built and installed as people get it.
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+      - run: rustup target add ${{ matrix.target }}
+      - name: Build what is shipped
+        shell: bash
+        env:
+          ACP_GATEWAY_VERSION: 0.0.0-test.1
+        run: |
+          # RUSTFLAGS would take the place of those in .cargo/config.toml.
+          env -u RUSTFLAGS cargo build --package acp-gateway --locked --target ${{ matrix.target }}
+          if [ "$RUNNER_OS" = Windows ] && grep -aqi 'vcruntime140.*\.dll' target/${{ matrix.target }}/debug/acp-gateway.exe; then
+            echo "::error::The program needs Visual C++'s runtime"; exit 1
+          fi
+      - name: Install the npm packages
+        shell: bash
+        run: |
+          set -eu
+          end=""; [ "$RUNNER_OS" = Windows ] && end=".exe"
+          mkdir -p npm-test/programs npm-test/home
+          cp "target/${{ matrix.target }}/debug/acp-gateway$end" "npm-test/programs/acp-gateway-${{ matrix.platform }}$end"
+          node npm/pack.cjs 0.0.0-test.1 npm-test/programs npm-test/packages ${{ matrix.platform }}
+          for package in main ${{ matrix.platform }}; do
+            (cd "npm-test/packages/$package" && npm pack --pack-destination ../..)
+          done
+          cd npm-test/home
+          echo '{ "private": true }' > package.json
+          npm install --no-audit --no-fund ../*.tgz
       - run: cargo test --package gateway-tests --locked --no-fail-fast
         env:
-          GATEWAY_UNDER_TEST: ${{ github.workspace }}/target/debug/acp-gateway${{ runner.os == 'Windows' && '.exe' || '' }}
+          GATEWAY_UNDER_TEST: npm-test/home/node_modules/@agentrq/acp-gateway/bin/acp-gateway.js

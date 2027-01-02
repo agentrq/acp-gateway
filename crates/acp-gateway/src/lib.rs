@@ -23,6 +23,7 @@ pub mod logins;
 pub mod mcp_bridge;
 pub mod mcp_login;
 pub mod models;
+mod names;
 mod npx;
 pub mod options;
 mod process;
@@ -58,7 +59,10 @@ pub fn name() -> &'static str {
 
 /// The gateway's version.
 pub fn version() -> &'static str {
-    PACKAGE["version"].as_str().unwrap_or_default()
+    // A release is built with the version its tag names.
+    option_env!("ACP_GATEWAY_VERSION")
+        .or_else(|| PACKAGE["version"].as_str())
+        .unwrap_or_default()
 }
 
 /// The full help.
