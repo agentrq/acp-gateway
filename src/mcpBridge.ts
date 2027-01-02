@@ -70,9 +70,9 @@ const TRIES = 5;
 /** How long answers may take once the agent says no more: it may be gone. */
 const LAST_ANSWERS_MS = 300_000;
 
-/** A server that holds a stream open for this long is at it, though it says nothing. */
-const AT_IT_MS = 10_000;
-/** How long a server may go on saying that an answer is not there yet, with no sign that it comes. */
+/** How long an answer that broke off is asked for while nothing new comes: a tool may take long. */
+const ANSWER_MS = 3_600_000;
+/** How long the server's own stream may be away before nobody waits for an answer on it. */
 const NOTHING_NEW_MS = 600_000;
 
 /**
@@ -103,20 +103,29 @@ const isHere = (host: string) => /^(localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::
 
 /**
  * Where the sse transport takes messages, and whether what signs in may go
- * there too: only to the host that is configured, and not in the clear where
- * that is not. A server behind a proxy may not know that it is reached by https.
+ * there too. `served` is where the stream came from, which a redirect may have
+ * led to. The configured server decides where its messages go; one of another
+ * name that it only redirected to does not. Nothing goes in the clear to a
+ * server that is reached by https, which one behind a proxy may not know.
  */
-export function endpointOf(configured: string, named: string): { url: string; trusted: boolean } {
+export function endpointOf(configured: string, served: string, named: string): { url: string; trusted: boolean } {
   const own = new URL(configured);
-  const at = new URL(named, own);
-  const bare = (host: string) => host.replace(/^www\./, "");
+  const bare = (url: URL) => url.hostname.replace(/^www\./, "");
+  const isOwn = (url: URL) =>
+    bare(url) === bare(own) ||
+    url.hostname.endsWith(`.${bare(own)}`) ||
+    (isHere(url.hostname) && isHere(own.hostname));
+  const led = new URL(served);
+  const from = isOwn(led) ? led : own;
+  const at = new URL(named, from);
   if (isHere(own.hostname) && isHere(at.hostname)) return { url: at.href, trusted: true };
-  if (own.protocol === "https:" && at.protocol !== "https:" && at.hostname === own.hostname) {
-    at.protocol = own.protocol;
-    at.port = own.port;
+  const safe = [from, own].find((url) => url.protocol === "https:" && bare(url) === bare(at));
+  if (safe && at.protocol !== "https:") {
+    at.protocol = "https:";
+    at.port = safe.port;
   }
-  const safe = own.protocol !== "https:" || at.protocol === "https:";
-  return { url: at.href, trusted: safe && bare(at.hostname) === bare(own.hostname) };
+  const clear = own.protocol === "https:" && at.protocol !== "https:";
+  return { url: at.href, trusted: !clear && (isOwn(at) || isOwn(led)) };
 }
 
 /** The bridge's settings from its environment; a reason when they are unusable. */
@@ -306,7 +315,7 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
         .then((res) => {
           if (!res.ok || !res.body) throw new Error(`the server answered ${res.status}`);
           return readSse(res.body, fromStream, (path) => {
-            ({ url: postUrl, trusted } = endpointOf(cfg.url, path));
+            ({ url: postUrl, trusted } = endpointOf(cfg.url, res.url || cfg.url, path));
             if (!trusted) log("[mcp-bridge] The server takes messages at another host: they go there without what signs in.");
             resolve();
           });
@@ -557,19 +566,17 @@ export async function runBridge(cfg: BridgeConfig, deps: BridgeDeps = {}): Promi
       return;
     }
     // A server may end a stream on purpose, and have the answer asked for.
-    // Only what fails counts: a slow answer is asked for until it is there.
+    // A slow answer is no failure, but one that is lost must not be waited for for ever.
     let since = Date.now();
     for (let tries = TRIES; waiting.size && progress.last !== undefined && tries > 0; ) {
-      if (Date.now() - since > NOTHING_NEW_MS) break;
+      if (Date.now() - since > ANSWER_MS) break;
       const { last } = progress;
       await pause(Math.min(Math.max(progress.retry ?? SOON_MS, LEAST_MS), LATE_MS));
       tries--;
       try {
         const more = await fetchImpl(cfg.url, { headers: headers(sessionHeaders(resuming(progress))) });
         if (more.ok && isSse(more)) {
-          const opened = Date.now();
           await read(more);
-          if (Date.now() - opened >= AT_IT_MS) since = Date.now();
           if (!broke || progress.last !== last) tries = TRIES;
           if (progress.last !== last) since = Date.now();
         } else {

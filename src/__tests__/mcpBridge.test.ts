@@ -366,11 +366,11 @@ describe("runBridge when an answer or a stream breaks off", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
       const never = await run(http, [list], (c) => {
-        vi.setSystemTime(Date.now() + 400_000);
+        vi.setSystemTime(Date.now() + 1_500_000);
         return c.method === "POST" ? put() : sseResponse("");
       });
       expect(never.written[0].error.message).toBe("http://srv broke off its answer");
-      expect(never.calls.filter((c) => c.method === "GET")).toHaveLength(2);
+      expect(never.calls.filter((c) => c.method === "GET")).toHaveLength(3);
     } finally {
       vi.useRealTimers();
     }
@@ -478,27 +478,6 @@ describe("runBridge when an answer or a stream breaks off", () => {
         return new Response(null, { status: 503 });
       });
       expect(away.written[0].error.message).toContain("closed its event stream");
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("goes on for as long as the server holds its streams open", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    try {
-      let gets = 0;
-      const { written } = await run(http, [list], (c) => {
-        if (c.method === "POST") return sseResponse("id: 1\nretry: 1\ndata:\n\n");
-        if (++gets === 2) return sseResponse(`data: ${JSON.stringify(reply)}\n\n`);
-        const open = new ReadableStream({
-          pull(ctl) {
-            vi.setSystemTime(Date.now() + 700_000);
-            ctl.close();
-          },
-        }, { highWaterMark: 0 });
-        return new Response(open, { status: 200, headers: { "content-type": "text/event-stream" } });
-      });
-      expect(written).toEqual([reply]);
     } finally {
       vi.useRealTimers();
     }
@@ -939,21 +918,33 @@ describe("runBridge over the sse transport", () => {
     });
   });
 
-  it("sends what signs in only to the host that is configured", () => {
-    for (const [configured, named, url, trusted] of [
-      ["https://srv:5/sse?a=b#c", "/m?s=1", "https://srv:5/m?s=1", true],
-      ["https://srv:5/sse", "m", "https://srv:5/m", true],
-      ["https://srv:5/sse", "http://srv/m", "https://srv:5/m", true],
-      ["https://srv/sse", "https://srv:8/m", "https://srv:8/m", true],
-      ["http://srv/sse", "https://www.srv/m", "https://www.srv/m", true],
-      ["https://srv/sse", "http://www.srv/m", "http://www.srv/m", false],
-      ["https://srv/sse", "//other/m", "https://other/m", false],
-      ["http://localhost:8/sse", "http://0.0.0.0:8/m", "http://0.0.0.0:8/m", true],
-      ["https://localhost:8/sse", "http://127.0.0.1:9/m", "http://127.0.0.1:9/m", true],
-      ["http://[::1]:8/sse", "http://127.0.1.1:9/m", "http://127.0.1.1:9/m", true],
-      ["https://srv/sse", "http://127.0.0.1/m", "http://127.0.0.1/m", false],
+  it("sends what signs in only where the configured server has it sent", () => {
+    const own = "https://srv:5/sse?a=b#c";
+    for (const [configured, served, named, url, trusted] of [
+      [own, own, "/m?s=1", "https://srv:5/m?s=1", true],
+      [own, own, "m", "https://srv:5/m", true],
+      [own, own, "http://srv/m", "https://srv:5/m", true],
+      [own, own, "http://www.srv/m", "https://www.srv:5/m", true],
+      [own, own, "https://srv:8/m", "https://srv:8/m", true],
+      // The configured server may have its messages sent anywhere, but not in the clear.
+      [own, own, "//other/m", "https://other/m", true],
+      [own, own, "http://other/m", "http://other/m", false],
+      ["http://10.0.0.1/sse", "http://10.0.0.1/sse", "http://localhost:8/m", "http://localhost:8/m", true],
+      // It may have led to where it is now.
+      ["http://srv/sse", "https://srv/sse", "/m", "https://srv/m", true],
+      ["http://srv/sse", "https://srv/sse", "http://srv/m", "https://srv/m", true],
+      ["https://srv/sse", "https://www.srv/sse", "/m", "https://www.srv/m", true],
+      ["https://srv/sse", "https://eu.srv/sse", "https://eu.srv/m", "https://eu.srv/m", true],
+      // Who is there may be someone else.
+      ["https://srv/sse", "https://other/sse", "/m", "https://srv/m", true],
+      ["https://srv/sse", "https://other/sse", "https://other/m", "https://other/m", false],
+      ["https://srv/sse", "https://notsrv/sse", "https://notsrv/m", "https://notsrv/m", false],
+      // A server on this machine has many names.
+      ["http://localhost:8/sse", "http://localhost:8/sse", "http://0.0.0.0:8/m", "http://0.0.0.0:8/m", true],
+      ["https://localhost:8/sse", "https://localhost:8/sse", "http://127.0.0.1:9/m", "http://127.0.0.1:9/m", true],
+      ["http://[::1]:8/sse", "http://[::1]:8/sse", "http://127.0.1.1:9/m", "http://127.0.1.1:9/m", true],
     ] as const) {
-      expect(endpointOf(configured, named), `${configured} ${named}`).toEqual({ url, trusted });
+      expect(endpointOf(configured, served, named), `${configured} ${served} ${named}`).toEqual({ url, trusted });
     }
   });
 
@@ -965,7 +956,7 @@ describe("runBridge over the sse transport", () => {
         answer();
         return new Response(null, { status: 202 });
       }
-      return new Response(
+      const stream = new Response(
         new ReadableStream({
           start(ctl) {
             ctl.enqueue(enc.encode("event: endpoint\ndata: http://other/m\n\n"));
@@ -973,6 +964,7 @@ describe("runBridge over the sse transport", () => {
           },
         }),
       );
+      return Object.defineProperty(stream, "url", { value: "http://other/sse" });
     });
     expect(calls[0].headers["X-Key"]).toBe("k");
     expect(calls[1].url).toBe("http://other/m");
