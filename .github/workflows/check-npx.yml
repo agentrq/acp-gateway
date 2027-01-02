@@ -1,0 +1,55 @@
+name: Check what npm hands out
+
+# Runs the published packages as people do, on every platform.
+on:
+  push:
+    branches: ['check/npx-*']
+
+permissions:
+  contents: read
+
+jobs:
+  npx:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest, windows-11-arm, macos-15-intel]
+        node: ['22', 'lts/*']
+        exclude:
+          # Node 22 has no build for it that setup-node finds on every image.
+          - { os: windows-11-arm, node: '22' }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      WANTED: 0.6.0-next.2
+      OLDER: 0.5.18
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+      - if: matrix.os != 'macos-15-intel'
+        name: Empty cache, full cache, and after the older version
+        run: |
+          set -eu
+          node --version; npm --version; node -p 'process.platform + "-" + process.arch'
+          npx -y "@agentrq/acp-gateway@$WANTED" --help | tee help.txt | head -3
+          grep -F "acp-gateway $WANTED " help.txt
+          npx -y "@agentrq/acp-gateway@$WANTED" --help | grep -F "acp-gateway $WANTED "
+          npx -y "@agentrq/acp-gateway@$OLDER" --help | grep -F "$OLDER"
+          npx -y "@agentrq/acp-gateway@$WANTED" --help | grep -F "acp-gateway $WANTED "
+          echo "--- global: old, then new over it"
+          npm install -g "@agentrq/acp-gateway@$OLDER" && acp-gateway --help | grep -F "$OLDER"
+          npm install -g "@agentrq/acp-gateway@$WANTED" && acp-gateway --help | grep -F "acp-gateway $WANTED "
+          acp-gateway --list-agents | head -5
+      - if: matrix.os == 'macos-15-intel'
+        name: An Intel Mac is told which version runs there
+        run: |
+          set -u
+          node -p 'process.platform + "-" + process.arch'
+          npx -y "@agentrq/acp-gateway@$WANTED" --help > out.txt 2> err.txt; code=$?
+          cat out.txt err.txt; echo "exit $code"
+          [ "$code" = 1 ] && grep -F 'npx @agentrq/acp-gateway@0.5' err.txt || exit 1
+          npx -y @agentrq/acp-gateway@0.5 --help | grep -F "@agentrq/acp-gateway" | head -3
