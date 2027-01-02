@@ -239,6 +239,11 @@ describe("agentInstall", () => {
       await expect(downloadArchive("https://x/y.zip", fetchImpl as any)).rejects.toThrow(
         /Failed to download https:\/\/x\/y.zip: 403 Forbidden/,
       );
+      // Nor is what signs in at it shown.
+      await expect(downloadArchive("https://x/y.zip?key=secret", fetchImpl as any)).rejects.toThrow(
+        "Failed to download https://x/y.zip: 403 Forbidden",
+      );
+      await expect(downloadArchive("https://me:pw@x/y.zip")).rejects.toThrow(/credentials: https:\/\/x\/y\.zip$/);
     });
 
     it("reassembles a body that arrives in pieces", async () => {

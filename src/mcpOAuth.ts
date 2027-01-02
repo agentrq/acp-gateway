@@ -26,6 +26,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import type { McpServerConfig } from "./config.js";
 import { askOnTerminalUntil, redirectToDeliver, type AbortableAsker } from "./auth.js";
+import { hidingAddress } from "./address.js";
 import { debug } from "./log.js";
 import { pkg } from "./version.js";
 
@@ -466,6 +467,8 @@ export async function probeMcpServer(
     if (res.status !== 401) return { needsLogin: false };
     const challenge = parseWwwAuthenticate(res.headers.get("www-authenticate"));
     return { needsLogin: true, resourceMetadata: challenge.resource_metadata, scope: challenge.scope };
+  } catch (err) {
+    throw hidingAddress(err, server.url!);
   } finally {
     clearTimeout(timer);
     // An SSE stream stays open otherwise.

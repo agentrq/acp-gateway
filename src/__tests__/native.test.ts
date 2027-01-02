@@ -236,6 +236,9 @@ describe("runNative", () => {
     await flush();
     expect(t.children[0].written).toEqual([]);
     expect(printed()).toMatch(/contains a newline/);
+    // AgentRQ counts it as sent: a resumed connection is not to send it, or what came after it, again.
+    for (let i = 0; i < 63; i++) t.ws().receive(`{"n":${i}}`);
+    expect(t.ws().controls()).toEqual([{ agentrqBridge: "ack", received: 64 }]);
   });
 
   it("drops a binary frame", async () => {
@@ -1180,6 +1183,21 @@ describe("runNative", () => {
     const t = await connected();
     t.children[0].stdin.emit("error", new Error("write EPIPE"));
     expect(t.exit).not.toHaveBeenCalled();
+  });
+
+  it("does not show what of the address signs in", async () => {
+    class Throwing {
+      constructor(url: string) {
+        throw new SyntaxError(`Invalid URL: ${url}`);
+      }
+    }
+    const endpoint = "wss://h/acp?key=secret";
+    const fetchImpl = vi.fn(async (url: string) => Promise.reject(new TypeError(`cannot fetch ${url}`))) as any;
+    const t = await start({ endpoint, fetchImpl, WebSocketImpl: Throwing as any });
+    await t.done;
+    expect(printed()).toContain("cannot be reached at https://h/acp (cannot fetch https://h/acp)");
+    expect(printed()).toContain("Cannot connect to wss://h/acp: Invalid URL: wss://h/acp");
+    expect(printed()).not.toContain("secret");
   });
 
   it("a socket that cannot be made is reported and exits 1", async () => {
