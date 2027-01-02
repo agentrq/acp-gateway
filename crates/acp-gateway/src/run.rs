@@ -1,8 +1,6 @@
 //! Runs a [`Bridge`]: tells it what the agent, AgentRQ and the clock do, and
 //! does what it answers.
 
-mod process;
-mod signals;
 mod socket;
 
 use std::collections::VecDeque;
@@ -18,9 +16,9 @@ use crate::endpoint::preflight_url;
 use crate::http;
 use crate::launch::Launch;
 use crate::log::{debug, is_verbose, say};
+use crate::process::Process;
+use crate::signals::Signals;
 
-use self::process::Process;
-use self::signals::Signals;
 use self::socket::Socket;
 
 /// The agent is not read while this much waits to be sent, until little does.

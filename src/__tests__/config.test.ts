@@ -49,6 +49,14 @@ describe("config", () => {
       expect(loadMcpConfig("/link")[0].source).toBe("/link/.mcp.json");
     });
 
+    it("reads the address of a socket as the one on the web, for the agent uses that too", () => {
+      vi.mocked(resolve).mockImplementation((...args: string[]) => args.join("/"));
+      vi.mocked(readFileSync).mockReturnValue(JSON.stringify({
+        mcpServers: { a: { url: "wss://h/mcp?token=t" }, b: { url: " WS://h" }, c: { url: " https://h " } },
+      }));
+      expect(loadMcpConfig("/dummy").map((s) => s.url)).toEqual(["https://h/mcp?token=t", "http://h", " https://h "]);
+    });
+
     it("should pass an sse server through as its own transport", () => {
       vi.mocked(resolve).mockImplementation((...args: string[]) => args.join("/"));
       vi.mocked(readFileSync).mockReturnValue(JSON.stringify({
@@ -93,6 +101,7 @@ describe("config", () => {
     });
 
     it("should keep looking when a candidate file cannot be read or parsed", () => {
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
       vi.mocked(resolve).mockImplementation((...args: string[]) => args.join("/"));
       vi.mocked(readFileSync)
         .mockImplementationOnce(() => { throw new Error("ENOENT"); })
@@ -102,6 +111,11 @@ describe("config", () => {
         }) as any);
 
       expect(loadMcpConfig("/dummy")[0].name).toBe("agentrq");
+      // The missing file is nothing to mention; the broken one is.
+      expect(errorSpy.mock.calls.flat()).toEqual([
+        expect.stringMatching(/^\[config\] Passing over \/dummy\/\.\.\/\.mcp\.json, which is not valid JSON: /),
+      ]);
+      errorSpy.mockRestore();
     });
 
     it("should handle missing mcpServers in JSON", () => {

@@ -147,6 +147,21 @@ pub fn asking_client() -> Result<reqwest::Client, String> {
     built(builder()?.http1_only().redirect(once))
 }
 
+/// Asks a server on this machine for `url`, whatever it answers: a page of its
+/// own, or the way to another, is not for the gateway to follow.
+pub async fn knock(url: url::Url) -> Result<(), String> {
+    let once = reqwest::redirect::Policy::none();
+    // No proxy, not even to find out whether it is one that can be used.
+    let (connect, read) = (Duration::from_secs(10), Duration::from_secs(60));
+    let client = builder_with(Proxies::default(), connect, read)?;
+    let client = built(client.redirect(once))?;
+    let answer = client.get(url).send().await;
+    // The address carries what signs in, which is not for a terminal to show.
+    answer
+        .map(drop)
+        .map_err(|error| because(&error.without_url()))
+}
+
 fn built(builder: reqwest::ClientBuilder) -> Result<reqwest::Client, String> {
     builder.build().map_err(|error| because(&error))
 }

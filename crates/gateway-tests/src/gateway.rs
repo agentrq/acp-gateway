@@ -129,7 +129,7 @@ impl Output {
             let mut chunk = vec![0; 16 * 1024];
             while let Ok(n @ 1..) = stream.read(&mut chunk).await {
                 bytes.extend_from_slice(&chunk[..n]);
-                *said.lock().unwrap() = String::from_utf8_lossy(&bytes).into_owned();
+                *said.lock().unwrap() = plain(&String::from_utf8_lossy(&bytes));
                 more.send(false).ok();
             }
             more.send(true).ok();
@@ -166,6 +166,18 @@ impl Output {
     }
 }
 
+/// What can be read of `text`: a terminal is also told where to write and what
+/// to clear, and ends its lines its own way.
+fn plain(text: &str) -> String {
+    let mut parts = text.split("\x1b[");
+    let mut plain = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let end = part.find(|c: char| c.is_ascii_alphabetic());
+        plain.push_str(end.map_or("", |end| &part[end + 1..]));
+    }
+    plain.replace("\r\n", "\n")
+}
+
 /// What is left of a gateway that has ended.
 #[derive(Debug)]
 pub struct Finished {
@@ -183,6 +195,11 @@ pub struct Gateway {
     stdout: Output,
     stderr: Output,
     agents: TcpListener,
+    /// Types at its terminal, if it has one.
+    #[cfg(unix)]
+    keys: Option<std::fs::File>,
+    #[cfg(unix)]
+    typing: Option<std::sync::mpsc::Sender<String>>,
     /// Its folder, which has to outlive it.
     _folder: Arc<TempDir>,
 }
@@ -199,8 +216,75 @@ impl Gateway {
         Self::start(workspace, &[args, &["--", &agent]].concat()).await
     }
 
+    /// Runs the gateway with the fake agent after `args`, at a terminal where
+    /// someone can [`type_`](Self::type_). What it says on stderr goes there.
+    #[cfg(unix)]
+    pub async fn at_terminal(workspace: &Workspace, args: &[&str]) -> Self {
+        use rustix::pty;
+        let flags = pty::OpenptFlags::RDWR | pty::OpenptFlags::NOCTTY;
+        let ours = pty::openpt(flags).unwrap();
+        rustix::io::fcntl_setfd(&ours, rustix::io::FdFlags::CLOEXEC).unwrap();
+        pty::grantpt(&ours).unwrap();
+        pty::unlockpt(&ours).unwrap();
+        let name = pty::ptsname(&ours, Vec::new()).unwrap();
+        // Not for the gateways other tests start meanwhile: this terminal
+        // would stay open until they end.
+        let options = {
+            use rustix::fs::OFlags;
+            OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC
+        };
+        let theirs = rustix::fs::open(&*name, options, rustix::fs::Mode::empty()).unwrap();
+        let ours = std::fs::File::from(ours);
+        let agent = fake_agent();
+        let args = [args, &["--", &agent]].concat();
+        let (stdin, stderr) = (theirs.try_clone().unwrap(), theirs);
+        let mut gateway = Self::spawn(workspace, &args, &[], stdin.into(), stderr.into()).await;
+        gateway.stderr = Output::of(tokio::fs::File::from_std(ours.try_clone().unwrap()));
+        let mut terminal = ours.try_clone().unwrap();
+        let (typing, typed) = std::sync::mpsc::channel::<String>();
+        // A terminal takes only so much at once, on macOS a thousand keys. The
+        // test has to go on reading meanwhile, or the gateway could not show them.
+        std::thread::spawn(move || {
+            use std::io::Write as _;
+            while let Ok(keys) = typed.recv() {
+                if terminal.write_all(keys.as_bytes()).is_err() {
+                    break;
+                }
+            }
+        });
+        gateway.keys = Some(ours);
+        gateway.typing = Some(typing);
+        gateway
+    }
+
+    /// Types at its terminal.
+    #[cfg(unix)]
+    pub fn type_(&self, keys: &str) {
+        let typing = self.typing.as_ref().expect("it has a terminal");
+        typing.send(keys.to_owned()).unwrap();
+    }
+
+    /// Whether its terminal takes whole lines and shows them, as a shell leaves it.
+    #[cfg(unix)]
+    pub fn takes_lines(&self) -> bool {
+        use rustix::termios::LocalModes;
+        let terminal = self.keys.as_ref().expect("it has a terminal");
+        let modes = rustix::termios::tcgetattr(terminal).unwrap().local_modes;
+        modes.contains(LocalModes::ICANON | LocalModes::ECHO | LocalModes::ISIG)
+    }
+
     /// Runs the gateway with these variables besides its usual ones.
     pub async fn start_with(workspace: &Workspace, args: &[&str], env: &[(&str, &str)]) -> Self {
+        Self::spawn(workspace, args, env, Stdio::null(), Stdio::piped()).await
+    }
+
+    async fn spawn(
+        workspace: &Workspace,
+        args: &[&str],
+        env: &[(&str, &str)],
+        stdin: Stdio,
+        stderr: Stdio,
+    ) -> Self {
         let agents = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let program = program();
         let mut command = if program.extension().is_some_and(|e| e == "js") {
@@ -231,19 +315,24 @@ impl Gateway {
             .envs(env.iter().copied())
             .env("FAKE_AGENT_ADDR", agents.local_addr().unwrap().to_string())
             .current_dir(&workspace.dir)
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(stderr)
             .kill_on_drop(true)
             .spawn()
             .unwrap();
         let stdout = Output::of(child.stdout.take().unwrap());
-        let stderr = Output::of(child.stderr.take().unwrap());
+        let stderr = child.stderr.take();
+        let stderr = stderr.map_or_else(|| Output::of(tokio::io::empty()), Output::of);
         Self {
             child,
             stdout,
             stderr,
             agents,
+            #[cfg(unix)]
+            keys: None,
+            #[cfg(unix)]
+            typing: None,
             _folder: Arc::clone(&workspace.temp),
         }
     }

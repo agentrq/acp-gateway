@@ -2,7 +2,7 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 
 use tokio::process::{Child, Command};
 
@@ -24,22 +24,34 @@ pub struct Launch {
 
 impl Launch {
     /// Starts the agent with its three streams to this process.
-    pub fn start(&self) -> std::io::Result<Child> {
+    pub(crate) fn start(&self) -> std::io::Result<Child> {
+        let mut command = self.command()?;
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    }
+
+    /// Runs it with this process's own terminal until it ends.
+    pub async fn at_terminal(&self) -> std::io::Result<ExitStatus> {
+        Owned::new(self.command()?.spawn()?).wait().await
+    }
+
+    fn command(&self) -> std::io::Result<Command> {
         let (program, args) = self.command.split_first().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "there is no command")
         })?;
         // On Windows a name can stand for a batch file, which only its full
         // name starts. Elsewhere the system looks the name up itself.
         let found = if cfg!(windows) { find(program) } else { None };
-        Command::new(found.unwrap_or_else(|| program.into()))
+        let mut command = Command::new(found.unwrap_or_else(|| program.into()));
+        command
             .args(args)
             .envs(self.env.iter().map(|(name, value)| (name, value)))
             .env_remove(MACHINE_SESSION_ENV)
-            .current_dir(&self.folder)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .current_dir(&self.folder);
+        Ok(command)
     }
 }
 
@@ -65,9 +77,20 @@ pub fn find(command: &str) -> Option<PathBuf> {
     if is_path {
         return Some(PathBuf::from(command)).filter(|path| path.exists());
     }
-    let endings = std::env::var("PATHEXT").unwrap_or_else(|_| WINDOWS_ENDINGS.into());
-    let endings = if cfg!(windows) { &*endings } else { "" };
-    along(&std::env::var_os("PATH")?, command, endings)
+    along(&std::env::var_os("PATH")?, command, &endings())
+}
+
+/// The program called `name` in the folder that `program` is in.
+pub fn beside(program: &Path, name: &str) -> Option<PathBuf> {
+    along(program.parent()?.as_os_str(), name, &endings())
+}
+
+/// What this machine adds to a program's name.
+fn endings() -> String {
+    if !cfg!(windows) {
+        return String::new();
+    }
+    std::env::var("PATHEXT").unwrap_or_else(|_| WINDOWS_ENDINGS.into())
 }
 
 /// Looks for `command` in the folders of `path`, with each of `endings` unless
@@ -90,9 +113,43 @@ fn along(path: &OsStr, command: &str, endings: &str) -> Option<PathBuf> {
         .find(|file| file.is_file())
 }
 
+/// A program that is asked to end when nobody needs it any more, however that
+/// comes about. One that ignores its closed stdin, or reads the terminal, would
+/// go on for ever.
+pub(crate) struct Owned {
+    child: Child,
+    asked: bool,
+}
+
+impl Owned {
+    pub(crate) fn new(child: Child) -> Self {
+        Self {
+            child,
+            asked: false,
+        }
+    }
+
+    pub(crate) async fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        self.child.wait().await
+    }
+
+    pub(crate) fn end(&mut self) {
+        // Once only: some agents take a second time for "at once".
+        if !std::mem::replace(&mut self.asked, true) {
+            end(&mut self.child);
+        }
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
 /// Asks a program to end, and on Windows everything it started as well: a batch
 /// file runs its program as a child, which would go on with nobody to talk to.
-pub fn end(child: &mut Child) {
+fn end(child: &mut Child) {
     #[cfg(unix)]
     if let Some(process) = child
         .id()
@@ -102,7 +159,7 @@ pub fn end(child: &mut Child) {
     }
     #[cfg(windows)]
     if let Some(id) = child.id() {
-        let ended = Command::new("taskkill")
+        let ended = std::process::Command::new("taskkill")
             .args(["/pid", &id.to_string(), "/T", "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

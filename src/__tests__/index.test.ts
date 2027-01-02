@@ -33,6 +33,7 @@ import {
   loadWorkspace,
   makeIsolatedDir,
   trustIsolatedDir,
+  terminateAgentNow,
   WORKSPACE_OPTIONAL_COMMANDS,
   CLOSE_SESSION_TIMEOUT_MS,
   supportsCloseSession,
@@ -51,19 +52,25 @@ import { AgentNotInstalled } from "../agentInstall.js";
 import type { McpServerConfig } from "../config.js";
 
 // Real emitters so the agent-process lifecycle handlers can be exercised.
-const { spawnedAgents } = vi.hoisted(() => ({ spawnedAgents: [] as any[] }));
+const { spawnedAgents, everyAgent } = vi.hoisted(() => ({
+  spawnedAgents: [] as any[],
+  /** Those of earlier tests as well. */
+  everyAgent: [] as any[],
+}));
 
 vi.mock("node:child_process", async () => {
   const { EventEmitter } = await import("node:events");
   const { Writable, Readable, PassThrough } = await import("node:stream");
   return {
-    spawn: vi.fn(() => {
+    spawnSync: vi.fn(),
+  spawn: vi.fn(() => {
       const child: any = new EventEmitter();
       child.stdin = new Writable({ write(chunk, encoding, callback) { callback(); } });
       child.stdout = new Readable({ read() { this.push(null); } });
       child.stderr = new PassThrough();
       child.kill = vi.fn();
       spawnedAgents.push(child);
+      everyAgent.push(child);
       return child;
     }),
   };
@@ -127,6 +134,68 @@ describe("index", () => {
           }),
         }),
       );
+    });
+
+    it("waits on Windows until all an agent started is gone", () => {
+      const child = { pid: 42, kill: vi.fn() };
+      const run = vi.fn().mockReturnValueOnce({}).mockReturnValueOnce({ error: new Error("ENOENT") });
+      terminateAgentNow(child, "win32", run as any);
+      expect(run).toHaveBeenCalledWith("taskkill", ["/pid", "42", "/T", "/F"], expect.anything());
+      expect(child.kill).not.toHaveBeenCalled();
+      terminateAgentNow(child, "win32", run as any);
+      expect(child.kill).toHaveBeenCalledTimes(1);
+      for (const gone of [{ exitCode: 0 }, { exitCode: null, signalCode: "SIGKILL" }]) {
+        terminateAgentNow({ ...child, ...gone }, "win32", run as any);
+      }
+      expect(run).toHaveBeenCalledTimes(2);
+    });
+
+    it("ends an agent that refuses the handshake", async () => {
+      vi.mocked(acp.ClientSideConnection).mockImplementationOnce(function () {
+        return { initialize: vi.fn().mockRejectedValue(new Error("No licence")) } as any;
+      } as any);
+
+      await expect(openAgentConnection({ acpCmdArgs: ["node", "agent.js"], label: "refuses" })).rejects.toThrow("No licence");
+      expect(spawnedAgents.at(-1)!.kill).toHaveBeenCalled();
+    });
+
+    it("ends its agents when the gateway is told to end, and listens only while one runs", async () => {
+      const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+      const allGone = () => everyAgent.forEach((agent) => agent.emit("exit", 0, null));
+      allGone();
+      const before = process.listenerCount("SIGTERM");
+      const open = (label: string) => openAgentConnection({ acpCmdArgs: ["node", "agent.js"], label });
+      await open("first");
+      await open("second");
+      const [first, second] = spawnedAgents.slice(-2);
+      const listener = process.listeners("SIGTERM").at(0) as (signal: string) => void;
+      // The terminal may be gone by now.
+      const stdin = process.stdin as any;
+      const { setRawMode } = stdin;
+      stdin.setRawMode = vi.fn(() => { throw new Error("setRawMode EIO"); });
+      listener("SIGTERM");
+      expect(stdin.setRawMode).toHaveBeenCalledWith(false);
+      stdin.setRawMode = setRawMode;
+      expect(first.kill).toHaveBeenCalled();
+      expect(second.kill).toHaveBeenCalled();
+      // It dies of the signal itself, which nobody listens to any more.
+      expect(process.listenerCount("SIGTERM")).toBe(before);
+      expect(kill).toHaveBeenCalledWith(process.pid, "SIGTERM");
+      // A bridge that is signing in listens too, and does the rest itself.
+      allGone();
+      kill.mockClear();
+      const bridge = vi.fn();
+      process.on("SIGTERM", bridge);
+      await open("for the bridge");
+      listener("SIGTERM");
+      expect(kill).not.toHaveBeenCalled();
+      process.off("SIGTERM", bridge);
+      kill.mockRestore();
+      allGone();
+      await open("third");
+      expect(process.listenerCount("SIGTERM")).toBe(before + 1);
+      allGone();
+      expect(process.listenerCount("SIGTERM")).toBe(before);
     });
 
     it("spawns an ordinary agent command directly", async () => {
@@ -484,6 +553,12 @@ describe("index", () => {
       expect(printed()).toContain('[auth] Logged in with "Login" (l): the agent accepts a session.');
       expect(opened[0].process.kill).toHaveBeenCalled();
       expect(opened[0].acpClient.dispose).toHaveBeenCalled();
+    });
+
+    it("has Cursor trust the empty directory the check runs in, which nobody can have trusted", async () => {
+      const { open } = agentThat("ok");
+      await verifyLogin(["cursor-agent", "acp"], undefined, undefined, false, open);
+      expect(open).toHaveBeenCalledWith(expect.objectContaining({ acpCmdArgs: ["cursor-agent", "--trust", "acp"] }));
     });
 
     it("runs the sign-in command the refusal names, once, and checks again", async () => {
@@ -1317,6 +1392,10 @@ describe("index", () => {
       expect(trustIsolatedDir([cmd, "acp"])).toEqual([cmd, "--trust", "acp"]);
     });
 
+    it("should find a program named by a relative path from the directory it is run in", () => {
+      expect(trustIsolatedDir(["./my-agent", "./config"])).toEqual([path.resolve("./my-agent"), "./config"]);
+    });
+
     it.each(["gemini", "npx", "/opt/cursor-agent/other", "my-cursor-agent"])(
       "should leave %s as it is",
       (cmd) => {
@@ -1359,6 +1438,35 @@ describe("index", () => {
       expect(printed).toContain("Agent login (agent-login)");
       expect(printed).toContain("--logout");
       expect(spawnedAgents[0].kill).toHaveBeenCalled();
+    });
+
+    it("shows what an agent that died in the middle of a command said last", async () => {
+      const closed = new AbortController();
+      const newSession = vi.fn().mockImplementation(async () => {
+        const child = spawnedAgents[0];
+        closed.abort();
+        setTimeout(() => {
+          child.stderr.write("no licence\n");
+          setImmediate(() => child.emit("close", 7, null));
+        }, 5);
+        throw new Error("ACP connection closed");
+      });
+      mockConnection({ newSession, signal: closed.signal });
+
+      await expect(runAgentCommand("list-models", ["gemini"], {})).rejects.toThrow("ACP connection closed");
+      expect(errorSpy).toHaveBeenCalledWith("[acp] The agent's last output:\nno licence");
+    });
+
+    it("does not blame a living agent's logging for a command that failed", async () => {
+      const newSession = vi.fn().mockImplementation(async () => {
+        spawnedAgents[0].stderr.write("just logging\n");
+        await new Promise((r) => setImmediate(r));
+        throw new Error("no such model");
+      });
+      mockConnection({ newSession, signal: new AbortController().signal });
+
+      await expect(runAgentCommand("list-models", ["gemini"], {})).rejects.toThrow("no such model");
+      expect(errorSpy.mock.calls.flat().join("\n")).not.toContain("just logging");
     });
 
     it("should run --list-models in an empty directory of its own, and remove it after", async () => {

@@ -26,11 +26,12 @@ import {
   redirectToDeliver,
   relayLoopbackRedirect,
   runAuthMethod,
+  keepTerminal,
   runTerminalAuth,
   supportsLogout,
 } from "../auth.js";
 
-vi.mock("node:child_process", () => ({ spawn: vi.fn() }));
+vi.mock("node:child_process", () => ({ spawn: vi.fn(), spawnSync: vi.fn() }));
 vi.mock("node:readline/promises", () => ({ createInterface: vi.fn() }));
 
 const spawnMock = vi.mocked(spawn);
@@ -380,6 +381,34 @@ describe("auth", () => {
       await pending;
 
       expect(spawnMock).toHaveBeenCalledWith("gemini", ["--acp"], expect.anything());
+    });
+
+    it("keeps the terminal's settings, where there are any", () => {
+      const run = vi.fn().mockReturnValue({ stdout: "500:5:bf\n" }) as any;
+      keepTerminal(true, "linux", run)!();
+      expect(run.mock.calls.map((call: any) => call.slice(0, 2))).toEqual([["stty", ["-g"]], ["stty", ["500:5:bf"]]]);
+      run.mockReturnValue({ stdout: null });
+      expect(keepTerminal(true, "linux", run)).toBeUndefined();
+      run.mockClear();
+      expect(keepTerminal(true, "win32", run)).toBeUndefined();
+      expect(keepTerminal(false, "linux", run)).toBeUndefined();
+      expect(run).not.toHaveBeenCalled();
+    });
+
+    it("ends the login when the gateway is told to end", async () => {
+      const child = Object.assign(new EventEmitter(), { kill: vi.fn() });
+      spawnMock.mockReturnValue(child as any);
+      const raise = vi.spyOn(process, "kill").mockReturnValue(true);
+      const before = process.listeners("SIGHUP");
+
+      const pending = runTerminalAuth(terminalMethod, launch);
+      const listener = process.listeners("SIGHUP").find((l) => !before.includes(l)) as (signal: string) => void;
+      listener("SIGHUP");
+      expect(child.kill).toHaveBeenCalled();
+      expect(raise).toHaveBeenCalledTimes(before.length ? 0 : 1);
+      raise.mockRestore();
+      child.emit("exit", null, "SIGTERM");
+      await expect(pending).rejects.toThrow("signal=SIGTERM");
     });
 
     it("fails when the login process exits non-zero", async () => {

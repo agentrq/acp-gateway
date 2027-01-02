@@ -104,6 +104,8 @@ pub enum Event {
     Line(String),
     /// The agent wrote a line that is too long to pass on.
     Oversize,
+    /// The agent closed its stdout: it will write no more lines.
+    Silent,
     /// The agent wrote to stderr.
     Stderr(Vec<u8>),
     /// The agent could not be started.
@@ -357,6 +359,8 @@ impl Bridge {
             }
             Event::Line(line) => self.agent_line(&line.into()),
             Event::Oversize => self.drop_line("a line over 16 MiB", true),
+            // What matters to the bridge is its exit.
+            Event::Silent => {}
             Event::Stderr(bytes) => self.agent_stderr(&bytes),
             Event::NotStarted(error) => {
                 self.say(format!("[acp-gateway] The agent could not run: {error}"));

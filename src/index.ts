@@ -10,7 +10,7 @@
  * agent here, with no workspace involved.
  */
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { Writable, Readable } from "node:stream";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -60,6 +60,8 @@ export interface AgentConnection {
   connection: acp.ClientSideConnection;
   acpClient: LocalACPClient;
   initResult: acp.InitializeResponse;
+  /** Shows what an agent that died said last; to be called before the gateway ends over it. */
+  lastWords?: () => Promise<void>;
 }
 
 /** What closing a session needs. */
@@ -178,6 +180,26 @@ export function terminateAgentProcess(
   // still go away — even if its own children outlive it.
   killer.on("error", () => child.kill());
   killer.unref();
+}
+
+/**
+ * [terminateAgentProcess] for a gateway about to exit, which on Windows takes
+ * both the wrapper and a taskkill it did not wait for along with it, and the
+ * agent would be left.
+ */
+export function terminateAgentNow(
+  child: { pid?: number; exitCode?: number | null; signalCode?: string | null; kill: () => unknown },
+  platform: string = process.platform,
+  run?: typeof spawnSync,
+): void {
+  // Once it has exited its pid may be another program's.
+  if ((child.exitCode ?? child.signalCode ?? null) !== null) return;
+  if (platform === "win32" && child.pid !== undefined) {
+    const args = ["/pid", String(child.pid), "/T", "/F"];
+    const { error } = (run ?? spawnSync)("taskkill", args, { stdio: "ignore", timeout: 5000 });
+    if (!error) return;
+  }
+  child.kill();
 }
 
 /**
@@ -342,6 +364,51 @@ export function spawnArgsFor(
   return [escapeCmdCommand(command), args.map((arg) => quoteForCmd(arg, doubleEscape))];
 }
 
+/** The agents and sign-in programs of one-shot commands that are running now. */
+const runningAgents = new Map<ReturnType<typeof spawn>, (() => void) | undefined>();
+
+/**
+ * Ends `child` when the gateway itself is told to end, which would otherwise
+ * leave behind an agent that does not mind its stdin being closed. `after` is
+ * called then, once it has been told to end.
+ */
+export function endWithGateway(child: ReturnType<typeof spawn>, after?: () => void): void {
+  if (runningAgents.size === 0) {
+    // Ahead of a running bridge's listener, which exits at once.
+    for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const) process.prependListener(signal, endAgentsAndExit);
+  }
+  runningAgents.set(child, after);
+  const gone = () => {
+    runningAgents.delete(child);
+    if (runningAgents.size === 0) stopListening();
+  };
+  child.once("exit", gone);
+  child.once("error", gone);
+}
+
+function endAgentsAndExit(signal: NodeJS.Signals): void {
+  for (const [child, after] of runningAgents) {
+    terminateAgentNow(child);
+    after?.();
+  }
+  stopListening();
+  // A question may have the terminal take keys rather than lines. Only a
+  // terminal has this, and nothing else puts it back from here on.
+  try {
+    process.stdin.setRawMode?.(false);
+  } catch {
+    // The terminal is gone, which may be what the signal says.
+  }
+  // Ended by the signal itself: a shell script goes on after a command that
+  // only exits with a code of its own.
+  // While a running bridge signs in, its own listener sees to the rest.
+  if (process.listenerCount(signal) === 0) process.kill(process.pid, signal);
+}
+
+function stopListening(): void {
+  for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const) process.off(signal, endAgentsAndExit);
+}
+
 /**
  * Whether an agent process ended badly. A clean exit, or one of the signals
  * the gateway itself ends agents with, is routine and not worth printing.
@@ -369,6 +436,9 @@ export function shouldPrintBanner(options: Pick<GatewayOptions, "command" | "jso
   return options.command === "run" || options.verbose;
 }
 
+/** How long an agent that died is given for what it said to arrive. */
+const LAST_WORDS_MS = 1000;
+
 /**
  * Spawns an ACP agent, wires the JSON-RPC streams to it and completes the
  * `initialize` handshake, returning the connection plus what the agent said
@@ -392,6 +462,7 @@ export async function openAgentConnection({
     shell: needsShell(target),
     ...(cwd === undefined ? {} : { cwd }),
   });
+  endWithGateway(agentProcess);
   const agentStderr = followAgentStderr(agentProcess.stderr);
 
   const acpClient = new LocalACPClient({
@@ -436,6 +507,16 @@ export async function openAgentConnection({
     stream,
   );
 
+  // The connection closes as the agent dies, which can be before its exit is
+  // reported or what it said is read. Not waited for long: a process the agent
+  // started may hold its stderr open.
+  const gone = new Promise<void>((resolve) => agentProcess.once("close", () => resolve()));
+  const lastWords = async (): Promise<void> => {
+    if (!connection.signal?.aborted) return;
+    await Promise.race([gone, new Promise((resolve) => setTimeout(resolve, LAST_WORDS_MS).unref())]);
+    showAgentStderr(agentStderr());
+  };
+
   const initResult = await connection.initialize({
     protocolVersion: acp.PROTOCOL_VERSION,
     clientInfo: {
@@ -452,10 +533,12 @@ export async function openAgentConnection({
         terminal: terminalAuth,
       },
     },
-  }).catch((err) => {
+  }).catch(async (err) => {
     // An agent that dies on startup takes the gateway with it before its exit
     // is ever reported, so its own explanation is shown here.
+    await lastWords();
     showAgentStderr(agentStderr());
+    terminateAgentNow(agentProcess);
     throw err;
   });
 
@@ -473,6 +556,7 @@ export async function openAgentConnection({
     connection,
     acpClient,
     initResult,
+    lastWords,
   };
 }
 
@@ -547,14 +631,17 @@ export async function verifyLogin(
     let refusal: unknown;
     let agent: AgentConnection | undefined;
     try {
-      agent = await open({ acpCmdArgs, env, label: "login check", cwd: isolated.dir });
+      agent = await open({ acpCmdArgs: trustIsolatedDir(acpCmdArgs), env, label: "login check", cwd: isolated.dir });
       await agent.connection.newSession({ cwd: isolated.dir, mcpServers: [] });
     } catch (err) {
-      if (!isAuthRequiredError(err)) throw err;
+      if (!isAuthRequiredError(err)) {
+        await agent?.lastWords?.();
+        throw err;
+      }
       refusal = err;
     } finally {
       agent?.acpClient?.dispose?.();
-      if (agent) terminateAgentProcess(agent.process);
+      if (agent) terminateAgentNow(agent.process);
       isolated.remove();
     }
     if (refusal === undefined) return announceLogin(method);
@@ -1061,17 +1148,19 @@ export function makeIsolatedDir(): { dir: string; remove: () => void } {
 }
 
 /**
- * The command that lists models in the directory [makeIsolatedDir] made.
+ * The command that runs the agent in the directory [makeIsolatedDir] made.
  *
  * Cursor refuses a session in a folder nobody trusted, and nobody can have
  * trusted one made a moment ago. `--trust` covers only the folder it runs in,
  * so never pass it for a session in a workspace: that trust is the person's.
  */
 export function trustIsolatedDir(acpCmdArgs: string[]): string[] {
-  const [cmd, ...args] = acpCmdArgs;
+  const [given, ...args] = acpCmdArgs;
+  // A path to the program goes from the directory the gateway was started in.
+  const cmd = isPathLike(given, process.platform) ? path.resolve(given) : given;
   // Either separator: the registry's Windows command has backslashes.
   const program = cmd.split(/[\\/]/).pop()!;
-  return /^cursor-agent(\.(cmd|exe))?$/i.test(program) ? [cmd, "--trust", ...args] : acpCmdArgs;
+  return /^cursor-agent(\.(cmd|exe))?$/i.test(program) ? [cmd, "--trust", ...args] : [cmd, ...args];
 }
 
 /**
@@ -1241,13 +1330,18 @@ export async function runAgentCommand(
       preferredId: authMethodId,
       interactive,
     });
-    // The agent that ran the login goes first, so the check starts afresh.
+    // The agent that ran the login goes first, so the check starts afresh. It
+    // did not die, so what goes wrong from here is not explained by it.
+    agent.lastWords = undefined;
     agent.acpClient?.dispose?.();
     terminateAgentProcess(agent.process);
     await verify(acpCmdArgs, env, used, interactive);
+  } catch (err) {
+    await agent.lastWords?.();
+    throw err;
   } finally {
     agent.acpClient?.dispose?.();
-    terminateAgentProcess(agent.process);
+    terminateAgentNow(agent.process);
     isolated?.remove();
   }
 }

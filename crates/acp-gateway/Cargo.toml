@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+agent-client-protocol.workspace = true
 aws-lc-rs.workspace = true
 dunce.workspace = true
 futures-util.workspace = true
@@ -26,6 +27,7 @@ webpki-roots.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
+signal-hook.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
