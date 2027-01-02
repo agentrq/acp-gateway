@@ -156,6 +156,58 @@ async fn an_answer_is_not_asked_for_without_end() {
     relay.part().await;
 }
 
+#[tokio::test]
+async fn an_answer_that_never_comes_is_given_up_on_in_time() {
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", server.local_addr().unwrap());
+    // It has an open stream for whoever asks, and nothing in it.
+    let serving = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = server.accept().await.unwrap();
+            let mut asked = [0; 4096];
+            let _length = stream.read(&mut asked).await.unwrap();
+            let answer = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        }
+    });
+    let (out, _lines) = mpsc::unbounded_channel();
+    let remote = remote(&[("ACP_GATEWAY_BRIDGE_URL", &url)]).unwrap();
+    let relay = Relay {
+        answer: Duration::from_millis(250),
+        ..Relay::new(remote, patient_client().unwrap(), out)
+    };
+    let mut events = crate::sse::Events::default();
+    events.push(b"id: 1\nretry: 1\n\n", |_| ());
+    let mut asks = vec!["1".to_owned()];
+    let (answered, _answer) = oneshot::channel();
+    held(&relay.waiting).insert("1".into(), answered);
+    let asking = relay.take_rest(&mut asks, events, Ok(()), |_, _| true);
+    let over = tokio::time::timeout(Duration::from_secs(5), asking).await;
+    assert_eq!(over.unwrap(), Ok(()));
+    serving.abort();
+}
+
+#[tokio::test]
+async fn the_last_answers_are_waited_for_so_long_and_no_longer() {
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", server.local_addr().unwrap());
+    let remote = remote(&[("ACP_GATEWAY_BRIDGE_URL", &url)]).unwrap();
+    let (mut stdin, read) = tokio::io::duplex(1024);
+    let (_ours, theirs) = tokio::io::duplex(1024);
+    let running = tokio::spawn(run(remote, patient_client().unwrap(), read, theirs));
+    let line = b"{\"id\":1,\"method\":\"ping\"}\n";
+    stdin.write_all(line).await.unwrap();
+    let (mut socket, _) = server.accept().await.unwrap();
+    let _asked = socket.read_u8().await.unwrap();
+    // From here on the clock goes to the next time that someone waits for.
+    tokio::time::pause();
+    drop(stdin);
+    let begun = Instant::now();
+    let ended = tokio::time::timeout(LAST_ANSWERS * 2, running).await;
+    ended.unwrap().unwrap();
+    assert!(begun.elapsed() >= LAST_ANSWERS, "{:?}", begun.elapsed());
+}
+
 #[test]
 fn ids_are_the_same_however_they_are_written() {
     for (written, id) in [
@@ -308,4 +360,20 @@ async fn messages_go_to_another_host_without_what_signs_in() {
     );
     assert!(asked.contains("content-type: application/json"), "{asked}");
     assert!(!asked.contains("secret"), "{asked}");
+}
+
+/// What the gateway says goes to the real stderr, so this is another process.
+#[test]
+fn whoever_configured_it_hears_what_stays_behind() {
+    let another = "mcp_bridge::tests::messages_go_to_another_host_without_what_signs_in";
+    let ran = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", another])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&ran.stderr);
+    assert!(ran.status.success(), "{said}");
+    assert!(
+        said.contains("they go there without what signs in"),
+        "{said}"
+    );
 }

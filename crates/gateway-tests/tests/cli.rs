@@ -22,6 +22,8 @@ async fn help_is_asked_for_or_earned() {
             "bridges an ACP agent to an agentrq workspace.",
             "USAGE",
             "--permission-timeout <min>",
+            "--mcp-login <name>",
+            "--mcp-logout <name>",
             "EXAMPLES",
         ] {
             assert!(finished.stdout.contains(part), "{args:?}: {part}");

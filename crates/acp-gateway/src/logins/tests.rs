@@ -114,6 +114,9 @@ async fn what_cannot_be_written_says_why() {
     std::fs::create_dir_all(&file).unwrap();
     let why = place(&file, "a").save(&login("1")).await.unwrap_err();
     assert!(why.starts_with("Could not read "), "{why}");
+    // Nor does what was written beside it stay, as there are tokens in it.
+    let why = write(&file, &Map::new()).unwrap_err();
+    assert!(why.starts_with("Could not save "), "{why}");
     assert_eq!(
         std::fs::read_dir(file.parent().unwrap()).unwrap().count(),
         1
@@ -122,6 +125,84 @@ async fn what_cannot_be_written_says_why() {
     std::fs::write(&file, "").unwrap();
     let why = place(&file.join("x"), "a").save(&login("1")).await;
     assert!(why.unwrap_err().starts_with("Could not lock "));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_that_cannot_be_written_to_is_not_waited_for() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_folder, file) = folder();
+    place(&file, "a").save(&login("1")).await.unwrap();
+    let at = file.parent().unwrap();
+    let allow = |mode| {
+        std::fs::set_permissions(at, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let mode = std::fs::metadata(at).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700, "it is this user's alone");
+    let begun = std::time::Instant::now();
+    for left_behind in [false, true] {
+        if left_behind {
+            // No process has this number.
+            write_lock(&file, i32::MAX as u32, now());
+        }
+        allow(0o500);
+        let why = place(&file, "a").save(&login("2")).await.unwrap_err();
+        allow(0o700);
+        assert!(why.ends_with("Permission denied (os error 13)"), "{why}");
+    }
+    assert!(begun.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn what_was_written_while_it_waited_is_not_lost() {
+    let (_folder, file) = folder();
+    let (a, b) = (place(&file, "a"), place(&file, "b"));
+    for what in ["save", "replace", "forget"] {
+        b.save(&login("old")).await.unwrap();
+        let held = lock(&file, SHORT).await.unwrap();
+        let b = b.clone();
+        let waiting = tokio::spawn(async move {
+            match what {
+                "save" => b.save(&login("new")).await.unwrap(),
+                "replace" => _ = b.replace(&login("old"), &login("new")).await.unwrap(),
+                _ => _ = b.forget(None).await.unwrap(),
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let all = json!({ "a": login(what), "b": login("old") });
+        std::fs::write(&file, all.to_string()).unwrap();
+        drop(held);
+        waiting.await.unwrap();
+        assert_eq!(a.login(), Some(login(what)), "{what}");
+        let expected = (what != "forget").then(|| login("new"));
+        assert_eq!(b_of(&file), expected, "{what}");
+    }
+}
+
+fn b_of(file: &Path) -> Option<Login> {
+    place(file, "b").login()
+}
+
+#[test]
+fn many_gateways_save_their_logins_at_once() {
+    let (_folder, file) = folder();
+    let gateways = [0, 1, 2, 3].map(|gateway| {
+        let file = file.clone();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            for round in 0..5 {
+                let place = place(&file, &format!("{gateway} {round}"));
+                runtime.block_on(place.save(&login("1"))).unwrap();
+            }
+        })
+    });
+    for gateway in gateways {
+        gateway.join().unwrap();
+    }
+    assert_eq!(read(&file).len(), 20);
 }
 
 const SHORT: Patience = Patience {

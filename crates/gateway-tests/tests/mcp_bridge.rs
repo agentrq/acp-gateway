@@ -95,6 +95,37 @@ impl Bridge {
         let finished = self.gateway.finish().await;
         assert_eq!(finished.code, Some(0), "{}", finished.stderr);
     }
+
+    /// Closes stdin. The server hears nothing of it, as it has no session.
+    async fn end_unheard(mut self) {
+        self.gateway.hang_up();
+        let finished = self.gateway.finish().await;
+        assert_eq!(finished.code, Some(0), "{}", finished.stderr);
+        assert!(self.web.is_quiet());
+    }
+
+    /// Lets the server take the agent's handshake into session `id`.
+    async fn renew(&mut self, id: &str) {
+        self.posted("initialize").await.answer(session(id)).await;
+        let asked = self.posted("notifications/initialized").await;
+        assert_eq!(asked.header("mcp-session-id"), Some(id));
+        asked.answer(Answer::new(202, "")).await;
+    }
+
+    /// Answers the next `count` calls in session `id`, and refuses its listener,
+    /// in any order.
+    async fn serve(&mut self, id: &str, count: usize) {
+        for _ in 0..=count {
+            let asked = self.web.asked().await;
+            assert_eq!(asked.header("mcp-session-id"), Some(id));
+            if asked.head.method == "GET" {
+                asked.answer(Answer::new(405, "")).await;
+            } else {
+                let id = asked.json()["id"].clone();
+                asked.say(result(id, json!("done"))).await;
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -201,10 +232,23 @@ async fn a_call_that_fails_is_answered_with_an_error() {
         "{message}"
     );
 
+    // One that breaks off still says that it is none.
+    bridge.tell(call(3, "ping")).await;
+    let asked = bridge.posted("ping").await;
+    asked
+        .send("HTTP/1.1 500 No\r\nContent-Length: 100\r\n\r\nhalf")
+        .await;
+    let error = bridge.line().await;
+    assert_eq!(
+        (&error["id"], &error["error"]["code"]),
+        (&json!(3), &json!(-32603))
+    );
+
     // Nobody waits for an answer to these.
     bridge.tell(opened()).await;
     let asked = bridge.posted("notifications/initialized").await;
-    asked.answer(Answer::new(500, "")).await;
+    asked.answer(Answer::new(507, "")).await;
+    bridge.gateway.says("answered HTTP 507").await;
     bridge.gateway.tell("no json").await;
     bridge.gateway.says("Dropped a line that is not JSON").await;
     bridge.end("one").await;
@@ -285,8 +329,36 @@ async fn a_login_is_read_again_for_every_request() {
         assert_eq!(asked.header("authorization"), Some("Bearer second"));
         asked.say(result(1, json!({}))).await;
         bridge.line().await;
+        // A login by another name is not taken for it.
+        let others = json!({ key.map_or("another", |_| &url): { "accessToken": "x" } });
+        workspace.write("logins.json", &others.to_string());
+        bridge.tell(call(2, "ping")).await;
+        let asked = bridge.posted("ping").await;
+        assert_eq!(asked.header("authorization"), None);
+        asked.say(result(2, json!({}))).await;
+        bridge.line().await;
         bridge.end("one").await;
     }
+}
+
+#[tokio::test]
+async fn what_the_transport_needs_is_not_up_to_who_configures_it() {
+    let own =
+        r#"{"accept":"text/html","ACCEPT":"image/png","content-type":"text/plain","X-Own":"1"}"#;
+    let mut bridge = Bridge::start(&[(HEADERS, own)]).await;
+    bridge.tell(call(1, "ping")).await;
+    let asked = bridge.posted("ping").await;
+    for (name, value) in [
+        ("accept", "application/json, text/event-stream"),
+        ("content-type", "application/json"),
+        ("x-own", "1"),
+    ] {
+        assert_eq!(asked.header(name), Some(value), "{name}");
+        assert_eq!(asked.head.times(name), 1, "{name}");
+    }
+    asked.say(result(1, json!({}))).await;
+    assert_eq!(bridge.line().await["id"], 1);
+    bridge.end_unheard().await;
 }
 
 #[tokio::test]
@@ -300,6 +372,10 @@ async fn a_session_the_server_lost_is_replaced_unseen() {
     let asked = bridge.posted("initialize").await;
     assert_eq!(asked.header("mcp-session-id"), None);
     assert_eq!(asked.json(), call(0, "initialize"));
+    bridge
+        .gateway
+        .says("The server no longer holds the session: starting a new one.")
+        .await;
     second.answer(Answer::new(404, "gone")).await;
     asked.answer(session("two")).await;
     let asked = bridge.posted("notifications/initialized").await;
@@ -339,6 +415,7 @@ async fn a_lost_session_that_cannot_be_replaced_is_tried_again_with_the_next_cal
     let error = bridge.line().await;
     let message = error["error"]["message"].as_str().unwrap();
     assert!(message.ends_with("answered HTTP 404: gone"), "{message}");
+    bridge.gateway.says("Could not start a new session: ").await;
 
     bridge.tell(call(2, "ping")).await;
     bridge
@@ -387,33 +464,241 @@ async fn a_lost_session_that_cannot_be_replaced_is_tried_again_with_the_next_cal
 
 #[tokio::test]
 async fn a_call_that_finds_out_later_gets_a_try_of_its_own() {
+    for opens in [false, true] {
+        let mut bridge = Bridge::open().await;
+        bridge.tell(call(1, "ping")).await;
+        bridge.tell(call(2, "ping")).await;
+        let (first, second) = (bridge.posted("ping").await, bridge.posted("ping").await);
+        first.answer(Answer::new(404, "gone")).await;
+        let asked = bridge.posted("initialize").await;
+        if opens {
+            // It makes a session, but does not let the agent in.
+            asked.answer(session("closed")).await;
+            let asked = bridge.posted("notifications/initialized").await;
+            asked.answer(Answer::new(500, "")).await;
+            let over = bridge.web.asked_for("DELETE", "/mcp?key=secret").await;
+            assert_eq!(over.header("mcp-session-id"), Some("closed"));
+            over.answer(Answer::new(200, "")).await;
+        } else {
+            asked.answer(Answer::new(503, "")).await;
+        }
+        assert_eq!(bridge.line().await["error"]["code"], -32603);
+
+        // The server is back by the time it refuses the other one.
+        second.answer(Answer::new(404, "gone")).await;
+        bridge.renew("two").await;
+        bridge.serve("two", 1).await;
+        assert_eq!(bridge.line().await["result"], "done");
+        bridge.end("two").await;
+    }
+}
+
+#[tokio::test]
+async fn what_is_said_while_a_session_is_replaced_goes_to_the_new_one() {
     let mut bridge = Bridge::open().await;
     bridge.tell(call(1, "ping")).await;
+    let asked = bridge.posted("ping").await;
+    asked.answer(Answer::new(404, "gone")).await;
+    let opening = bridge.posted("initialize").await;
+    // The new session takes nothing before the agent's whole handshake.
     bridge.tell(call(2, "ping")).await;
-    let (first, second) = (bridge.posted("ping").await, bridge.posted("ping").await);
-    first.answer(Answer::new(404, "gone")).await;
-    let refused = bridge.posted("initialize").await;
-    refused.answer(Answer::new(503, "")).await;
-    assert_eq!(bridge.line().await["error"]["code"], -32603);
+    let meanwhile = bridge.posted("ping").await;
+    assert_eq!(meanwhile.header("mcp-session-id"), Some("one"));
+    meanwhile.answer(Answer::new(404, "gone")).await;
+    opening.answer(session("two")).await;
+    let opened = bridge.posted("notifications/initialized").await;
+    bridge.tell(call(3, "ping")).await;
+    let meanwhile = bridge.posted("ping").await;
+    assert_eq!(meanwhile.header("mcp-session-id"), Some("one"));
+    meanwhile.answer(Answer::new(404, "gone")).await;
+    opened.answer(Answer::new(202, "")).await;
+    bridge.serve("two", 3).await;
+    for _ in 0..3 {
+        assert_eq!(bridge.line().await["result"], "done");
+    }
+    bridge.end("two").await;
+}
 
-    // The server is back by the time it refuses the other one.
-    second.answer(Answer::new(404, "gone")).await;
+#[tokio::test]
+async fn a_late_answer_does_not_bring_a_replaced_session_back() {
+    let mut bridge = Bridge::open().await;
+    bridge.tell(call(1, "ping")).await;
+    let late = bridge.posted("ping").await;
+    bridge.tell(call(2, "ping")).await;
+    let asked = bridge.posted("ping").await;
+    asked.answer(Answer::new(404, "gone")).await;
+    // This handshake names no version, so the one before holds.
     let asked = bridge.posted("initialize").await;
-    asked.answer(session("two")).await;
+    let answer = Answer::new(200, &result(0, json!({})).to_string());
+    asked.answer(answer.header("Mcp-Session-Id", "two")).await;
     let asked = bridge.posted("notifications/initialized").await;
     asked.answer(Answer::new(202, "")).await;
+    bridge.serve("two", 1).await;
+    assert_eq!(bridge.line().await["id"], 2);
+
+    let answer = Answer::new(200, &result(1, json!({})).to_string());
+    late.answer(answer.header("Mcp-Session-Id", "one")).await;
+    assert_eq!(bridge.line().await["id"], 1);
+    bridge.tell(call(3, "ping")).await;
+    let asked = bridge.posted("ping").await;
+    assert_eq!(asked.header("mcp-session-id"), Some("two"));
+    assert_eq!(asked.header("mcp-protocol-version"), Some("2025-06-18"));
+    asked.say(result(3, json!({}))).await;
+    assert_eq!(bridge.line().await["id"], 3);
+    bridge.end("two").await;
+}
+
+#[tokio::test]
+async fn what_a_lost_session_was_to_bring_is_not_waited_for() {
+    let mut bridge = Bridge::start(&[]).await;
+    bridge.tell(call(0, "initialize")).await;
+    bridge
+        .posted("initialize")
+        .await
+        .answer(session("one"))
+        .await;
+    bridge.line().await;
+    bridge.tell(opened()).await;
+    let asked = bridge.posted("notifications/initialized").await;
+    asked.answer(Answer::new(202, "")).await;
+    let listener = bridge.web.asked_for("GET", "/mcp?key=secret").await;
+    let _listener = listener.stream(&[]).await;
+    // Its answer is to come with what the server says on its own.
+    bridge.tell(call(1, "tools/call")).await;
+    let asked = bridge.posted("tools/call").await;
+    asked.answer(Answer::new(202, "")).await;
+    // The bridge has that before the next comes.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    bridge.tell(call(2, "ping")).await;
+    let asked = bridge.posted("ping").await;
+    asked.answer(Answer::new(404, "gone")).await;
+    bridge.renew("two").await;
+    // The new session's stream stays open, and brings nothing of it.
+    let mut listeners = Vec::new();
+    for _ in 0..2 {
+        let asked = bridge.web.asked().await;
+        if asked.head.method == "GET" {
+            listeners.push(asked.stream(&[]).await);
+        } else {
+            asked.say(result(2, json!("done"))).await;
+        }
+    }
+    let mut lines = [bridge.line().await, bridge.line().await];
+    lines.sort_by_key(|line| line["id"].as_i64());
+    assert_eq!(lines[0]["error"]["code"], -32603);
+    assert_eq!(lines[1], result(2, json!("done")));
+    bridge.end("two").await;
+}
+
+#[tokio::test]
+async fn the_agent_may_start_another_session_itself() {
+    let mut bridge = Bridge::open().await;
+    bridge.tell(call(1, "initialize")).await;
+    let answer = result(1, json!({ "protocolVersion": "2025-11-25" }));
+    let answer = Answer::new(200, &answer.to_string()).header("Mcp-Session-Id", "two");
+    bridge.posted("initialize").await.answer(answer).await;
+    assert_eq!(bridge.line().await["id"], 1);
+    bridge.tell(call(2, "ping")).await;
+    let asked = bridge.posted("ping").await;
+    assert_eq!(asked.header("mcp-session-id"), Some("two"));
+    assert_eq!(asked.header("mcp-protocol-version"), Some("2025-11-25"));
+    asked.say(result(2, json!({}))).await;
+    assert_eq!(bridge.line().await["id"], 2);
+    bridge.end("two").await;
+}
+
+#[tokio::test]
+async fn a_call_starts_one_session_at_most() {
+    let mut bridge = Bridge::open().await;
+    bridge.tell(call(1, "ping")).await;
+    let asked = bridge.posted("ping").await;
+    asked.answer(Answer::new(404, "gone")).await;
+    bridge.renew("two").await;
+    for _ in 0..2 {
+        let asked = bridge.web.asked().await;
+        let status = if asked.head.method == "GET" { 405 } else { 404 };
+        asked.answer(Answer::new(status, "again")).await;
+    }
+    let error = bridge.line().await;
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.ends_with("answered HTTP 404: again"), "{message}");
+    // Nor does the agent's own handshake start one.
+    bridge.tell(call(2, "initialize")).await;
+    let asked = bridge.posted("initialize").await;
+    asked.answer(Answer::new(404, "")).await;
+    assert_eq!(bridge.line().await["id"], 2);
+    bridge.end("two").await;
+
+    // Where there is no session none was lost.
+    let mut bridge = Bridge::start(&[]).await;
+    for (id, method) in [(0, "initialize"), (1, "ping"), (2, "initialize")] {
+        bridge.tell(call(id, method)).await;
+        let asked = bridge.posted(method).await;
+        asked.answer(Answer::new(404, "")).await;
+        assert_eq!(bridge.line().await["error"]["code"], -32603);
+    }
+    bridge.end_unheard().await;
+}
+
+#[tokio::test]
+async fn a_handshake_is_read_however_it_is_answered() {
+    let mut bridge = Bridge::start(&[]).await;
+    bridge.tell(call(0, "initialize")).await;
+    bridge
+        .posted("initialize")
+        .await
+        .answer(session("one"))
+        .await;
+    bridge.line().await;
+    bridge.tell(call(1, "ping")).await;
+    let asked = bridge.posted("ping").await;
+    asked.answer(Answer::new(404, "gone")).await;
+    // Behind another message, and without saying that it is JSON.
+    let news = json!({ "jsonrpc": "2.0", "method": "news" });
+    let answer = json!([news, result(0, json!({ "protocolVersion": "2025-11-25" }))]);
+    let answer = Answer::new(200, &answer.to_string()).header("Mcp-Session-Id", "two");
+    bridge.posted("initialize").await.answer(answer).await;
+    // The agent never said that it is ready, so the server is not told so.
     for _ in 0..2 {
         let asked = bridge.web.asked().await;
         if asked.head.method == "GET" {
             asked.answer(Answer::new(405, "")).await;
-        } else {
-            assert_eq!(asked.header("mcp-session-id"), Some("two"));
-            let id = asked.json()["id"].clone();
-            asked.say(result(id, json!({ "ok": true }))).await;
+            continue;
         }
+        assert_eq!(asked.json(), call(1, "ping"));
+        assert_eq!(asked.header("mcp-session-id"), Some("two"));
+        assert_eq!(asked.header("mcp-protocol-version"), Some("2025-11-25"));
+        asked.say(result(1, json!({}))).await;
     }
-    assert_eq!(bridge.line().await["result"]["ok"], true);
+    assert_eq!(bridge.line().await, result(1, json!({})));
     bridge.end("two").await;
+}
+
+#[tokio::test]
+async fn a_server_that_does_not_hear_the_end_changes_nothing() {
+    let mut bridge = Bridge::open().await;
+    bridge.gateway.hang_up();
+    // It hangs up without a word.
+    drop(bridge.web.asked_for("DELETE", "/mcp?key=secret").await);
+    let finished = bridge.gateway.finish().await;
+    assert_eq!(finished.code, Some(0), "{}", finished.stderr);
+    assert_eq!(finished.stdout.lines().count(), 1, "{}", finished.stdout);
+}
+
+#[tokio::test]
+async fn a_server_without_sessions_hears_of_none() {
+    let mut bridge = Bridge::start(&[]).await;
+    bridge.tell(call(0, "initialize")).await;
+    let asked = bridge.posted("initialize").await;
+    asked.say(result(0, json!({}))).await;
+    bridge.line().await;
+    bridge.tell(call(1, "ping")).await;
+    let asked = bridge.posted("ping").await;
+    assert_eq!(asked.header("mcp-session-id"), None);
+    asked.say(result(1, json!({}))).await;
+    bridge.line().await;
+    bridge.end_unheard().await;
 }
 
 #[tokio::test]
@@ -446,6 +731,7 @@ async fn the_older_transport_brings_answers_on_its_stream() {
     assert_eq!(bridge.line().await, result(2, json!({})));
     stream.left().await;
     assert_eq!(bridge.gateway.finish().await.code, Some(0));
+    assert!(bridge.web.is_quiet(), "it has no session to end");
 }
 
 #[tokio::test]
@@ -495,13 +781,13 @@ async fn a_server_may_lose_the_session_before_it_is_ready() {
     let mut stream = asked.stream(&[("Mcp-Session-Id", "two")]).await;
     let answer = json!({ "protocolVersion": "2025-11-25" });
     stream.message(result(0, answer)).await;
-    stream.end().await;
-    // The new session hears it once.
+    // The server may leave the stream open. The new session hears it once.
     let asked = bridge.posted("notifications/initialized").await;
     assert_eq!(asked.header("mcp-session-id"), Some("two"));
     assert_eq!(asked.header("mcp-protocol-version"), Some("2025-11-25"));
     asked.answer(Answer::new(202, "")).await;
     bridge.refuse_listener().await;
+    stream.left().await;
     bridge.end("two").await;
 }
 
@@ -533,6 +819,17 @@ async fn an_answer_that_was_put_off_and_is_lost_is_an_error() {
         let asked = bridge.web.asked_for("GET", "/mcp?key=secret").await;
         assert_eq!(asked.header("last-event-id"), Some("1"));
         asked.answer(Answer::new(status, "")).await;
+    }
+    assert_eq!(bridge.line().await["error"]["code"], -32603);
+
+    // One that stays away is asked five times.
+    bridge.tell(call(2, "tools/call")).await;
+    let mut stream = bridge.posted("tools/call").await.stream(&[]).await;
+    stream.send("id: 1\nretry: 10\ndata:\n\n").await;
+    stream.end().await;
+    for _ in 0..5 {
+        let asked = bridge.web.asked_for("GET", "/mcp?key=secret").await;
+        asked.answer(Answer::new(500, "")).await;
     }
     assert_eq!(bridge.line().await["error"]["code"], -32603);
     bridge.end("one").await;
