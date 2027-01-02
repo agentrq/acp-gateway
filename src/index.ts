@@ -12,7 +12,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { Writable, Readable } from "node:stream";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import * as acp from "@agentclientprotocol/sdk";
@@ -36,7 +36,7 @@ import {
   type AuthConnection,
   type LoginOptions,
 } from "./auth.js";
-import { AgentNotInstalled, resolveAgentLaunch } from "./agentInstall.js";
+import { AgentNotInstalled, defaultCacheDir, resolveAgentLaunch } from "./agentInstall.js";
 import { describeAgentInfo } from "./agentInfo.js";
 import {
   availableKinds,
@@ -365,8 +365,21 @@ export function spawnArgsFor(
   return [escapeCmdCommand(command), args.map((arg) => quoteForCmd(arg, doubleEscape))];
 }
 
-/** The agents and sign-in programs of one-shot commands that are running now. */
-const runningAgents = new Map<ReturnType<typeof spawn>, (() => void) | undefined>();
+/** What is to be done when the gateway itself is told to end, the last first. */
+const atTheEnd = new Set<() => void>();
+
+/** Does `work` when the gateway is told to end, until the function returned is called. */
+export function whenGatewayEnds(work: () => void): () => void {
+  if (atTheEnd.size === 0) {
+    // Ahead of a running bridge's listener, which exits at once.
+    for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const) process.prependListener(signal, endAgentsAndExit);
+  }
+  atTheEnd.add(work);
+  return () => {
+    atTheEnd.delete(work);
+    if (atTheEnd.size === 0) stopListening();
+  };
+}
 
 /**
  * Ends `child` when the gateway itself is told to end, which would otherwise
@@ -374,24 +387,16 @@ const runningAgents = new Map<ReturnType<typeof spawn>, (() => void) | undefined
  * called then, once it has been told to end.
  */
 export function endWithGateway(child: ReturnType<typeof spawn>, after?: () => void): void {
-  if (runningAgents.size === 0) {
-    // Ahead of a running bridge's listener, which exits at once.
-    for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const) process.prependListener(signal, endAgentsAndExit);
-  }
-  runningAgents.set(child, after);
-  const gone = () => {
-    runningAgents.delete(child);
-    if (runningAgents.size === 0) stopListening();
-  };
+  const gone = whenGatewayEnds(() => {
+    terminateAgentNow(child);
+    after?.();
+  });
   child.once("exit", gone);
   child.once("error", gone);
 }
 
 function endAgentsAndExit(signal: NodeJS.Signals): void {
-  for (const [child, after] of runningAgents) {
-    terminateAgentNow(child);
-    after?.();
-  }
+  for (const work of [...atTheEnd].reverse()) work();
   stopListening();
   // A question may have the terminal take keys rather than lines. Only a
   // terminal has this, and nothing else puts it back from here on.
@@ -940,7 +945,7 @@ export async function resolveAgentCommand(
   explicitCommand: string[],
   fetchImpl: typeof fetch = fetch,
   npxCached: (pkg: string) => Promise<boolean> = npxHolds,
-  npxBin: (pkg: string) => Promise<string | undefined> = npxUnlinkedBin,
+  npxBin: (pkg: string, way: string) => Promise<string | undefined> = npxUnlinkedBin,
 ): Promise<{ command: string[]; env?: Record<string, string> }> {
   if (!options.agentId) return { command: explicitCommand };
 
@@ -960,12 +965,12 @@ export async function resolveAgentCommand(
     `[registry] Running "${options.agentId}" via ${spec.kind}: ${spec.command} ${spec.args.join(" ")}`,
   );
 
-  if (spec.kind === "npx" && spec.args[0] === "-y") {
+  if (spec.kind === "npx") {
     // A package npm installs without its command — cline@3.0.76 is one — has
     // npx fail with "not found" however often it is started. Its own program
     // is still in the package, so run that.
-    const [, pkgSpec, ...agentArgs] = spec.args;
-    const bin = await npxBin(pkgSpec);
+    const [way, pkgSpec, ...agentArgs] = spec.args;
+    const bin = await npxBin(pkgSpec, way);
     if (bin) {
       console.error(
         `[registry] npm installed "${pkgSpec}" without its command; running its program directly: ${bin}`,
@@ -994,11 +999,12 @@ export function packageName(pkgSpec: string): string {
 
 /**
  * The program of an npx package whose command npm did not link, or undefined
- * when the command is there (or the package cannot be read). Installs the
- * package as npx would on the agent's first start, and asks npx where.
+ * when the command is there (or the package cannot be read). With `-y` for
+ * `way` it installs the package, as npx would on the agent's first start.
  */
 export async function npxUnlinkedBin(
   pkgSpec: string,
+  way = "-y",
   run: typeof spawn = spawn,
   exists: (p: string) => boolean = existsSync,
   read: (p: string) => string = (p) => readFileSync(p, "utf8"),
@@ -1007,8 +1013,8 @@ export async function npxUnlinkedBin(
   const pathVar = await new Promise<string>((resolve) => {
     let out = "";
     const child = run(
-      ...spawnArgsFor(target, ["-y", "-p", pkgSpec, "--", "node", "-e", "process.stdout.write(process.env.PATH || '')"]),
-      { stdio: ["ignore", "pipe", "ignore"], shell: needsShell(target) },
+      ...spawnArgsFor(target, [way, "-p", pkgSpec, "--", "node", "-e", "process.stdout.write(process.env.PATH || '')"]),
+      { stdio: ["ignore", "pipe", "ignore"], shell: needsShell(target), cwd: way === "--no" ? ownDir() : undefined },
     );
     child.stdout?.on("data", (chunk: Buffer) => (out += chunk.toString()));
     child.on("error", () => resolve(""));
@@ -1035,9 +1041,21 @@ export async function npxUnlinkedBin(
   return exists(program) ? program : undefined;
 }
 
+/** A folder of the gateway's own, or undefined where it cannot have one. */
+function ownDir(): string | undefined {
+  try {
+    const dir = path.resolve(defaultCacheDir());
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Whether npx already holds a package, asked of npm itself: `npx --no`
- * refuses, rather than installs, a package it does not have.
+ * refuses, rather than installs, a package it does not have. Asked elsewhere,
+ * where a copy that belongs to the project here is out of reach.
  */
 export function npxHolds(pkg: string, run: typeof spawn = spawn): Promise<boolean> {
   const target = spawnTarget("npx");
@@ -1045,6 +1063,7 @@ export function npxHolds(pkg: string, run: typeof spawn = spawn): Promise<boolea
     const child = run(...spawnArgsFor(target, ["--no", "-p", pkg, "--", "node", "-e", ""]), {
       stdio: "ignore",
       shell: needsShell(target),
+      cwd: ownDir(),
     });
     child.on("error", () => resolve(false));
     child.on("exit", (code) => resolve(code === 0));
@@ -1135,7 +1154,10 @@ export function loadWorkspace(
  * finds nothing to connect to.
  */
 export function makeIsolatedDir(): { dir: string; remove: () => void } {
-  const dir = mkdtempSync(path.join(tmpdir(), "acp-gateway-list-models-"));
+  // Of this person alone, where the system has such a folder.
+  const own = process.platform === "win32" ? undefined : process.env.XDG_RUNTIME_DIR;
+  const parent = own && path.isAbsolute(own) && existsSync(own) ? own : tmpdir();
+  const dir = mkdtempSync(path.join(parent, "acp-gateway-list-models-"));
   return {
     dir,
     remove: () => {

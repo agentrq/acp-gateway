@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { setVerbose } from "../log.js";
 import { Writable, Readable } from "node:stream";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
@@ -48,7 +48,7 @@ import {
   verifyLogin,
 } from "../index.js";
 import { AUTH_REQUIRED_CODE } from "../auth.js";
-import { AgentNotInstalled } from "../agentInstall.js";
+import { AgentNotInstalled, defaultCacheDir } from "../agentInstall.js";
 import type { McpServerConfig } from "../config.js";
 
 // Real emitters so the agent-process lifecycle handlers can be exercised.
@@ -1231,7 +1231,7 @@ describe("index", () => {
       );
       errorSpy.mockRestore();
 
-      expect(npxBin).toHaveBeenCalledWith("@google/gemini-cli@0.58.0");
+      expect(npxBin).toHaveBeenCalledWith("@google/gemini-cli@0.58.0", "-y");
       expect(resolved.command[0]).toMatch(/^npx/);
       expect(resolved.command.slice(1)).toEqual(["-y", "@google/gemini-cli@0.58.0", "--acp"]);
       expect(resolved.env).toEqual({ K: "v" });
@@ -1254,13 +1254,16 @@ describe("index", () => {
         }),
       });
       const npxCached = vi.fn().mockResolvedValue(true);
+      const npxBin = vi.fn().mockResolvedValue(undefined);
 
       const check = await resolveAgentCommand(
         options({ agentId: "gemini", command: "list-models", json: true }),
         [],
         fetchImpl as any,
         npxCached,
+        npxBin,
       );
+      expect(npxBin).toHaveBeenCalledWith("@google/gemini-cli@0.58.0", "--no");
       const listing = await resolveAgentCommand(
         options({ agentId: "gemini", command: "list-models" }),
         [],
@@ -1370,7 +1373,19 @@ describe("index", () => {
   });
 
   describe("makeIsolatedDir", () => {
+    afterEach(() => vi.unstubAllEnvs());
+
+    it("should make it where only this person may, if there is such a folder", () => {
+      const own = mkdtempSync(join(tmpdir(), "acp-gateway-own-"));
+      vi.stubEnv("XDG_RUNTIME_DIR", own);
+      const isolated = makeIsolatedDir();
+      expect(isolated.dir.startsWith(join(own, "acp-gateway-list-models-"))).toBe(true);
+      isolated.remove();
+      rmSync(own, { recursive: true });
+    });
+
     it("should make an empty directory and remove it again", () => {
+      vi.stubEnv("XDG_RUNTIME_DIR", "");
       const isolated = makeIsolatedDir();
 
       expect(existsSync(isolated.dir)).toBe(true);
@@ -2201,7 +2216,14 @@ describe("index", () => {
 
       await expect(npxHolds("@google/gemini-cli@0.58.0", run)).resolves.toBe(true);
       expect(run.mock.calls[0][1]).toEqual(["--no", "-p", "@google/gemini-cli@0.58.0", "--", "node", "-e", ""]);
-      expect(run.mock.calls[0][2]).toMatchObject({ stdio: "ignore" });
+      expect(run.mock.calls[0][2]).toMatchObject({ stdio: "ignore", cwd: defaultCacheDir() });
+
+      // Where it cannot have a folder of its own, it asks from here.
+      vi.stubEnv("XDG_CACHE_HOME", "/dev/null/none");
+      vi.stubEnv("LOCALAPPDATA", "/dev/null/none");
+      await npxHolds("x@1", run);
+      vi.unstubAllEnvs();
+      expect(run.mock.calls[1][2].cwd).toBeUndefined();
     });
 
     it("takes a refusal, or no npx at all, as not held", async () => {
@@ -2249,7 +2271,9 @@ describe("index", () => {
       const program = path.join(nm, "cline", "bin", "cline");
       const exists = (p: string) => p === program;
       const read = () => JSON.stringify({ bin: { cline: "bin/cline" } });
-      await expect(npxUnlinkedBin("cline@3.0.76", run, exists, read)).resolves.toBe(program);
+      await expect(npxUnlinkedBin("cline@3.0.76", "-y", run, exists, read)).resolves.toBe(program);
+      await expect(npxUnlinkedBin("cline@3.0.76", "--no", run, exists, read)).resolves.toBe(program);
+      expect(run.mock.calls.map(([, args, how]: any) => [args[0], how.cwd])).toEqual([["-y", undefined], ["--no", defaultCacheDir()]]);
       expect(run.mock.calls[0][1]).toEqual(expect.arrayContaining(["-y", "-p", "cline@3.0.76", "--", "node"]));
     });
 
@@ -2263,7 +2287,7 @@ describe("index", () => {
       fs.writeFileSync(path.join(modules, "cline", "package.json"), JSON.stringify({ bin: { cline: "bin/cline" } }));
       fs.writeFileSync(path.join(modules, "cline", "bin", "cline"), "#!/usr/bin/env node\n");
       try {
-        await expect(npxUnlinkedBin("cline@3.0.76", npxPrinting(path.join(modules, ".bin")))).resolves.toBe(
+        await expect(npxUnlinkedBin("cline@3.0.76", "-y", npxPrinting(path.join(modules, ".bin")))).resolves.toBe(
           path.join(modules, "cline", "bin", "cline"),
         );
       } finally {
@@ -2274,7 +2298,7 @@ describe("index", () => {
     it("leaves a linked command alone", async () => {
       const exists = () => true;
       const read = () => JSON.stringify({ bin: "cli.js" });
-      await expect(npxUnlinkedBin("@scope/tool@1.0.0", npxPrinting(pathVar), exists, read)).resolves.toBeUndefined();
+      await expect(npxUnlinkedBin("@scope/tool@1.0.0", "-y", npxPrinting(pathVar), exists, read)).resolves.toBeUndefined();
     });
 
     it("reads a scoped package's single command under its own name", async () => {
@@ -2284,16 +2308,16 @@ describe("index", () => {
         expect(p).toBe(path.join(nm, "@scope", "tool", "package.json"));
         return JSON.stringify({ bin: { other: "dist/x.js" } });
       };
-      await expect(npxUnlinkedBin("@scope/tool@1.0.0", npxPrinting(pathVar), exists, read)).resolves.toBe(program);
+      await expect(npxUnlinkedBin("@scope/tool@1.0.0", "-y", npxPrinting(pathVar), exists, read)).resolves.toBe(program);
     });
 
     it("gives up when it cannot tell: no npx, no package.json, several commands, or no program", async () => {
       const none = () => false;
-      await expect(npxUnlinkedBin("x@1", npxPrinting(undefined, "error"), none, () => "{}")).resolves.toBeUndefined();
-      await expect(npxUnlinkedBin("x@1", npxPrinting(pathVar), none, () => { throw new Error("ENOENT"); })).resolves.toBeUndefined();
-      await expect(npxUnlinkedBin("x@1", npxPrinting(pathVar), none, () => JSON.stringify({ bin: { a: "a", b: "b" } }))).resolves.toBeUndefined();
-      await expect(npxUnlinkedBin("x@1", npxPrinting(pathVar), none, () => JSON.stringify({}))).resolves.toBeUndefined();
-      await expect(npxUnlinkedBin("x@1", npxPrinting(pathVar), none, () => JSON.stringify({ bin: "cli.js" }))).resolves.toBeUndefined();
+      await expect(npxUnlinkedBin("x@1", "-y", npxPrinting(undefined, "error"), none, () => "{}")).resolves.toBeUndefined();
+      await expect(npxUnlinkedBin("x@1", "-y", npxPrinting(pathVar), none, () => { throw new Error("ENOENT"); })).resolves.toBeUndefined();
+      await expect(npxUnlinkedBin("x@1", "-y", npxPrinting(pathVar), none, () => JSON.stringify({ bin: { a: "a", b: "b" } }))).resolves.toBeUndefined();
+      await expect(npxUnlinkedBin("x@1", "-y", npxPrinting(pathVar), none, () => JSON.stringify({}))).resolves.toBeUndefined();
+      await expect(npxUnlinkedBin("x@1", "-y", npxPrinting(pathVar), none, () => JSON.stringify({ bin: "cli.js" }))).resolves.toBeUndefined();
     });
 
     it("runs a Node program under this Node, and anything else as itself", () => {
